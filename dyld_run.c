@@ -224,9 +224,13 @@ static void dyld_syscall(ik_frame *f) {
         }
         case -12: case -14: f->x[0] = KERN_SUCCESS; return;
         case -15: { // mach_vm_map(target, *addr, size, mask, flags, protection)
-            vm_address_t at = 0;
+            uint64_t wanted = 0;
+            if (!copy_in(&wanted, b, sizeof wanted)) { f->x[0] = KERN_INVALID_ADDRESS; return; }
+            vm_address_t at = (vm_address_t)wanted;
+            int flags = (int)f->x[4] & (VM_FLAGS_ANYWHERE | 0xFF000000); // never overwrite
+            ik_log("  want 0x%llx flags 0x%x prot %d\n", (unsigned long long)wanted, (int)f->x[4], (int)f->x[5]);
             kern_return_t kr = vm_map(mach_task_self(), &at, (vm_size_t)c, (vm_address_t)f->x[3],
-                                      VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL, 0, FALSE,
+                                      flags, MEMORY_OBJECT_NULL, 0, FALSE,
                                       VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE,
                                       VM_INHERIT_DEFAULT);
             uint64_t out = at;

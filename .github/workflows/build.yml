@@ -21,6 +21,8 @@ jobs:
           xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
             ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host
           ./test_host guest.macho hello.macho
+          lipo /usr/lib/dyld -thin arm64e -output mac_dyld
+          python3 tools/disasm_around.py mac_dyld 0x1ee4 0x3ca38 0x3b118
       - name: Compile
         run: |
           mkdir -p Payload/Brew.app
