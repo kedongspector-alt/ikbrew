@@ -140,8 +140,11 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
                       : sysctl(mib, (u_int)count, value, &len, NULL, 0);
     if (result != 0) {
         int error = errno;
+        int want[CTL_MAXNAME];
+        size_t want_count = CTL_MAXNAME;
         bool bootargs = name ? strcmp(name, "kern.bootargs") == 0
-                             : count == 2 && mib[0] == CTL_KERN && mib[1] == KERN_BOOTARGS;
+                             : sysctlnametomib("kern.bootargs", want, &want_count) == 0 &&
+                               want_count == count && memcmp(want, mib, count * sizeof *mib) == 0;
         if (!bootargs) { ik_log("  host refused: %d\n", error); fail(f, error); return; }
         value[0] = 0; // the guest has no boot arguments
         len = 1;
