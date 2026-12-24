@@ -7,9 +7,14 @@
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -19,6 +24,10 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 #define MB          (1ull << 20)
 #define SHARED_BASE 0x180000000ull // arm64 shared region base
 #define GAPS        5
+#define WINDOW      (64 * MB)
+#define CS_OPS_ENTITLEMENTS_BLOB 7
+
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 static sigjmp_buf g_recover;
 static volatile sig_atomic_t g_probing;
@@ -28,6 +37,24 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     ik_log("  FAULT sig %d addr %p\n", sig, info->si_addr);
     if (g_probing) siglongjmp(g_recover, 1);
     signal(sig, SIG_DFL);
+}
+
+// What the signer actually left in the app, which may differ from what we asked for.
+static void entitlements(void) {
+    static uint8_t blob[16384];
+    if (csops(getpid(), CS_OPS_ENTITLEMENTS_BLOB, blob, sizeof blob - 1) != 0) {
+        ik_log("entitlements: unreadable (%s)\n", strerror(errno));
+    } else {
+        size_t len = ((size_t)blob[4] << 24) | ((size_t)blob[5] << 16) | ((size_t)blob[6] << 8) | blob[7];
+        if (len < 8 || len >= sizeof blob) len = 8;
+        blob[len] = 0;
+        const char *xml = (const char *)blob + 8;
+        ik_log("increased-memory-limit: %s\n", strstr(xml, "increased-memory-limit") ? "signed in" : "absent");
+        ik_log("extended-virtual-addressing: %s\n", strstr(xml, "extended-virtual-addressing") ? "signed in" : "absent");
+    }
+#if TARGET_OS_IPHONE
+    ik_log("memory available: %llu MB\n", (unsigned long long)(os_proc_available_memory() / MB));
+#endif
 }
 
 static void host_cache(void) {
@@ -124,8 +151,53 @@ static bool big_jit(uint64_t megabytes) {
     return ok;
 }
 
+// A region the size of a shared cache, written through one small RW window at a
+// time, then executed after every window is gone.
+static bool windowed_jit(size_t size) {
+    size_t page = (size_t)getpagesize();
+    size = (size + page - 1) & ~(page - 1);
+    unsigned long long mb = size / MB;
+    void *rx = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (rx == MAP_FAILED) { ik_log("windowed %llu MB: mmap failed: %s\n", mb, strerror(errno)); return false; }
+
+    static volatile bool ok; // static: must survive siglongjmp
+    ok = true;
+    size_t windows = 0;
+    for (size_t off = 0; off < size && ok; off += WINDOW) {
+        size_t len = size - off < WINDOW ? size - off : (size_t)WINDOW;
+        vm_address_t rw = 0;
+        vm_prot_t cur = 0, max = 0;
+        kern_return_t kr = vm_remap(mach_task_self(), &rw, len, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                                    (vm_address_t)rx + off, FALSE, &cur, &max, VM_INHERIT_NONE);
+        if (kr != KERN_SUCCESS || mprotect((void *)rw, len, PROT_READ | PROT_WRITE) != 0) {
+            ik_log("window %zu failed (%d)\n", windows, kr);
+            ok = false;
+        } else {
+            *(uint32_t *)rw = 0xD65F03C0u; // ret
+            windows++;
+        }
+        if (rw) vm_deallocate(mach_task_self(), rw, len);
+    }
+
+    if (ok) {
+        sys_icache_invalidate(rx, size);
+        g_probing = 1;
+        if (sigsetjmp(g_recover, 1) == 0) {
+            for (size_t off = 0; off < size; off += WINDOW)
+                ((void (*)(void))((uint8_t *)rx + off))();
+        } else {
+            ok = false;
+        }
+        g_probing = 0;
+    }
+    ik_log("windowed %llu MB, %zu windows: %s\n", mb, windows, ok ? "runs" : "FAILED");
+    munmap(rx, size);
+    return ok;
+}
+
 bool ik_probe(char *log, size_t log_size) {
     ik_begin_log(log, log_size);
+    entitlements();
     host_cache();
     free_gaps();
     try_fixed(SHARED_BASE);
@@ -140,11 +212,13 @@ bool ik_probe(char *log, size_t log_size) {
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
 
-    const uint64_t sizes[] = { 16, 256, 1024, 4096 };
+    const uint64_t sizes[] = { 16, 1024 };
     bool first_ok = false;
     for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
         bool ok = big_jit(sizes[i]);
         if (i == 0) first_ok = ok;
     }
-    return first_ok;
+    size_t cache = 0;
+    if (!_dyld_get_shared_cache_range(&cache) || !cache) return false;
+    return windowed_jit(cache) && first_ok;
 }
