@@ -20,7 +20,7 @@ jobs:
         run: |
           xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
             ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host
-          ./test_host guest.macho hello.macho || { echo "--- dyld"; tail -60 trace.txt; sleep 5; echo "why:"; sudo log show --last 2m --style compact --predicate 'eventMessage CONTAINS "test_host"' | tail -15 | cut -c1-300; echo "--- probe"; exit 1; }
+          ./test_host guest.macho hello.macho || { echo "--- dyld"; tail -60 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
       - name: Compile
         run: |
           mkdir -p Payload/Brew.app
