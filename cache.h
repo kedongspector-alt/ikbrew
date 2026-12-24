@@ -12,6 +12,8 @@ size_t cache_span(void);
 bool cache_fill(uint64_t address);    // true if `address` was an untouched page, now filled
 void cache_ensure(uint64_t address, size_t length); // fill before the kernel reads it
 void cache_report(void);
+// The guest's vm_protect on cache data (never on code, which must stay RX).
+bool cache_protect(uint64_t address, uint64_t length, int prot);
 const char *cache_path(void);         // the main cache file
 
 // Cache code is patched with `brk` instead of branches: no stub can be within

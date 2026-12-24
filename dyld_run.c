@@ -222,7 +222,12 @@ static void dyld_syscall(ik_frame *f) {
             f->x[0] = (uint64_t)kr;
             return;
         }
-        case -12: case -14: f->x[0] = KERN_SUCCESS; return;
+        case -12: f->x[0] = KERN_SUCCESS; return;
+        case -14: // mach_vm_protect(target, addr, size, set_max, prot)
+            ik_log("  set_max %llu prot %llu\n", (unsigned long long)f->x[3], (unsigned long long)f->x[4]);
+            if (!f->x[3]) cache_protect(b, c, (int)f->x[4]);
+            f->x[0] = KERN_SUCCESS;
+            return;
         case -15: { // mach_vm_map(target, *addr, size, mask, flags, protection)
             uint64_t wanted = 0;
             if (!copy_in(&wanted, b, sizeof wanted)) { f->x[0] = KERN_INVALID_ADDRESS; return; }
@@ -299,7 +304,8 @@ static void dyld_syscall(ik_frame *f) {
         return;
     case 48: done(f, 0); return; // sigprocmask: no signals are delivered yet
     case 95: done(f, 0); return; // fsync: the guest only writes to sinks
-    case 73: case 74: done(f, 0); return; // munmap, mprotect: left as they are
+    case 73: done(f, 0); return; // munmap: left in place
+    case 74: cache_protect(a, b, (int)c); done(f, 0); return; // only cache data is changed
     case 197: { // mmap(addr, len, prot, flags, fd, offset): data only, as a copy
         uint64_t fd = f->x[4], offset = f->x[5];
         if ((f->x[3] & MAP_FIXED) || (c & PROT_EXEC)) { ik_log("  unsupported mmap\n"); fail(f, ENOTSUP); return; }

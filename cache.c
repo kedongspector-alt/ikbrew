@@ -272,6 +272,25 @@ void cache_ensure(uint64_t address, size_t length) {
         cache_fill(a);
 }
 
+bool cache_protect(uint64_t address, uint64_t length, int prot) {
+    if (!g_base || address < (uint64_t)g_base || address - (uint64_t)g_base >= g_span ||
+        length > g_span - (address - (uint64_t)g_base))
+        return false;
+    uint64_t start = address & ~(uint64_t)(g_page - 1);
+    for (uint64_t a = start; a < address + length; a += g_page) {
+        cache_fill(a);
+        uint64_t unslid = g_low + (a - (uint64_t)g_base);
+        bool code = false;
+        for (int i = 0; i < g_region_count; i++)
+            if (unslid >= g_regions[i].address && unslid - g_regions[i].address < g_regions[i].size)
+                code = g_regions[i].prot & VM_PROT_EXECUTE;
+        if (!code && g_state[(a - (uint64_t)g_base) / g_page] &&
+            mprotect((void *)a, g_page, prot & (PROT_READ | PROT_WRITE)) != 0)
+            ik_log("  cache mprotect failed: %s\n", strerror(errno));
+    }
+    return true;
+}
+
 void cache_report(void) {
     if (g_base)
         ik_log("cache: %llu pages filled (%llu code)\n", (unsigned long long)g_filled,
