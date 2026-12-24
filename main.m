@@ -17,7 +17,12 @@
     self.output = [UITextView new];
     self.output.editable = NO;
     self.output.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightRegular];
-    self.output.text = ik_jit_ready() ? @"JIT: ready" : @"JIT: off (enable with StikDebug)";
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *trace = [docs stringByAppendingPathComponent:@"trace.txt"];
+    ik_set_trace_path(trace.fileSystemRepresentation);
+    NSString *last = [NSString stringWithContentsOfFile:trace encoding:NSUTF8StringEncoding error:nil];
+    self.output.text = [NSString stringWithFormat:@"%@\n\nLast run:\n%@",
+        ik_jit_ready() ? @"JIT: ready" : @"JIT: off (enable with StikDebug)", last ?: @"(none)"];
 
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
