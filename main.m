@@ -61,9 +61,20 @@ extern const uint8_t hello_blob[], hello_blob_end[];
     NSString *dyld = [docs stringByAppendingPathComponent:@"dyld"];
     if (![fm fileExistsAtPath:dyld]) dyld = @"/usr/lib/dyld";
 
-    static char log[65536];
-    ik_run_dyld(dyld.fileSystemRepresentation, hello.fileSystemRepresentation, log, sizeof log);
-    self.output.text = [NSString stringWithUTF8String:log] ?: @"log is not text, see trace.txt";
+    // Off the main thread: a guest waiting on a message must not freeze the app.
+    static BOOL running;
+    if (running) return;
+    running = YES;
+    self.output.text = @"running dyld... (trace.txt fills as it goes)";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        static char log[1 << 20];
+        ik_run_dyld(dyld.fileSystemRepresentation, hello.fileSystemRepresentation, log, sizeof log);
+        NSString *text = [NSString stringWithUTF8String:log] ?: @"log is not text, see trace.txt";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.output.text = text;
+            running = NO;
+        });
+    });
 }
 
 - (void)runProbe {

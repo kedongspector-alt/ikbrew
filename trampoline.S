@@ -79,3 +79,17 @@ _ik_enter:
     mov  x29, #0
     mov  x30, #0
     br   x9
+
+// ik_raw_trap(args[9], number): a real Mach trap made by the host, used for the
+// port calls the guest is allowed to make. Host code is never patched.
+.globl _ik_raw_trap
+_ik_raw_trap:
+    mov  x16, x1
+    mov  x9, x0
+    ldp  x0, x1, [x9, #0]
+    ldp  x2, x3, [x9, #16]
+    ldp  x4, x5, [x9, #32]
+    ldp  x6, x7, [x9, #48]
+    ldr  x8,     [x9, #64]
+    svc  #0x80
+    ret

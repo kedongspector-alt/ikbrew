@@ -209,6 +209,22 @@ static bool routine(ik_frame *f) {
     return true;
 }
 
+extern uint64_t ik_raw_trap(const uint64_t *args, long number);
+
+// Port, message, semaphore and timer traps act on the caller's own port space,
+// so the guest (which lives in our process) can use the real ones.
+static bool passes_to_kernel(int64_t num) {
+    switch (num) {
+    case -16: case -18: case -19: case -20: case -21: case -22: case -23: case -24: case -25:
+    case -26: case -27: case -28: case -29: case -31: case -33: case -34: case -35: case -36:
+    case -37: case -38: case -40: case -41: case -42: case -47: case -50: case -59: case -60:
+    case -61: case -70: case -89: case -90: case -91: case -92: case -93: case -94:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void dyld_syscall(ik_frame *f) {
     if (routine(f)) return;
     if (++g_calls > MAX_CALLS) {
@@ -257,11 +273,17 @@ static void dyld_syscall(ik_frame *f) {
             f->x[0] = (uint64_t)kr;
             return;
         }
-        case -26: f->x[0] = 0x1103; return; // placeholder port names
-        case -27: f->x[0] = 0x1203; return;
-        case -28: f->x[0] = 0x1303; return;
-        case -29: f->x[0] = 0x1403; return;
-        default:  f->x[0] = KERN_FAILURE; return;
+        default:
+            if (!passes_to_kernel(num)) {
+                ik_log("  unimplemented trap\n");
+                f->x[0] = KERN_FAILURE;
+                return;
+            }
+            // The kernel cannot fault a lazy cache page in; do it first.
+            for (int i = 0; i < 8; i++) cache_ensure(f->x[i], i ? 256 : 4096);
+            f->x[0] = ik_raw_trap(f->x, num);
+            ik_log("  -> 0x%llx\n", (unsigned long long)f->x[0]);
+            return;
         }
     }
 
