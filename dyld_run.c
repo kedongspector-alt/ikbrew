@@ -23,6 +23,8 @@
 #define MAX_CALLS   3000
 #define PLATFORM    0x80000000u
 
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+
 // Guest pointers are untrusted: copy through the VM layer so a bad one is an
 // error here instead of a crash.
 static bool copy_in(void *to, uint64_t from, size_t len) {
@@ -440,6 +442,40 @@ static void dyld_syscall(ik_frame *f) {
         else if (n && size && !copy_out(f->x[4], info, (size_t)n < size ? (size_t)n : (size_t)size)) fail(f, EFAULT);
         else done(f, (uint64_t)n);
         ik_log("  -> %d\n", n);
+        return;
+    }
+    case 381: { // mac_syscall(policy, call, arg): sandbox questions about ourselves
+        // 2 is sandbox_check, 0x43 is sandbox_get_container_expected (without
+        // which containermanager aborts). Both only read; nothing else passes.
+        const char *policy = guest_string(a);
+        ik_log("  policy %s\n", policy);
+        if (strcmp(policy, "Sandbox") != 0 || (b != 2 && b != 0x43)) {
+            ik_log("  unimplemented\n");
+            fail(f, ENOSYS);
+            return;
+        }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        int result = (int)syscall(381, "Sandbox", (int)b, (void *)c);
+#pragma clang diagnostic pop
+        ik_log("  -> %d\n", result);
+        if (result < 0) fail(f, errno); else done(f, (uint64_t)result);
+        return;
+    }
+    case 169: { // csops(pid, operation, buffer, size): reading about ourselves
+        static uint8_t blob[16384];
+        uint64_t size = f->x[3];
+        bool reads = b == 0 || b == 5 || b == 7 || b == 11 || b == 14 || b == 16;
+        if (a != (uint64_t)getpid() || !reads || size > sizeof blob || !copy_in(blob, c, (size_t)size)) {
+            ik_log("  unimplemented\n");
+            fail(f, ENOSYS);
+            return;
+        }
+        int result = csops((pid_t)a, (unsigned)b, blob, (size_t)size);
+        int error = errno;
+        if (size && !copy_out(c, blob, (size_t)size)) fail(f, EFAULT);
+        else if (result < 0) fail(f, error);
+        else done(f, 0);
         return;
     }
     case 294: { // shared_region_check_np(uint64_t *base): "already mapped, here"
