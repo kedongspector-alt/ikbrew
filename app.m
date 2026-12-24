@@ -39,6 +39,19 @@ int main(void) {
         if (pthread_create(&thread, NULL, worker, &value) != 0) { say("app: no thread\n"); return 3; }
         pthread_join(thread, NULL);
         if (value != 42) { say("app: wrong value\n"); return 4; }
+        // Grand Central Dispatch: ten blocks on a background queue, then wait.
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_queue_t background = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+        __block _Atomic int ran = 0;
+        say("app: dispatching\n");
+        for (int i = 0; i < 10; i++)
+            dispatch_group_async(group, background, ^{ ran++; });
+        if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+            say("app: queue timed out\n");
+            return 5;
+        }
+        if (ran != 10) { say("app: blocks missing\n"); return 6; }
+        say("app: background queue ok\n");
         say("app: all checks passed\n");
     }
     return 0;
