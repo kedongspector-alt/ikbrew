@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       offsets:
-        description: hex offsets into dyld, space separated
+        description: 0x offsets or literal string fragments, one per line
         required: true
 
 jobs:
@@ -24,4 +24,4 @@ jobs:
           OFFSETS: ${{ inputs.offsets }}
         run: |
           DYLD=$(find "$RUNNER_TEMP/dyld" -type f -name dyld | head -1)
-          python3 tools/disasm_around.py "$DYLD" $OFFSETS
+          printf '%s\n' "$OFFSETS" | tr '|' '\n' | tr '\n' '\0' | xargs -0 python3 tools/disasm_around.py "$DYLD"
