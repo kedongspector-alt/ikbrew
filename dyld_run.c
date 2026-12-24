@@ -46,6 +46,7 @@ static void fail(ik_frame *f, int err)       { f->x[0] = (uint64_t)err; f->nzcv 
 
 static ik_image g_dyld, g_main;
 static const char *g_main_path;
+static uint64_t g_stack_top; // of the guest's main thread
 
 // The only files the guest can reach, and the descriptors we opened for it.
 static int g_fds[MAX_FDS];
@@ -174,6 +175,12 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
     static uint8_t value[4096];
     size_t len = sizeof value;
     if (newp) { fail(f, EPERM); return; }
+    // The guest's main stack is ours to give it. The host's answer would have
+    // libpthread treat the app's own stack as the guest's.
+    if (name ? strcmp(name, "kern.usrstack64") == 0 : mib_is("kern.usrstack64", mib, count)) {
+        give_sysctl(f, &g_stack_top, sizeof g_stack_top, oldp, oldlenp);
+        return;
+    }
     int result = name ? sysctlbyname(name, value, &len, NULL, 0)
                       : sysctl(mib, (u_int)count, value, &len, NULL, 0);
     if (result != 0) {
@@ -281,6 +288,7 @@ static void dyld_syscall(ik_frame *f) {
             }
             // The kernel cannot fault a lazy cache page in; do it first.
             for (int i = 0; i < 8; i++) cache_ensure(f->x[i], i ? 256 : 4096);
+            ik_log("  calling\n"); // the last line seen if the kernel kills us
             f->x[0] = ik_raw_trap(f->x, num);
             ik_log("  -> 0x%llx\n", (unsigned long long)f->x[0]);
             return;
@@ -494,6 +502,7 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     ik_guest_tsd = (uint64_t)tsd; // until dyld installs its own
     g_calls = g_quiet = 0;
     g_main_path = main_path;
+    g_stack_top = (uint64_t)stack + STACK_BYTES;
     g_fd_count = 0;
     int code = ik_execute(dyld_syscall, g_dyld.entry, dyld_stack(stack), 0, NULL);
     ik_log("ended with code %d after %d calls (+%d routine)\n", code, g_calls, g_quiet);
