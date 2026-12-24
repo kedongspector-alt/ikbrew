@@ -26,7 +26,11 @@ extern const uint8_t guest_blob[], guest_blob_end[];
     self.output.text = [NSString stringWithFormat:@"%@\n\nLast run:\n%@",
         ik_jit_ready() ? @"JIT: ready" : @"JIT: off (enable with StikDebug)", last ?: @"(none)"];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, self.output]];
+    UIButton *probe = [UIButton buttonWithType:UIButtonTypeSystem];
+    [probe setTitle:@"Run probe" forState:UIControlStateNormal];
+    [probe addTarget:self action:@selector(runProbe) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 12;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -39,6 +43,12 @@ extern const uint8_t guest_blob[], guest_blob_end[];
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
     ]];
+}
+
+- (void)runProbe {
+    static char log[8192];
+    ik_probe(log, sizeof log);
+    self.output.text = [NSString stringWithUTF8String:log];
 }
 
 - (void)runGuest {

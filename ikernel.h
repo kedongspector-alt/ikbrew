@@ -11,6 +11,12 @@ void ik_set_trace_path(const char *path);
 // Appends to the current run's log.
 void ik_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+// Starts a fresh log for a run.
+void ik_begin_log(char *log, size_t log_size);
+
+// Reports whether a second shared cache could fit in this process.
+bool ik_probe(char *log, size_t log_size);
+
 // Loads the Mach-O at `path`, runs it and writes a trace into `log`.
 // Returns true if it exited 0.
 bool ik_run_guest(const char *path, char *log, size_t log_size);

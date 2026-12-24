@@ -154,7 +154,7 @@ static uint8_t *build_stack(long *argc, char ***argv) {
     return top - 64;
 }
 
-bool ik_run_guest(const char *path, char *log, size_t log_size) {
+void ik_begin_log(char *log, size_t log_size) {
     g_log = log;
     g_log_size = log_size;
     g_log_used = 0;
@@ -162,6 +162,10 @@ bool ik_run_guest(const char *path, char *log, size_t log_size) {
 
     if (g_trace_fd >= 0) close(g_trace_fd);
     g_trace_fd = g_trace_path[0] ? open(g_trace_path, O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1;
+}
+
+bool ik_run_guest(const char *path, char *log, size_t log_size) {
+    ik_begin_log(log, log_size);
 
     if (!ik_jit_ready()) {
         ik_log("blocked: no JIT. Enable it with StikDebug, then run again.\n");
