@@ -33,7 +33,7 @@ jobs:
         run: |
           mkdir -p Payload/Brew.app
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
-            -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation \
+            -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics \
             main.m ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
           cp Info.plist Payload/Brew.app/
           codesign -f -s - --entitlements Brew.entitlements Payload/Brew.app
