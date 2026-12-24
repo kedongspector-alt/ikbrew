@@ -30,31 +30,76 @@ static volatile sig_atomic_t g_probing;
 // (by sample number) between code that loads through x0 and data.
 static bool is_code_page(size_t page_index) { return (page_index / g_stride) % 2 == 0; }
 
-static bool fill_page(size_t index) {
-    uint8_t *target = g_base + index * g_page;
+// Three ways to turn a no-access page into runnable code. FLIP changes the
+// protection of the page in place; the other two never do.
+typedef enum { FILL_FLIP, FILL_FRESH, FILL_MOVE, FILL_METHODS } fill_t;
+static const char *const k_fill_names[] = { "mprotect in place", "fresh RX page on top", "move a filled page in" };
+static fill_t g_method;
+
+static void code_bytes(uint32_t *insn) {
+    insn[0] = 0xF9400000u; // ldr x0, [x0]
+    insn[1] = 0xD65F03C0u; // ret
+}
+
+// Writes the code through a temporary RW alias of `page`.
+static bool write_through_alias(uint8_t *page) {
     vm_address_t rw = 0;
     vm_prot_t cur = 0, max = 0;
     if (vm_remap(mach_task_self(), &rw, g_page, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
-                 (vm_address_t)target, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
+                 (vm_address_t)page, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
         return false;
     bool ok = mprotect((void *)rw, g_page, PROT_READ | PROT_WRITE) == 0;
-    bool code = is_code_page(index);
-    if (ok) {
-        if (code) {
-            uint32_t *insn = (uint32_t *)rw;
-            insn[0] = 0xF9400000u; // ldr x0, [x0]
-            insn[1] = 0xD65F03C0u; // ret
-        } else {
-            *(uint64_t *)rw = index;
-        }
-    }
+    if (ok) code_bytes((uint32_t *)rw);
     vm_deallocate(mach_task_self(), rw, g_page);
-    if (!ok || mprotect(target, g_page, code ? PROT_READ | PROT_EXEC : PROT_READ | PROT_WRITE) != 0)
-        return false;
-    if (code) sys_icache_invalidate(target, 8);
+    return ok;
+}
+
+static bool fill_code(uint8_t *target) {
+    if (g_method == FILL_FLIP)
+        return write_through_alias(target) && mprotect(target, g_page, PROT_READ | PROT_EXEC) == 0;
+
+    if (g_method == FILL_FRESH)
+        return mmap(target, g_page, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == target &&
+               write_through_alias(target);
+
+    uint8_t *staging = mmap(NULL, g_page, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (staging == MAP_FAILED) return false;
+    bool ok = write_through_alias(staging);
+    if (ok) {
+        sys_icache_invalidate(staging, 8);
+        vm_address_t at = (vm_address_t)target;
+        vm_prot_t cur = 0, max = 0;
+        ok = vm_remap(mach_task_self(), &at, g_page, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                      mach_task_self(), (vm_address_t)staging, FALSE, &cur, &max,
+                      VM_INHERIT_NONE) == KERN_SUCCESS;
+    }
+    munmap(staging, g_page);
+    return ok;
+}
+
+static bool fill_page(size_t index) {
+    uint8_t *target = g_base + index * g_page;
+    if (is_code_page(index)) {
+        if (!fill_code(target)) return false;
+        sys_icache_invalidate(target, 8);
+    } else {
+        if (mprotect(target, g_page, PROT_READ | PROT_WRITE) != 0) return false;
+        *(uint64_t *)target = index;
+    }
     g_done[index] = 1;
     g_filled++;
     return true;
+}
+
+static void log_protection(const void *addr) {
+    vm_address_t at = (vm_address_t)addr;
+    vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64,
+                     (vm_region_info_t)&info, &count, &object) == KERN_SUCCESS)
+        ik_log("  protection %d, max %d\n", info.protection, info.max_protection);
 }
 
 // A first touch is filled and retried. Anything else is a real fault.
@@ -65,9 +110,19 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
         size_t index = (size_t)(addr - g_base) / g_page;
         if (!g_done[index] && fill_page(index)) return;
     }
-    ik_log("FAULT sig %d addr %p after %zu fills (%s)\n", sig, info->si_addr, g_filled, strerror(errno));
+    ik_log("  FAULT sig %d addr %p after %zu fills\n", sig, info->si_addr, g_filled);
     if (g_probing) siglongjmp(g_recover, 1);
     signal(sig, SIG_DFL);
+}
+
+// Runs one code page that loads from one data page; both start untouched.
+static bool run_pair(size_t pair) {
+    size_t data_index = (2 * pair + 1) * g_stride;
+    uint8_t *code = g_base + 2 * pair * g_stride * g_page;
+    uint64_t *data = (uint64_t *)(g_base + data_index * g_page);
+    uint64_t got = ((uint64_t (*)(const void *))code)(data);
+    data[1] = got; // data stays writable
+    return got == data_index && data[1] == data_index;
 }
 
 static uint64_t footprint_mb(void) {
@@ -111,30 +166,43 @@ bool ik_probe(char *log, size_t log_size) {
         return false;
     }
 
-    uint64_t before = footprint_mb();
-    ik_log("footprint before: %llu MB\n", (unsigned long long)before);
     static volatile size_t pairs; // static: must survive siglongjmp
+    static volatile int winner;
     static volatile bool ok;
+    winner = -1;
+    for (volatile int m = 0; m < FILL_METHODS; m++) {
+        g_method = (fill_t)m;
+        ik_log("method %d, %s:\n", m, k_fill_names[m]);
+        bool works = false;
+        g_probing = 1;
+        if (sigsetjmp(g_recover, 1) == 0) works = run_pair((size_t)m);
+        g_probing = 0;
+        log_protection(g_base + 2 * (size_t)m * g_stride * g_page);
+        ik_log("  %s\n", works ? "runs" : "failed");
+        if (works && winner < 0) winner = m;
+    }
+    if (winner < 0) {
+        ik_log("lazy loading: FAILED\n");
+        munmap(g_base, g_size);
+        free(g_done);
+        return false;
+    }
+
+    g_method = (fill_t)winner;
+    g_filled = 0;
+    uint64_t before = footprint_mb();
+    ik_log("bulk test with method %d, footprint %llu MB\n", (int)winner, (unsigned long long)before);
     pairs = 0;
     ok = false;
     uint64_t start = mach_absolute_time();
     g_probing = 1;
     if (sigsetjmp(g_recover, 1) == 0) {
-        for (size_t i = 0; i < PAIRS; i++) {
-            size_t data_index = (2 * i + 1) * g_stride;
-            uint8_t *code = g_base + 2 * i * g_stride * g_page;
-            uint64_t *data = (uint64_t *)(g_base + data_index * g_page);
-            // Calling faults on the code page, then its load faults on the data page.
-            uint64_t got = ((uint64_t (*)(const void *))code)(data);
-            data[1] = got; // data stays writable
-            if (got != data_index || data[1] != data_index) {
-                ik_log("wrong value at pair %zu\n", i);
-                break;
-            }
+        for (size_t i = FILL_METHODS; i < PAIRS; i++) {
+            if (!run_pair(i)) { ik_log("wrong value at pair %zu\n", i); break; }
             pairs++;
             if (pairs % 512 == 0) ik_log("%zu pairs ok\n", (size_t)pairs);
         }
-        ok = pairs == PAIRS;
+        ok = pairs == PAIRS - FILL_METHODS;
     }
     g_probing = 0;
 
