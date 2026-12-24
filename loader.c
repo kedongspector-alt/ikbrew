@@ -117,7 +117,8 @@ static bool parse(const uint8_t *file, size_t len, size_t page, bool dynamic_ok,
             struct segment_command_64 s;
             if (lc.cmdsize < sizeof s) { ik_log("short segment command\n"); return false; }
             memcpy(&s, cmd, sizeof s);
-            bool skip = s.maxprot == 0 || strncmp(s.segname, SEG_LINKEDIT, 16) == 0; // __PAGEZERO too
+            // __LINKEDIT is mapped: dyld reads its own fixup chains from it.
+            bool skip = s.maxprot == 0; // __PAGEZERO
             if (!skip) {
                 if (out->count == MAX_SEGMENTS ||
                     s.nsects > (lc.cmdsize - sizeof s) / sizeof(struct section_64) ||

@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -70,6 +71,32 @@ void ik_log(const char *fmt, ...) {
     g_log_used += (size_t)n;
 }
 
+// "name+0xoffset" for an address inside a loaded image.
+static void log_address(const char *label, uint64_t address) {
+    for (int i = 0; i < g_image_count; i++) {
+        uint64_t base = (uint64_t)g_images[i].base;
+        if (address >= base && address - base < g_images[i].size) {
+            ik_log("%s %s+0x%llx\n", label, g_images[i].name, (unsigned long long)(address - base));
+            return;
+        }
+    }
+    ik_log("%s 0x%llx\n", label, (unsigned long long)address);
+}
+
+// Follows the frame pointer chain, reading through the VM layer so that a
+// broken chain ends the walk instead of faulting again.
+static void log_backtrace(uint64_t fp) {
+    for (int i = 0; i < 12 && fp; i++) {
+        uint64_t frame[2];
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof frame, (vm_address_t)frame, &got)
+                != KERN_SUCCESS || got != sizeof frame || !frame[1])
+            break;
+        log_address("  from", frame[1] & 0x0000007fffffffffull);
+        fp = frame[0];
+    }
+}
+
 // A faulting guest is reported and abandoned instead of taking the app down.
 static void on_fault(int sig, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
@@ -77,13 +104,9 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     uint64_t lr = uc->uc_mcontext->__ss.__lr;
     ik_log("FAULT sig %d addr %p pc 0x%llx lr 0x%llx\n", sig, info->si_addr,
            (unsigned long long)pc, (unsigned long long)lr);
-    for (int i = 0; i < g_image_count; i++) {
-        uint64_t base = (uint64_t)g_images[i].base;
-        if (pc >= base && pc - base < g_images[i].size)
-            ik_log("pc is %s+0x%llx\n", g_images[i].name, (unsigned long long)(pc - base));
-        if (lr >= base && lr - base < g_images[i].size)
-            ik_log("lr is %s+0x%llx\n", g_images[i].name, (unsigned long long)(lr - base));
-    }
+    log_address("pc is", pc);
+    log_address("lr is", lr);
+    log_backtrace(uc->uc_mcontext->__ss.__fp);
     if (g_in_guest) siglongjmp(g_fault, 1);
     signal(sig, SIG_DFL);
 }
