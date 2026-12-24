@@ -55,7 +55,22 @@ static int g_fds[MAX_FDS];
 static int g_fd_count;
 static char g_fd_paths[MAX_FDS][256]; // the guest's name for each one
 
+// /data is the one folder the guest may change. It is a real folder of ours.
+static bool is_data(const char *guest) {
+    return (strcmp(guest, "/data") == 0 || strncmp(guest, "/data/", 6) == 0) && !strstr(guest, "..");
+}
+
 static const char *host_path(const char *guest) {
+    if (is_data(guest)) {
+        static char data[2][1024]; // two, so rename can hold both names
+        static int which;
+        char *out = data[which ^= 1];
+        strlcpy(out, g_main_path, sizeof data[0]);
+        char *slash = strrchr(out, '/');
+        if (slash) *slash = 0;
+        strlcat(out, guest, sizeof data[0]);
+        return out;
+    }
     // The guest's root is an ordinary folder of ours (where the program lives).
     static char root[1024];
     if (strcmp(guest, "/") == 0) {
@@ -86,11 +101,13 @@ static void close_fds(void) {
     g_fd_count = 0;
 }
 
-static void guest_open(ik_frame *f, const char *path) {
+static void guest_open(ik_frame *f, const char *path, int flags, int mode) {
     ik_log("  path: %s\n", path);
     const char *real = host_path(path);
     if (!real || g_fd_count == MAX_FDS) { fail(f, ENOENT); return; }
-    int fd = open(real, strcmp(real, "/dev/null") == 0 ? O_RDWR : O_RDONLY);
+    int fd;
+    if (is_data(path)) fd = open(real, flags, mode);
+    else fd = open(real, strcmp(real, "/dev/null") == 0 ? O_RDWR : O_RDONLY);
     if (fd < 0) { fail(f, errno); return; }
     strlcpy(g_fd_paths[g_fd_count], path, sizeof g_fd_paths[0]);
     g_fds[g_fd_count++] = fd;
@@ -354,6 +371,14 @@ static void dyld_syscall(ik_frame *f) {
     case 1:
         ik_exit_guest((int)a);
     case 4: case 397: {
+        if (owns_fd(a) && is_data(fd_path(a))) { // a real file
+            static uint8_t chunk[1u << 16];
+            size_t len = c < sizeof chunk ? (size_t)c : sizeof chunk;
+            if (!copy_in(chunk, b, len)) { fail(f, EFAULT); return; }
+            ssize_t wrote = write((int)a, chunk, len);
+            if (wrote < 0) fail(f, errno); else done(f, (uint64_t)wrote);
+            return;
+        }
         char text[512];
         size_t n = c < sizeof text - 1 ? (size_t)c : sizeof text - 1;
         if (!copy_in(text, b, n)) { fail(f, EFAULT); return; }
@@ -365,13 +390,13 @@ static void dyld_syscall(ik_frame *f) {
     case 520: case 521: // (namespace, code, payload, size, reason string)
         ik_log("  guest aborted: %s\n", guest_string(f->x[4]));
         ik_exit_guest(-3);
-    case 5: case 398: guest_open(f, guest_string(a)); return;
+    case 5: case 398: guest_open(f, guest_string(a), (int)b, (int)c); return;
     case 463: { // openat: join a relative path onto the directory we opened
         static char full[512];
         const char *rel = guest_string(b), *dir = fd_path(a);
         if (rel[0] == '/' || !dir) strlcpy(full, rel, sizeof full);
         else snprintf(full, sizeof full, "%s%s%s", dir, strcmp(dir, "/") ? "/" : "", rel);
-        guest_open(f, full);
+        guest_open(f, full, (int)c, (int)f->x[3]);
         return;
     }
     case 6: case 399:
@@ -504,6 +529,29 @@ static void dyld_syscall(ik_frame *f) {
         guest_sysctl(f, NULL, 0, name, c, f->x[3], f->x[4]);
         return;
     }
+    case 10: case 136: case 137: { // unlink, mkdir, rmdir: inside /data only
+        const char *path = guest_string(a);
+        ik_log("  path: %s\n", path);
+        if (!is_data(path)) { fail(f, EPERM); return; }
+        const char *real = host_path(path);
+        int result = num == 10 ? unlink(real) : num == 137 ? rmdir(real) : mkdir(real, (mode_t)b);
+        if (result) fail(f, errno); else done(f, 0);
+        return;
+    }
+    case 128: { // rename, inside /data only
+        char from[512];
+        strlcpy(from, guest_string(a), sizeof from);
+        const char *to = guest_string(b);
+        if (!is_data(from) || !is_data(to)) { fail(f, EPERM); return; }
+        const char *real_from = host_path(from), *real_to = host_path(to);
+        if (rename(real_from, real_to)) fail(f, errno); else done(f, 0);
+        return;
+    }
+    case 201: // ftruncate
+        if (!owns_fd(a) || !is_data(fd_path(a))) fail(f, EBADF);
+        else if (ftruncate((int)a, (off_t)b)) fail(f, errno);
+        else done(f, 0);
+        return;
     case 90: // dup2: the guest's 0..2 are virtual, so the app's own are left alone
         if (!owns_fd(a) || b > 2) fail(f, EBADF); else done(f, b);
         return;
@@ -632,6 +680,7 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     g_main_path = main_path;
     g_stack_top = (uint64_t)stack + STACK_BYTES;
     g_fd_count = 0;
+    mkdir(host_path("/data"), 0700);
     int code = ik_execute(dyld_syscall, g_dyld.entry, dyld_stack(stack), 0, NULL);
     ik_log("ended with code %d after %d calls (+%d routine)\n", code, g_calls, g_quiet);
     ik_fault_hook = NULL;
