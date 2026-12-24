@@ -253,6 +253,23 @@ static bool guest_owns(vm_address_t at, vm_size_t size) {
     return false;
 }
 
+// The kernel lets a task register its restartable ranges once, and the app's
+// own Objective-C runtime already has. Answer the guest's request ourselves
+// (task_restartable.defs, subsystem 8000) with a plain MIG success reply.
+static bool answered_locally(uint64_t message) {
+    mach_msg_header_t header;
+    if (!copy_in(&header, message, sizeof header)) return false;
+    ik_log("  message id %d\n", header.msgh_id);
+    if (header.msgh_id != 8000 && header.msgh_id != 8001) return false;
+    struct { mach_msg_header_t head; uint8_t ndr[8]; kern_return_t result; } reply = { 0 };
+    reply.head.msgh_bits = MACH_MSGH_BITS(0, MACH_MSG_TYPE_MOVE_SEND_ONCE);
+    reply.head.msgh_size = sizeof reply;
+    reply.head.msgh_local_port = header.msgh_local_port;
+    reply.head.msgh_id = header.msgh_id + 100;
+    reply.ndr[4] = 1; // little endian integers, as in NDR_record
+    return copy_out(message, &reply, sizeof reply);
+}
+
 static void dyld_syscall(ik_frame *f) {
     if (routine(f)) return;
     if (++g_calls > MAX_CALLS) {
@@ -314,6 +331,7 @@ static void dyld_syscall(ik_frame *f) {
             }
             // The kernel cannot fault a lazy cache page in; do it first.
             for (int i = 0; i < 8; i++) cache_ensure(f->x[i], i ? 256 : 4096);
+            if ((num == -47 || num == -31) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             f->x[0] = ik_raw_trap(f->x, num);
             ik_log("  -> 0x%llx\n", (unsigned long long)f->x[0]);
