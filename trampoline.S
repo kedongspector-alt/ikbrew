@@ -68,15 +68,14 @@ _ik_trampoline:
     add  sp, sp, #672
     ret
 
-// StikDebug universal script: x16 selects the command, args in x0/x1.
-.globl _jit26_detach
-_jit26_detach:
-    mov  x16, #0
-    brk  #0xf00d
-    ret
-
-.globl _jit26_prepare
-_jit26_prepare:
-    mov  x16, #1
-    brk  #0xf00d
-    ret
+// ik_enter(entry, sp, argc, argv): switch to the guest's stack and jump. The
+// guest never returns; it leaves through the exit syscall.
+.globl _ik_enter
+_ik_enter:
+    mov  x9, x0
+    mov  sp, x1
+    mov  x0, x2
+    mov  x1, x3
+    mov  x29, #0
+    mov  x30, #0
+    br   x9

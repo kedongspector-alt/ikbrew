@@ -6,12 +6,23 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Build the guest
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -O1 -Wall \
+            -Wl,-e,_start guest.c -o guest.macho
+          otool -hl guest.macho
+      - name: Test the loader on this Mac
+        run: |
+          xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
+            ikernel.c loader.c trampoline.S test_host.c -o test_host
+          ./test_host guest.macho
       - name: Compile
         run: |
           mkdir -p Payload/Brew.app
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
             -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation \
-            main.m ikernel.c trampoline.S guest.S -o Payload/Brew.app/Brew
+            main.m ikernel.c loader.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
           cp Info.plist Payload/Brew.app/
       - name: Package
         run: zip -r Brew.ipa Payload

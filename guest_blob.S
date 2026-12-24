@@ -1,0 +1,9 @@
+// Carries the built guest inside the app binary, so the sideload signer never
+// sees it as a second Mach-O. The app writes it out to a file and loads that.
+.section __DATA,__const
+.globl _guest_blob
+.globl _guest_blob_end
+.p2align 3
+_guest_blob:
+    .incbin "guest.macho"
+_guest_blob_end:

@@ -1,6 +1,8 @@
 #import <UIKit/UIKit.h>
 #include "ikernel.h"
 
+extern const uint8_t guest_blob[], guest_blob_end[];
+
 @interface ViewController : UIViewController
 @property (nonatomic, strong) UITextView *output;
 @end
@@ -40,8 +42,17 @@
 }
 
 - (void)runGuest {
-    char log[4096];
-    bool ok = ik_run_guest(log, sizeof log);
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *sample = [docs stringByAppendingPathComponent:@"sample.macho"];
+    NSData *blob = [NSData dataWithBytes:guest_blob length:(NSUInteger)(guest_blob_end - guest_blob)];
+    [blob writeToFile:sample atomically:YES];
+
+    // Your own guest.macho in the app's Files folder wins over the sample.
+    NSString *path = [docs stringByAppendingPathComponent:@"guest.macho"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:path]) path = sample;
+
+    static char log[8192];
+    bool ok = ik_run_guest(path.fileSystemRepresentation, log, sizeof log);
     self.output.text = [NSString stringWithFormat:@"%s\n%@", log, ok ? @"PASS" : @"FAIL"];
 }
 @end
