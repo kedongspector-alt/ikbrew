@@ -3,6 +3,7 @@
 #include "loader.h"
 #include "kernel_internal.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -19,6 +20,7 @@
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define CS_OPS_STATUS 0
+extern const void *_dyld_get_shared_cache_range(size_t *length);
 #define CS_DEBUGGED   0x10000000u
 
 extern _Noreturn void ik_enter(const void *entry, void *sp, long argc, char **argv);
@@ -78,7 +80,20 @@ static void log_address(const char *label, uint64_t address) {
     for (int i = 0; i < g_image_count; i++) {
         uint64_t base = (uint64_t)g_images[i].base;
         if (address >= base && address - base < g_images[i].size) {
-            ik_log("%s %s+0x%llx\n", label, g_images[i].name, (unsigned long long)(address - base));
+            uint64_t offset = address - base;
+            // The guest cache is a copy of this system's, so the app's own copy
+            // can name the function at the same offset.
+            Dl_info info;
+            size_t host_size = 0;
+            const uint8_t *host = _dyld_get_shared_cache_range(&host_size);
+            if (strcmp(g_images[i].name, "cache") == 0 && host && offset < host_size &&
+                dladdr(host + offset, &info) && info.dli_sname) {
+                const char *file = strrchr(info.dli_fname, '/');
+                ik_log("%s %s+0x%llx %s %s\n", label, g_images[i].name, (unsigned long long)offset,
+                       file ? file + 1 : info.dli_fname, info.dli_sname);
+            } else {
+                ik_log("%s %s+0x%llx\n", label, g_images[i].name, (unsigned long long)offset);
+            }
             return;
         }
     }
