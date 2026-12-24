@@ -12,6 +12,7 @@ size_t cache_span(void);
 bool cache_fill(uint64_t address);    // true if `address` was an untouched page, now filled
 void cache_ensure(uint64_t address, size_t length); // fill before the kernel reads it
 void cache_report(void);
+const char *cache_path(void);         // the main cache file
 
 // Cache code is patched with `brk` instead of branches: no stub can be within
 // branch range of everywhere in a region this large.

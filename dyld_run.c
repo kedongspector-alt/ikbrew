@@ -64,6 +64,9 @@ static const char *host_path(const char *guest) {
     // The console is a sink too; writes are logged whatever the descriptor.
     if (strcmp(guest, "/dev/null") == 0 || strcmp(guest, "/dev/console") == 0) return "/dev/null";
     if (strcmp(guest, GUEST_EXEC) == 0) return g_main_path;
+    // Other files of the cache set, which dyld may open for itself.
+    size_t stem = strlen(cache_path());
+    if (stem && strncmp(guest, cache_path(), stem) == 0 && !strstr(guest, "..")) return guest;
     return NULL;
 }
 
@@ -303,6 +306,14 @@ static void dyld_syscall(ik_frame *f) {
             if (pread((int)fd, at, (size_t)b, (off_t)offset) < 0) { munmap(at, (size_t)b); fail(f, errno); return; }
         }
         done(f, (uint64_t)at);
+        return;
+    }
+    case 427: { // fsgetpath(buf, buflen, fsid, objid): only the cache file
+        const char *path = cache_path();
+        size_t len = strlen(path) + 1;
+        if (b < len) fail(f, ENOSPC);
+        else if (!copy_out(a, path, len)) fail(f, EFAULT);
+        else done(f, len);
         return;
     }
     case 294: { // shared_region_check_np(uint64_t *base): "already mapped, here"

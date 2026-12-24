@@ -48,6 +48,9 @@ static int g_region_count, g_fds[MAX_FILES], g_fd_count;
 static uint8_t *g_base, *g_state; // state: one byte per page, 1 = filled
 static uint64_t g_low, g_span, g_filled, g_code_filled;
 static size_t g_page;
+static char g_main_file[1024];
+
+const char *cache_path(void) { return g_main_file; }
 
 uint8_t *cache_base(void) { return g_base; }
 size_t cache_span(void) { return g_base ? (size_t)g_span : 0; }
@@ -71,7 +74,9 @@ static bool add_file(const char *path, uint64_t *dynamic_at, uint64_t *dynamic_s
     uint64_t region_start, dynamic[2];
     memcpy(&region_start, header + HDR_SHARED_REGION_START, 8);
     memcpy(dynamic, header + HDR_DYNAMIC_DATA, sizeof dynamic);
-    if (strstr(path, "arm64e") && !strchr(strrchr(path, '/'), '.') && dynamic[1]) {
+    bool main_file = !strchr(strrchr(path, '/'), '.');
+    if (main_file) strlcpy(g_main_file, path, sizeof g_main_file);
+    if (main_file && dynamic[1]) {
         *dynamic_at = region_start + dynamic[0];
         *dynamic_size = dynamic[1];
     }
@@ -154,13 +159,20 @@ bool cache_map(void) {
         }
     }
     // The kernel normally writes a small "dynamic data" block after the cache.
-    // An empty one is treated by dyld as absent.
+    // dyld requires it. Layout (DyldSharedCache::DynamicRegion): 16 byte magic,
+    // then the id of the cache file, which dyld turns back into a path with
+    // fsgetpath. We answer that call, so any non-zero id will do.
     if (dynamic_at) {
         uint8_t *at = g_base + (dynamic_at - g_low);
         size_t size = ((size_t)dynamic_size + g_page - 1) & ~(g_page - 1);
         if ((uint64_t)(at - g_base) + size <= g_span &&
             mmap(at, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == at)
+        {
+            static const uint64_t file_id[2] = { 1, 1 };
+            memcpy(at, "dyld_data    v3", 16);
+            memcpy(at + 16, file_id, sizeof file_id);
             memset(g_state + (at - g_base) / g_page, 1, size / g_page);
+        }
     }
     ik_log("cache: %d files, %d mappings (%d file backed), %llu MB at %p (moved by 0x%llx)\n",
            g_fd_count, g_region_count, direct, (unsigned long long)(g_span >> 20), g_base,
