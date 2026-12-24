@@ -19,6 +19,11 @@ def main(binary, targets):
     functions.append((name, body))
     for target in targets:
         for name, body in functions:
+            if target == "fn:" + name:
+                print(f"=== {target}")
+                for _, line in body:
+                    print(line)
+                continue
             if target.startswith("0x"):
                 offset = int(target, 16)
                 hits = [a for a, _ in body if a == offset]
