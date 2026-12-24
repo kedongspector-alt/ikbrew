@@ -112,7 +112,8 @@ static bool inside(uint64_t addr, uint64_t len, const uint8_t *start, size_t siz
 
 void ik_dispatch(ik_frame *f) {
     int64_t num = (int64_t)f->x[16];
-    ik_log("[svc %lld]\n", (long long)num);
+    // write is not traced, so the trace does not split the guest's own output.
+    if (num != 4) ik_log("[svc %lld]\n", (long long)num);
 
     switch (num) {
     case 1: // exit
