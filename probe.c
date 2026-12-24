@@ -1,16 +1,11 @@
-// Milestone 3 probe: can a second shared cache live in this process?
-//   1. where the host's own cache sits
-//   2. what address space is free and how much can be reserved
-//   3. whether code runs from large two-view (RX + RW alias) mappings
+// Lazy-loading probe: reserve a shared-cache-sized region with no access, fill
+// each page the first time it is touched, and measure what that costs.
 #include "ikernel.h"
 
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
-#include <TargetConditionals.h>
-#if TARGET_OS_IPHONE
-#include <os/proc.h>
-#endif
+#include <mach/mach_time.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -21,194 +16,79 @@
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
-#define MB          (1ull << 20)
-#define SHARED_BASE 0x180000000ull // arm64 shared region base
-#define GAPS        5
-#define WINDOW      (64 * MB)
-#define CS_OPS_ENTITLEMENTS_BLOB 7
+#define MB    (1ull << 20)
+#define PAIRS 2048 // one code page plus one data page each
 
-extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
-
+// The region and which of its pages have been filled.
+static uint8_t *g_base;
+static size_t g_size, g_page, g_stride, g_filled;
+static uint8_t *g_done; // one byte per page
 static sigjmp_buf g_recover;
 static volatile sig_atomic_t g_probing;
 
+// Stands in for "copy this page out of the guest's cache file". Pages alternate
+// (by sample number) between code that loads through x0 and data.
+static bool is_code_page(size_t page_index) { return (page_index / g_stride) % 2 == 0; }
+
+static bool fill_page(size_t index) {
+    uint8_t *target = g_base + index * g_page;
+    vm_address_t rw = 0;
+    vm_prot_t cur = 0, max = 0;
+    if (vm_remap(mach_task_self(), &rw, g_page, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                 (vm_address_t)target, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
+        return false;
+    bool ok = mprotect((void *)rw, g_page, PROT_READ | PROT_WRITE) == 0;
+    bool code = is_code_page(index);
+    if (ok) {
+        if (code) {
+            uint32_t *insn = (uint32_t *)rw;
+            insn[0] = 0xF9400000u; // ldr x0, [x0]
+            insn[1] = 0xD65F03C0u; // ret
+        } else {
+            *(uint64_t *)rw = index;
+        }
+    }
+    vm_deallocate(mach_task_self(), rw, g_page);
+    if (!ok || mprotect(target, g_page, code ? PROT_READ | PROT_EXEC : PROT_READ | PROT_WRITE) != 0)
+        return false;
+    if (code) sys_icache_invalidate(target, 8);
+    g_done[index] = 1;
+    g_filled++;
+    return true;
+}
+
+// A first touch is filled and retried. Anything else is a real fault.
 static void on_fault(int sig, siginfo_t *info, void *context) {
     (void)context;
-    ik_log("  FAULT sig %d addr %p\n", sig, info->si_addr);
+    uint8_t *addr = info->si_addr;
+    if (addr >= g_base && addr < g_base + g_size) {
+        size_t index = (size_t)(addr - g_base) / g_page;
+        if (!g_done[index] && fill_page(index)) return;
+    }
+    ik_log("FAULT sig %d addr %p after %zu fills (%s)\n", sig, info->si_addr, g_filled, strerror(errno));
     if (g_probing) siglongjmp(g_recover, 1);
     signal(sig, SIG_DFL);
 }
 
-// What the signer actually left in the app, which may differ from what we asked for.
-static void entitlements(void) {
-    static uint8_t blob[16384];
-    if (csops(getpid(), CS_OPS_ENTITLEMENTS_BLOB, blob, sizeof blob - 1) != 0) {
-        ik_log("entitlements: unreadable (%s)\n", strerror(errno));
-    } else {
-        size_t len = ((size_t)blob[4] << 24) | ((size_t)blob[5] << 16) | ((size_t)blob[6] << 8) | blob[7];
-        if (len < 8 || len >= sizeof blob) len = 8;
-        blob[len] = 0;
-        const char *xml = (const char *)blob + 8;
-        ik_log("increased-memory-limit: %s\n", strstr(xml, "increased-memory-limit") ? "signed in" : "absent");
-        ik_log("extended-virtual-addressing: %s\n", strstr(xml, "extended-virtual-addressing") ? "signed in" : "absent");
-    }
-#if TARGET_OS_IPHONE
-    ik_log("memory available: %llu MB\n", (unsigned long long)(os_proc_available_memory() / MB));
-#endif
-}
-
-static void host_cache(void) {
-    size_t len = 0;
-    const void *base = _dyld_get_shared_cache_range(&len);
-    if (!base) { ik_log("host cache: not reported\n"); return; }
-    ik_log("host cache: %p + %llu MB\n", base, (unsigned long long)(len / MB));
-}
-
-typedef struct { uint64_t at, size; } gap_t;
-
-static void free_gaps(void) {
-    gap_t best[GAPS] = { { 0, 0 } };
-    vm_address_t at = 0;
-    uint64_t previous_end = 0;
-    for (;;) {
-        vm_size_t size = 0;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t object = MACH_PORT_NULL;
-        if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64,
-                         (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS)
-            break;
-        uint64_t gap = previous_end && at > previous_end ? at - previous_end : 0;
-        for (int i = 0; i < GAPS; i++) {
-            if (gap <= best[i].size) continue;
-            memmove(&best[i + 1], &best[i], (size_t)(GAPS - 1 - i) * sizeof best[0]);
-            best[i] = (gap_t){ previous_end, gap };
-            break;
-        }
-        previous_end = (uint64_t)at + size;
-        if ((uint64_t)at + size <= (uint64_t)at) break;
-        at += size;
-    }
-    ik_log("largest gaps between regions:\n");
-    for (int i = 0; i < GAPS && best[i].size; i++)
-        ik_log("  0x%llx  %llu MB\n", (unsigned long long)best[i].at,
-               (unsigned long long)(best[i].size / MB));
-    ik_log("last region ends 0x%llx\n", (unsigned long long)previous_end);
-}
-
-// VM_FLAGS_FIXED without OVERWRITE fails on occupied space, so this is safe.
-static void try_fixed(uint64_t address) {
-    vm_address_t at = (vm_address_t)address;
-    kern_return_t kr = vm_allocate(mach_task_self(), &at, 16 * MB, VM_FLAGS_FIXED);
-    ik_log("fixed 16 MB at 0x%llx: %s (%d)\n", (unsigned long long)address,
-           kr == KERN_SUCCESS ? "free" : "refused", kr);
-    if (kr == KERN_SUCCESS) vm_deallocate(mach_task_self(), at, 16 * MB);
-}
-
-static void largest_reservation(void) {
-    uint64_t low = 0, high = 64 * 1024; // in MB
-    while (low < high) {
-        uint64_t mid = (low + high + 1) / 2;
-        void *p = mmap(NULL, (size_t)(mid * MB), PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED) { high = mid - 1; continue; }
-        munmap(p, (size_t)(mid * MB));
-        low = mid;
-    }
-    ik_log("largest single reservation: %llu MB\n", (unsigned long long)low);
-}
-
-// Only the first and last page are touched, so this costs almost no memory.
-static bool big_jit(uint64_t megabytes) {
-    size_t size = (size_t)(megabytes * MB), page = (size_t)getpagesize();
-    void *rx = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (rx == MAP_FAILED) { ik_log("%llu MB: mmap failed: %s\n", (unsigned long long)megabytes, strerror(errno)); return false; }
-    vm_address_t rw = 0;
-    vm_prot_t cur = 0, max = 0;
-    static volatile bool ok; // static: must survive siglongjmp
-    ok = false;
-    kern_return_t kr = vm_remap(mach_task_self(), &rw, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
-                                (vm_address_t)rx, FALSE, &cur, &max, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS) {
-        ik_log("%llu MB: vm_remap failed: %d\n", (unsigned long long)megabytes, kr);
-    } else if (mprotect((void *)rw, size, PROT_READ | PROT_WRITE) != 0) {
-        ik_log("%llu MB: alias mprotect failed: %s\n", (unsigned long long)megabytes, strerror(errno));
-    } else {
-        size_t ends[2] = { 0, size - page };
-        g_probing = 1;
-        if (sigsetjmp(g_recover, 1) == 0) {
-            for (int i = 0; i < 2; i++) {
-                *(uint32_t *)(rw + ends[i]) = 0xD65F03C0u; // ret
-                sys_icache_invalidate((uint8_t *)rx + ends[i], 4);
-                ((void (*)(void))((uint8_t *)rx + ends[i]))();
-            }
-            ok = true;
-        }
-        g_probing = 0;
-        ik_log("%llu MB two-view mapping at %p: %s\n", (unsigned long long)megabytes, rx, ok ? "runs" : "FAILED");
-    }
-    if (rw) vm_deallocate(mach_task_self(), rw, size);
-    munmap(rx, size);
-    return ok;
-}
-
-// A region the size of a shared cache, written through one small RW window at a
-// time, then executed after every window is gone.
-static bool windowed_jit(size_t size) {
-    size_t page = (size_t)getpagesize();
-    size = (size + page - 1) & ~(page - 1);
-    unsigned long long mb = size / MB;
-    ik_log("windowed %llu MB: reserving...\n", mb);
-    void *rx = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (rx == MAP_FAILED) { ik_log("windowed %llu MB: mmap failed: %s\n", mb, strerror(errno)); return false; }
-
-    static volatile bool ok; // static: must survive siglongjmp
-    ok = true;
-    size_t windows = 0;
-    ik_log("writing through windows...\n");
-    for (size_t off = 0; off < size && ok; off += WINDOW) {
-        size_t len = size - off < WINDOW ? size - off : (size_t)WINDOW;
-        vm_address_t rw = 0;
-        vm_prot_t cur = 0, max = 0;
-        kern_return_t kr = vm_remap(mach_task_self(), &rw, len, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
-                                    (vm_address_t)rx + off, FALSE, &cur, &max, VM_INHERIT_NONE);
-        if (kr != KERN_SUCCESS || mprotect((void *)rw, len, PROT_READ | PROT_WRITE) != 0) {
-            ik_log("window %zu failed (%d)\n", windows, kr);
-            ok = false;
-        } else {
-            *(uint32_t *)rw = 0xD65F03C0u; // ret
-            // Flush only what was written. Flushing the whole region faults in
-            // every page of it, which is enough to get the app killed.
-            sys_icache_invalidate((uint8_t *)rx + off, 4);
-            windows++;
-        }
-        if (rw) vm_deallocate(mach_task_self(), rw, len);
-    }
-
-    if (ok) {
-        ik_log("calling %zu windows...\n", windows);
-        g_probing = 1;
-        if (sigsetjmp(g_recover, 1) == 0) {
-            for (size_t off = 0; off < size; off += WINDOW)
-                ((void (*)(void))((uint8_t *)rx + off))();
-        } else {
-            ok = false;
-        }
-        g_probing = 0;
-    }
-    ik_log("windowed %llu MB, %zu windows: %s\n", mb, windows, ok ? "runs" : "FAILED");
-    munmap(rx, size);
-    return ok;
+static uint64_t footprint_mb(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return info.phys_footprint / MB;
 }
 
 bool ik_probe(char *log, size_t log_size) {
     ik_begin_log(log, log_size);
-    entitlements();
-    host_cache();
-    free_gaps();
-    try_fixed(SHARED_BASE);
-    largest_reservation();
+    if (!ik_jit_ready()) { ik_log("blocked: no JIT. Enable it with StikDebug.\n"); return false; }
 
-    if (!ik_jit_ready()) { ik_log("large JIT test skipped: no JIT\n"); return false; }
+    size_t cache = 0;
+    if (!_dyld_get_shared_cache_range(&cache) || !cache) { ik_log("host cache size unknown\n"); return false; }
+    g_page = (size_t)getpagesize();
+    g_size = (cache + g_page - 1) & ~(g_page - 1);
+    g_stride = g_size / g_page / (PAIRS * 2);
+    g_filled = 0;
+    if (!g_stride) { ik_log("region too small for this test\n"); return false; }
+
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_fault;
@@ -216,14 +96,58 @@ bool ik_probe(char *log, size_t log_size) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
 
-    const uint64_t sizes[] = { 16, 1024 };
-    bool first_ok = false;
-    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
-        bool ok = big_jit(sizes[i]);
-        if (i == 0) first_ok = ok;
+    ik_log("reserving %llu MB with no access...\n", (unsigned long long)(g_size / MB));
+    // RX first so execute stays allowed later, then take all access away.
+    void *base = mmap(NULL, g_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (base == MAP_FAILED) { ik_log("mmap failed: %s\n", strerror(errno)); return false; }
+    g_base = base;
+    g_done = calloc(g_size / g_page, 1);
+    if (!g_done || mprotect(g_base, g_size, PROT_NONE) != 0) {
+        ik_log("setup failed: %s\n", strerror(errno));
+        free(g_done);
+        munmap(g_base, g_size);
+        return false;
     }
-    size_t cache = 0;
-    if (!_dyld_get_shared_cache_range(&cache) || !cache) return false;
-    return windowed_jit(cache) && first_ok;
+
+    uint64_t before = footprint_mb();
+    ik_log("footprint before: %llu MB\n", (unsigned long long)before);
+    static volatile size_t pairs; // static: must survive siglongjmp
+    static volatile bool ok;
+    pairs = 0;
+    ok = false;
+    uint64_t start = mach_absolute_time();
+    g_probing = 1;
+    if (sigsetjmp(g_recover, 1) == 0) {
+        for (size_t i = 0; i < PAIRS; i++) {
+            size_t data_index = (2 * i + 1) * g_stride;
+            uint8_t *code = g_base + 2 * i * g_stride * g_page;
+            uint64_t *data = (uint64_t *)(g_base + data_index * g_page);
+            // Calling faults on the code page, then its load faults on the data page.
+            uint64_t got = ((uint64_t (*)(const void *))code)(data);
+            data[1] = got; // data stays writable
+            if (got != data_index || data[1] != data_index) {
+                ik_log("wrong value at pair %zu\n", i);
+                break;
+            }
+            pairs++;
+            if (pairs % 512 == 0) ik_log("%zu pairs ok\n", (size_t)pairs);
+        }
+        ok = pairs == PAIRS;
+    }
+    g_probing = 0;
+
+    mach_timebase_info_data_t base_info;
+    mach_timebase_info(&base_info);
+    uint64_t ms = (mach_absolute_time() - start) * base_info.numer / base_info.denom / 1000000;
+    uint64_t after = footprint_mb();
+    ik_log("filled %zu pages (%llu MB) in %llu ms\n", g_filled,
+           (unsigned long long)(g_filled * g_page / MB), (unsigned long long)ms);
+    ik_log("footprint after: %llu MB (+%lld)\n", (unsigned long long)after, (long long)(after - before));
+    ik_log("lazy loading: %s\n", ok ? "WORKS" : "FAILED");
+
+    munmap(g_base, g_size);
+    free(g_done);
+    return ok;
 }
