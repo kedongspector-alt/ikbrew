@@ -331,6 +331,8 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         return true;
     }
     case 360: { // bsdthread_create(func, arg, stack, pthread, flags)
+        ik_log("bsdthread_create(stack 0x%llx, self 0x%llx, flags 0x%llx)\n", (unsigned long long)c,
+               (unsigned long long)f->x[3], (unsigned long long)f->x[4]);
         new_thread *t = malloc(sizeof *t);
         pthread_attr_t attr;
         pthread_t host;
@@ -354,6 +356,8 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         int result = (int)syscall((int)num, (uint32_t)a, (void *)b, c, (uint32_t)f->x[3]);
 #pragma clang diagnostic pop
+        ik_log("ulock %lld(0x%x, 0x%llx, 0x%llx) -> %d\n", (long long)num, (uint32_t)a,
+               (unsigned long long)b, (unsigned long long)c, result);
         if (result == -1) fail(f, errno); else done(f, (uint64_t)(int64_t)result);
         return true;
     }
