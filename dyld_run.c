@@ -455,20 +455,38 @@ static bool on_guest_fault(int sig, void *address, void *context) {
 
 // The stack dyld expects from the kernel:
 // mach_header, argc, argv..., 0, envp..., 0, apple..., 0.
+// The apple strings carry values the XNU loader hands to every process;
+// libpthread aborts without a pointer munging token.
 static uint8_t *dyld_stack(uint8_t *stack) {
-    char *strings = (char *)(stack + STACK_BYTES - 512);
-    static const char argv0[] = GUEST_EXEC;
-    static const char apple0[] = "executable_path=" GUEST_EXEC;
-    memcpy(strings, argv0, sizeof argv0);
-    memcpy(strings + 128, apple0, sizeof apple0);
-    uint64_t *sp = (uint64_t *)(stack + STACK_BYTES - 512 - 8 * 8);
-    sp[0] = (uint64_t)g_main.header;
-    sp[1] = 1;                          // argc
-    sp[2] = (uint64_t)strings;          // argv[0]
-    sp[3] = 0;
-    sp[4] = 0;                          // empty envp
-    sp[5] = (uint64_t)(strings + 128);  // apple[0]
-    sp[6] = 0;
+    enum { AREA = 2048 };
+    char *strings = (char *)(stack + STACK_BYTES - AREA);
+    char *end = (char *)(stack + STACK_BYTES);
+    static char text[6][160];
+    uint64_t random[5];
+    arc4random_buf(random, sizeof random);
+    snprintf(text[0], sizeof text[0], "executable_path=%s", GUEST_EXEC);
+    snprintf(text[1], sizeof text[1], "ptr_munge=0x%llx", (unsigned long long)(random[0] | 1));
+    snprintf(text[2], sizeof text[2], "stack_guard=0x%llx", (unsigned long long)(random[1] & ~0xffull));
+    snprintf(text[3], sizeof text[3], "malloc_entropy=0x%llx,0x%llx", (unsigned long long)random[2],
+             (unsigned long long)random[3]);
+    snprintf(text[4], sizeof text[4], "main_stack=0x%llx,0x%x,0x%llx,0x%x", (unsigned long long)g_stack_top,
+             STACK_BYTES, (unsigned long long)stack, STACK_BYTES);
+    snprintf(text[5], sizeof text[5], "th_port=0x%x", mach_thread_self());
+
+    uint64_t *sp = (uint64_t *)(stack + STACK_BYTES - AREA - 16 * 8);
+    int n = 0;
+    sp[n++] = (uint64_t)g_main.header;
+    sp[n++] = 1; // argc
+    char *at = strings;
+    sp[n++] = (uint64_t)at; // argv[0]
+    at += strlcpy(at, GUEST_EXEC, (size_t)(end - at)) + 1;
+    sp[n++] = 0;
+    sp[n++] = 0; // empty envp
+    for (int i = 0; i < 6; i++) {
+        sp[n++] = (uint64_t)at;
+        at += strlcpy(at, text[i], (size_t)(end - at)) + 1;
+    }
+    sp[n++] = 0;
     return (uint8_t *)sp;
 }
 
