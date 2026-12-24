@@ -392,8 +392,9 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         g_tsd_offset = offsets[0];
         g_port_offset = offsets[2];
         // Features: dispatch function, fine priorities, bsdthread_ctl, set
-        // self, maintenance and default QoS. No kevent or workloop delivery.
-        done(f, 0x4000001F);
+        // self, maintenance, default QoS and kevent delivery (libdispatch
+        // refuses to start without it). No workloops.
+        done(f, 0x4000005F);
         return true;
     }
     case 360: { // bsdthread_create(func, arg, stack, pthread, flags)
