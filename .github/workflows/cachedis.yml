@@ -1,0 +1,29 @@
+# Disassembles functions from the guest's shared cache. Nothing is uploaded.
+name: cache-disasm
+on:
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: space separated symbol names
+        required: true
+
+jobs:
+  disasm:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Install ipsw
+        run: brew install blacktop/tap/ipsw
+      - name: Extract the cache
+        run: |
+          URL=$(ipsw download ipsw --device iPhone13,4 --version 26.2 --urls | grep -m1 '^https://.*\.ipsw')
+          ipsw extract --dyld --dyld-arch arm64e --remote "$URL" --output "$RUNNER_TEMP/cache"
+      - name: Disassemble
+        env:
+          SYMBOLS: ${{ inputs.symbols }}
+        run: |
+          DSC=$(find "$RUNNER_TEMP/cache" -type f -name dyld_shared_cache_arm64e | head -1)
+          for s in $SYMBOLS; do
+            echo "=== $s"
+            ipsw dyld disass "$DSC" --symbol "$s" --quiet --color=false 2>&1 | head -150 || true
+          done
