@@ -110,7 +110,7 @@ static void guest_read(ik_frame *f, uint64_t fd, uint64_t to, uint64_t len, int6
     else if (n && !copy_out(to, chunk, (size_t)n)) fail(f, EFAULT);
     else done(f, (uint64_t)n);
 }
-static int g_calls;
+static int g_calls, g_quiet;
 
 static const char *guest_string(uint64_t at) {
     static char s[256];
@@ -191,7 +191,26 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
     give_sysctl(f, value, len, oldp, oldlenp);
 }
 
+// dyld checks the disk for a replacement of every library in the cache, and
+// protects memory constantly. Both are counted instead of logged.
+static bool routine(ik_frame *f) {
+    int32_t num = (int32_t)f->x[16];
+    if (num == -14) {
+        if (!f->x[3]) cache_protect(f->x[1], f->x[2], (int)f->x[4]);
+        f->x[0] = KERN_SUCCESS;
+    } else if (num == 338) {
+        const char *path = guest_string(f->x[0]);
+        if (strncmp(path, "/System/", 8) != 0 && strncmp(path, "/usr/", 5) != 0) return false;
+        fail(f, ENOENT);
+    } else {
+        return false;
+    }
+    g_quiet++;
+    return true;
+}
+
 static void dyld_syscall(ik_frame *f) {
+    if (routine(f)) return;
     if (++g_calls > MAX_CALLS) {
         ik_log("stopping: %d calls made\n", MAX_CALLS);
         ik_exit_guest(-2);
@@ -223,11 +242,6 @@ static void dyld_syscall(ik_frame *f) {
             return;
         }
         case -12: f->x[0] = KERN_SUCCESS; return;
-        case -14: // mach_vm_protect(target, addr, size, set_max, prot)
-            ik_log("  set_max %llu prot %llu\n", (unsigned long long)f->x[3], (unsigned long long)f->x[4]);
-            if (!f->x[3]) cache_protect(b, c, (int)f->x[4]);
-            f->x[0] = KERN_SUCCESS;
-            return;
         case -15: { // mach_vm_map(target, *addr, size, mask, flags, protection)
             uint64_t wanted = 0;
             if (!copy_in(&wanted, b, sizeof wanted)) { f->x[0] = KERN_INVALID_ADDRESS; return; }
@@ -456,11 +470,11 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
         return false;
     }
     ik_guest_tsd = (uint64_t)tsd; // until dyld installs its own
-    g_calls = 0;
+    g_calls = g_quiet = 0;
     g_main_path = main_path;
     g_fd_count = 0;
     int code = ik_execute(dyld_syscall, g_dyld.entry, dyld_stack(stack), 0, NULL);
-    ik_log("ended with code %d after %d calls\n", code, g_calls);
+    ik_log("ended with code %d after %d calls (+%d routine)\n", code, g_calls, g_quiet);
     ik_fault_hook = NULL;
     cache_report();
     close_fds();
