@@ -231,7 +231,11 @@ static bool map_image(const uint8_t *file, const layout_t *l, size_t page, ik_im
             return false;
         }
     }
-    sys_icache_invalidate(image->rx, total);
+    // Flush only code: a flush faults in every page it covers.
+    for (size_t i = 0; i < l->count; i++)
+        if (l->seg[i].initprot & VM_PROT_EXECUTE)
+            sys_icache_invalidate(image->rx + (l->seg[i].vmaddr - l->lo), (size_t)l->seg[i].filesize);
+    if (total > span) sys_icache_invalidate(image->rx + span, total - span);
     image->entry = image->rx + (l->entry - l->lo);
     ik_log("loaded %zu segments, patched %zu svc sites\n", l->count, patched);
     return true;

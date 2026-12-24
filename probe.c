@@ -157,12 +157,14 @@ static bool windowed_jit(size_t size) {
     size_t page = (size_t)getpagesize();
     size = (size + page - 1) & ~(page - 1);
     unsigned long long mb = size / MB;
+    ik_log("windowed %llu MB: reserving...\n", mb);
     void *rx = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (rx == MAP_FAILED) { ik_log("windowed %llu MB: mmap failed: %s\n", mb, strerror(errno)); return false; }
 
     static volatile bool ok; // static: must survive siglongjmp
     ok = true;
     size_t windows = 0;
+    ik_log("writing through windows...\n");
     for (size_t off = 0; off < size && ok; off += WINDOW) {
         size_t len = size - off < WINDOW ? size - off : (size_t)WINDOW;
         vm_address_t rw = 0;
@@ -174,13 +176,16 @@ static bool windowed_jit(size_t size) {
             ok = false;
         } else {
             *(uint32_t *)rw = 0xD65F03C0u; // ret
+            // Flush only what was written. Flushing the whole region faults in
+            // every page of it, which is enough to get the app killed.
+            sys_icache_invalidate((uint8_t *)rx + off, 4);
             windows++;
         }
         if (rw) vm_deallocate(mach_task_self(), rw, len);
     }
 
     if (ok) {
-        sys_icache_invalidate(rx, size);
+        ik_log("calling %zu windows...\n", windows);
         g_probing = 1;
         if (sigsetjmp(g_recover, 1) == 0) {
             for (size_t off = 0; off < size; off += WINDOW)
