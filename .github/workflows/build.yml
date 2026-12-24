@@ -1,7 +1,7 @@
 name: build-ipa
 on:
   push:
-    paths-ignore: [".github/workflows/firmware.yml", "tools/**"]
+    paths-ignore: [".github/workflows/firmware.yml", ".github/workflows/disasm.yml", "tools/**"]
   workflow_dispatch:
 
 jobs:
