@@ -314,6 +314,70 @@ static void *thread_main(void *context) {
     return NULL;
 }
 
+// ---- Grand Central Dispatch. The kernel owns the worker threads: libdispatch
+// asks for N of them and each starts in libpthread's start_wqthread.
+#define WQ_STACK      (512u << 10)
+#define WQ_MAX        16
+#define WQ_PRIO_QOS   0x00004000u
+#define WQ_REUSE      0x00020000u
+#define WQ_NEWSPI     0x00040000u
+#define WQ_TSD_SET    0x00200000u
+
+static uint64_t g_wq_start, g_pthread_size;
+static pthread_mutex_t g_wq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wq_wake = PTHREAD_COND_INITIALIZER;
+static int g_wq_wanted, g_wq_threads, g_wq_idle;
+static uint32_t g_wq_qos = 4; // default QoS
+static bool g_wq_stop;
+
+// A worker parks by leaving the guest; its next job enters start_wqthread again
+// on the same stack, flagged as reused.
+static void *worker_main(void *context) {
+    uint8_t *memory = context; // stack below, pthread structure above
+    size_t page = (size_t)getpagesize();
+    uint64_t self = ((uint64_t)memory + WQ_STACK + page - 1) & ~(uint64_t)(page - 1);
+    mach_port_t port = pthread_mach_thread_np(pthread_self());
+    uint32_t reuse = 0;
+    pthread_mutex_lock(&g_wq_lock);
+    while (!g_wq_stop) {
+        if (!g_wq_wanted) {
+            g_wq_idle++;
+            pthread_cond_wait(&g_wq_wake, &g_wq_lock);
+            g_wq_idle--;
+            continue;
+        }
+        g_wq_wanted--;
+        uint32_t flags = WQ_TSD_SET | WQ_NEWSPI | WQ_PRIO_QOS | g_wq_qos | reuse;
+        pthread_mutex_unlock(&g_wq_lock);
+        ik_guest_tsd = self + g_tsd_offset;
+        const uint64_t regs[6] = { self, port, (uint64_t)memory, 0, flags, 0 };
+        ik_execute(dyld_syscall, (const void *)g_wq_start, (void *)(self & ~15ull), regs);
+        reuse = WQ_REUSE;
+        pthread_mutex_lock(&g_wq_lock);
+    }
+    pthread_mutex_unlock(&g_wq_lock);
+    return NULL;
+}
+
+static void request_workers(int count, uint64_t priority) {
+    uint32_t qos_bits = (uint32_t)(priority >> 8) & 0x3F;
+    pthread_mutex_lock(&g_wq_lock);
+    if (qos_bits) g_wq_qos = (uint32_t)__builtin_ctz(qos_bits) + 1;
+    g_wq_wanted += count;
+    pthread_cond_broadcast(&g_wq_wake);
+    while (g_wq_threads < WQ_MAX && g_wq_idle < g_wq_wanted && g_wq_threads < g_wq_wanted + 4) {
+        // Room for the stack, alignment and libpthread's thread structure.
+        size_t size = WQ_STACK + (size_t)g_pthread_size + 2 * (size_t)getpagesize();
+        void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        pthread_t host;
+        if (memory == MAP_FAILED || pthread_create(&host, NULL, worker_main, memory)) break;
+        pthread_detach(host);
+        g_wq_threads++;
+        if (g_wq_threads >= count) break;
+    }
+    pthread_mutex_unlock(&g_wq_lock);
+}
+
 // The thread calls: register, create, terminate, and the address wait/wake pair
 // that joins and locks use. None of them may hold the syscall lock.
 static bool thread_syscall(ik_frame *f, int64_t num) {
@@ -321,11 +385,15 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
     switch (num) {
     case 366: { // bsdthread_register(thread_start, wq_start, size, data, datasize, ...)
         g_thread_start = a;
+        g_wq_start = b;
+        g_pthread_size = c;
         uint32_t offsets[3] = { 0 }; // tsd, return_to_kernel, mach_thread_self
         if (!copy_in(offsets, f->x[3] + 24, sizeof offsets)) { fail(f, EFAULT); return true; }
         g_tsd_offset = offsets[0];
         g_port_offset = offsets[2];
-        done(f, 0); // no optional kernel features
+        // Features: dispatch function, fine priorities, bsdthread_ctl, set
+        // self, maintenance and default QoS. No kevent or workloop delivery.
+        done(f, 0x4000001F);
         return true;
     }
     case 360: { // bsdthread_create(func, arg, stack, pthread, flags)
@@ -354,6 +422,22 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         // The stack is left allocated: we are still standing near it.
         if (f->x[3]) semaphore_signal((semaphore_t)f->x[3]);
         ik_exit_guest(0);
+    case 367: done(f, 0); return true; // workq_open
+    case 478: done(f, 0); return true; // bsdthread_ctl: QoS hints
+    case 331: done(f, 0); return true; // disable_threadsignal
+    case 368: // workq_kernreturn(operation, item, count, priority)
+        ik_log("workq op 0x%llx count %llu priority 0x%llx\n", (unsigned long long)a,
+               (unsigned long long)c, (unsigned long long)f->x[3]);
+        switch (a) {
+        case 0x20: case 0x30: // request threads
+            if (!g_wq_start || c > 64) { fail(f, EINVAL); return true; }
+            request_workers((int)c, f->x[3]);
+            done(f, 0);
+            return true;
+        case 0x04: ik_exit_guest(0); // the worker parks
+        case 0x10: case 0x80: case 0x200: case 0x400: done(f, 0); return true;
+        default: fail(f, ENOTSUP); return true;
+        }
     case 515: case 516: { // ulock_wait, ulock_wake: on the guest's own memory
         cache_ensure(b, 8);
 #pragma clang diagnostic push
@@ -782,7 +866,9 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     g_stack_top = (uint64_t)stack + STACK_BYTES;
     g_fd_count = 0;
     mkdir(host_path("/data"), 0700);
-    g_thread_start = 0;
+    g_thread_start = g_wq_start = 0;
+    g_wq_stop = false;
+    g_wq_wanted = 0;
     const uint64_t regs[6] = { 0 };
     int code = ik_execute(dyld_syscall, g_dyld.entry, dyld_stack(stack), regs);
     ik_log("ended with code %d after %d calls (+%d routine)\n", code, g_calls, g_quiet);
