@@ -171,6 +171,12 @@ bool cache_map(void) {
             static const uint64_t file_id[2] = { 1, 1 };
             memcpy(at, "dyld_data    v3", 16);
             memcpy(at + 16, file_id, sizeof file_id);
+            // Offsets of two strings stored after the 80 byte structure: the OS
+            // cryptex and the cache file. dyld does not expect either to be absent.
+            static const uint32_t where[2] = { 80, 112 };
+            memcpy(at + 32, where, sizeof where);
+            strlcpy((char *)at + where[0], "/System/Cryptexes/OS", where[1] - where[0]);
+            strlcpy((char *)at + where[1], g_main_file, size - where[1]);
             memset(g_state + (at - g_base) / g_page, 1, size / g_page);
         }
     }
