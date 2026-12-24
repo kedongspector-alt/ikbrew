@@ -6,6 +6,8 @@
 #include "loader.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <mach/mach.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -17,9 +19,6 @@
 #define STACK_BYTES (8u << 20)
 #define MAX_CALLS   400
 #define PLATFORM    0x80000000u
-
-static ik_image g_dyld, g_main;
-static int g_calls;
 
 // Guest pointers are untrusted: copy through the VM layer so a bad one is an
 // error here instead of a crash.
@@ -33,6 +32,64 @@ static bool copy_out(uint64_t to, const void *from, size_t len) {
     return vm_write(mach_task_self(), (vm_address_t)to, (vm_offset_t)from,
                     (mach_msg_type_number_t)len) == KERN_SUCCESS;
 }
+
+static void done(ik_frame *f, uint64_t value) { f->x[0] = value; f->nzcv &= ~IK_CARRY; }
+static void fail(ik_frame *f, int err)       { f->x[0] = (uint64_t)err; f->nzcv |= IK_CARRY; }
+
+#define GUEST_EXEC "/private/var/containers/hello"
+#define MAX_FDS    32
+
+static ik_image g_dyld, g_main;
+static const char *g_main_path;
+
+// The only files the guest can reach, and the descriptors we opened for it.
+static int g_fds[MAX_FDS];
+static int g_fd_count;
+
+static const char *host_path(const char *guest) {
+    if (strcmp(guest, "/dev/null") == 0) return "/dev/null";
+    if (strcmp(guest, GUEST_EXEC) == 0) return g_main_path;
+    return NULL;
+}
+
+static bool owns_fd(uint64_t fd) {
+    for (int i = 0; i < g_fd_count; i++)
+        if ((uint64_t)g_fds[i] == fd) return true;
+    return false;
+}
+
+static void close_fds(void) {
+    for (int i = 0; i < g_fd_count; i++) close(g_fds[i]);
+    g_fd_count = 0;
+}
+
+static void guest_open(ik_frame *f, const char *path) {
+    ik_log("  path: %s\n", path);
+    const char *real = host_path(path);
+    if (!real || g_fd_count == MAX_FDS) { fail(f, ENOENT); return; }
+    int fd = open(real, O_RDONLY);
+    if (fd < 0) { fail(f, errno); return; }
+    g_fds[g_fd_count++] = fd;
+    done(f, (uint64_t)fd);
+}
+
+static void guest_stat(ik_frame *f, int result, const struct stat *st, uint64_t out) {
+    if (result != 0) fail(f, errno);
+    else if (!copy_out(out, st, sizeof *st)) fail(f, EFAULT);
+    else done(f, 0);
+}
+
+// pread, or read when `offset` is negative.
+static void guest_read(ik_frame *f, uint64_t fd, uint64_t to, uint64_t len, int64_t offset) {
+    static uint8_t chunk[1u << 16];
+    if (!owns_fd(fd)) { fail(f, EBADF); return; }
+    size_t want = len < sizeof chunk ? (size_t)len : sizeof chunk;
+    ssize_t n = offset < 0 ? read((int)fd, chunk, want) : pread((int)fd, chunk, want, (off_t)offset);
+    if (n < 0) fail(f, errno);
+    else if (n && !copy_out(to, chunk, (size_t)n)) fail(f, EFAULT);
+    else done(f, (uint64_t)n);
+}
+static int g_calls;
 
 static const char *guest_string(uint64_t at) {
     static char s[256];
@@ -62,9 +119,6 @@ static const char *name_of(int64_t num) {
         if (names[i].num == num) return names[i].name;
     return "?";
 }
-
-static void done(ik_frame *f, uint64_t value) { f->x[0] = value; f->nzcv &= ~IK_CARRY; }
-static void fail(ik_frame *f, int err)       { f->x[0] = (uint64_t)err; f->nzcv |= IK_CARRY; }
 
 static void dyld_syscall(ik_frame *f) {
     if (++g_calls > MAX_CALLS) {
@@ -121,14 +175,36 @@ static void dyld_syscall(ik_frame *f) {
     case 520: case 521: // (namespace, code, payload, size, reason string)
         ik_log("  guest aborted: %s\n", guest_string(f->x[4]));
         ik_exit_guest(-3);
-    case 5: case 33: case 338: case 340: case 398:
-        ik_log("  path: %s\n", guest_string(a));
-        fail(f, ENOENT);
+    case 5: case 398: guest_open(f, guest_string(a)); return;
+    case 463:         guest_open(f, guest_string(b)); return;
+    case 6: case 399:
+        // Descriptors are closed when the run ends, so numbers are not reused.
+        if (!owns_fd(a)) fail(f, EBADF); else done(f, 0);
         return;
-    case 463:
-        ik_log("  path: %s\n", guest_string(b));
-        fail(f, ENOENT);
+    case 3:   guest_read(f, a, b, c, -1); return;
+    case 153: guest_read(f, a, b, c, (int64_t)f->x[3]); return;
+    case 33: case 338: case 340: {
+        const char *path = guest_string(a);
+        ik_log("  path: %s\n", path);
+        const char *real = host_path(path);
+        struct stat st;
+        if (!real) fail(f, ENOENT);
+        else if (num == 33) done(f, 0);
+        else guest_stat(f, stat(real, &st), &st, b);
         return;
+    }
+    case 339: {
+        struct stat st;
+        if (!owns_fd(a)) fail(f, EBADF);
+        else guest_stat(f, fstat((int)a, &st), &st, b);
+        return;
+    }
+    case 92: // fcntl: only F_GETPATH needs a real answer
+        if (!owns_fd(a)) fail(f, EBADF);
+        else if (b == 50 && !copy_out(c, GUEST_EXEC, sizeof GUEST_EXEC)) fail(f, EFAULT);
+        else done(f, 0);
+        return;
+    case 48: done(f, 0); return; // sigprocmask: no signals are delivered yet
     case 274:
         ik_log("  name: %s\n", guest_string(a));
         fail(f, ENOENT);
@@ -156,8 +232,8 @@ static void dyld_syscall(ik_frame *f) {
 // mach_header, argc, argv..., 0, envp..., 0, apple..., 0.
 static uint8_t *dyld_stack(uint8_t *stack) {
     char *strings = (char *)(stack + STACK_BYTES - 512);
-    static const char argv0[] = "/private/var/containers/hello";
-    static const char apple0[] = "executable_path=/private/var/containers/hello";
+    static const char argv0[] = GUEST_EXEC;
+    static const char apple0[] = "executable_path=" GUEST_EXEC;
     memcpy(strings, argv0, sizeof argv0);
     memcpy(strings + 128, apple0, sizeof apple0);
     uint64_t *sp = (uint64_t *)(stack + STACK_BYTES - 512 - 8 * 8);
@@ -199,8 +275,11 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     }
     ik_guest_tsd = (uint64_t)tsd; // until dyld installs its own
     g_calls = 0;
+    g_main_path = main_path;
+    g_fd_count = 0;
     int code = ik_execute(dyld_syscall, g_dyld.entry, dyld_stack(stack), 0, NULL);
     ik_log("ended with code %d after %d calls\n", code, g_calls);
+    close_fds();
 
     // Memory the guest allocated is left in place until the app closes.
     munmap(stack, STACK_BYTES);
