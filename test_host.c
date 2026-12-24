@@ -5,7 +5,13 @@
 
 int main(int argc, char **argv) {
     static char log[8192];
-    if (argc != 2) return 2;
+    // Informational: this Mac's dyld is not the phone's, so only print it.
+    if (argc == 3) {
+        static char big[65536];
+        ik_run_dyld("/usr/lib/dyld", argv[2], big, sizeof big);
+        printf("--- dyld\n%s", big);
+    }
+    if (argc < 2) return 2;
     bool probed = ik_probe(log, sizeof log);
     printf("--- probe\n%s", log);
     if (!probed) return 1;

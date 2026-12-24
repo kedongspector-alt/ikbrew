@@ -3,9 +3,12 @@
 // the guest must be position independent with no absolute pointers in its data.
 #include "loader.h"
 #include "ikernel.h"
+#include "kernel_internal.h"
 
 #include <errno.h>
+#include <libkern/OSByteOrder.h>
 #include <libkern/OSCacheControl.h>
+#include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <stdio.h>
@@ -17,6 +20,7 @@
 extern void ik_trampoline(void);
 
 #define SVC_80       0xD4001001u
+#define MRS_TPIDRRO  0xD53BD060u   // low 5 bits are the destination register
 #define STUB_SIZE    40
 #define MAX_FILE     (64u << 20)
 #define MAX_SPAN     (100u << 20)  // keeps every `b` to a stub in range
@@ -44,6 +48,19 @@ static void write_stub(uint8_t *stub, const uint8_t *resume) {
     memcpy(stub + 32, &target, sizeof target);
 }
 
+// mrs xN, TPIDRRO_EL0 becomes a branch here. Touches only xN.
+static void write_tsd_stub(uint8_t *stub, const uint8_t *resume, uint32_t reg) {
+    uint32_t code[4] = {
+        0x58000000u | (4u << 5) | reg,         // ldr xN, =&ik_guest_tsd (literal at +16)
+        0xF9400000u | (reg << 5) | reg,        // ldr xN, [xN]
+        enc_b(stub + 8, resume),
+        0xD503201Fu,                           // nop
+    };
+    uint64_t target = (uint64_t)&ik_guest_tsd;
+    memcpy(stub, code, sizeof code);
+    memcpy(stub + 16, &target, sizeof target);
+}
+
 static uint8_t *read_file(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
     if (!f) { ik_log("open failed: %s\n", strerror(errno)); return NULL; }
@@ -62,15 +79,16 @@ typedef struct {
     struct segment_command_64 seg[MAX_SEGMENTS];
     const uint8_t *sections[MAX_SEGMENTS]; // section headers in the file buffer
     size_t count;
-    uint64_t lo, hi, entry;
+    uint64_t lo, hi, entry, text;
 } layout_t;
 
-static bool parse(const uint8_t *file, size_t len, size_t page, layout_t *out) {
+static bool parse(const uint8_t *file, size_t len, size_t page, bool dynamic_ok, layout_t *out) {
     struct mach_header_64 h;
     if (len < sizeof h) { ik_log("too small to be a Mach-O\n"); return false; }
     memcpy(&h, file, sizeof h);
-    if (h.magic != MH_MAGIC_64 || h.cputype != CPU_TYPE_ARM64 || h.filetype != MH_EXECUTE) {
-        ik_log("not a thin arm64 executable\n");
+    if (h.magic != MH_MAGIC_64 || h.cputype != CPU_TYPE_ARM64 ||
+        (h.filetype != MH_EXECUTE && h.filetype != MH_DYLINKER)) {
+        ik_log("not an arm64 executable or dylinker\n");
         return false;
     }
     if (h.sizeofcmds > len - sizeof h) { ik_log("load commands run past the file\n"); return false; }
@@ -88,7 +106,7 @@ static bool parse(const uint8_t *file, size_t len, size_t page, layout_t *out) {
         memcpy(&lc, cmd, sizeof lc);
         if (lc.cmdsize < sizeof lc || lc.cmdsize > left) { ik_log("bad load command size\n"); return false; }
 
-        if (lc.cmd == LC_LOAD_DYLINKER || lc.cmd == LC_LOAD_DYLIB) {
+        if (!dynamic_ok && (lc.cmd == LC_LOAD_DYLINKER || lc.cmd == LC_LOAD_DYLIB)) {
             ik_log("needs dyld, which this ikernel does not provide yet\n");
             return false;
         } else if (lc.cmd == LC_ENCRYPTION_INFO_64 && lc.cmdsize >= sizeof(struct encryption_info_command_64)) {
@@ -134,6 +152,7 @@ static bool parse(const uint8_t *file, size_t len, size_t page, layout_t *out) {
     }
 
     if (!out->count || out->hi - out->lo > MAX_SPAN) { ik_log("no loadable segments, or too large\n"); return false; }
+    out->text = text_addr;
     if (has_main) out->entry = text_addr + entry_off;
     else if (!has_thread) { ik_log("no entry point\n"); return false; }
 
@@ -166,12 +185,14 @@ static bool for_each_svc(const uint8_t *file, const layout_t *l, uint8_t *rw, si
             for (uint64_t off = 0; off + 4 <= sec.size; off += 4) {
                 uint32_t insn;
                 memcpy(&insn, file + sec.offset + off, 4);
-                if (insn != SVC_80) continue;
+                bool tsd = (insn & ~0x1Fu) == MRS_TPIDRRO && (insn & 0x1F) != 31;
+                if (insn != SVC_80 && !tsd) continue;
                 if (rw) {
                     uint8_t *site = rw + (sec.addr - l->lo) + off;
                     uint8_t *stub = rw + stubs_off + n * STUB_SIZE;
                     // Branch offsets match in both views since the layout is identical.
-                    write_stub(stub, site + 4);
+                    if (tsd) write_tsd_stub(stub, site + 4, insn & 0x1F);
+                    else write_stub(stub, site + 4);
                     uint32_t branch = enc_b(site, stub);
                     memcpy(site, &branch, 4);
                 }
@@ -237,17 +258,40 @@ static bool map_image(const uint8_t *file, const layout_t *l, size_t page, ik_im
             sys_icache_invalidate(image->rx + (l->seg[i].vmaddr - l->lo), (size_t)l->seg[i].filesize);
     if (total > span) sys_icache_invalidate(image->rx + span, total - span);
     image->entry = image->rx + (l->entry - l->lo);
-    ik_log("loaded %zu segments, patched %zu svc sites\n", l->count, patched);
+    image->header = image->rx + (l->text - l->lo);
+    ik_log("loaded %zu segments, patched %zu svc sites\n", l->count, patched); // includes thread pointer reads
     return true;
 }
 
-bool ik_load(const char *path, ik_image *image) {
+// Narrows a universal file to its arm64 slice, preferring arm64e.
+static void pick_slice(const uint8_t **data, size_t *len) {
+    struct fat_header fh;
+    if (*len < sizeof fh) return;
+    memcpy(&fh, *data, sizeof fh);
+    if (OSSwapBigToHostInt32(fh.magic) != FAT_MAGIC) return;
+    uint32_t count = OSSwapBigToHostInt32(fh.nfat_arch);
+    const uint8_t *chosen = NULL;
+    size_t chosen_len = 0;
+    for (uint32_t i = 0; i < count && sizeof fh + (i + 1) * sizeof(struct fat_arch) <= *len; i++) {
+        struct fat_arch a;
+        memcpy(&a, *data + sizeof fh + i * sizeof a, sizeof a);
+        uint32_t off = OSSwapBigToHostInt32(a.offset), size = OSSwapBigToHostInt32(a.size);
+        if (OSSwapBigToHostInt32(a.cputype) != CPU_TYPE_ARM64 || off > *len || size > *len - off) continue;
+        bool e = (OSSwapBigToHostInt32(a.cpusubtype) & 0xFF) == 2;
+        if (!chosen || e) { chosen = *data + off; chosen_len = size; }
+    }
+    if (chosen) { *data = chosen; *len = chosen_len; }
+}
+
+bool ik_load(const char *path, ik_image *image, bool dynamic_ok) {
     memset(image, 0, sizeof *image);
     size_t len = 0, page = (size_t)getpagesize();
     uint8_t *file = read_file(path, &len);
     if (!file) return false;
     layout_t layout;
-    bool ok = parse(file, len, page, &layout) && map_image(file, &layout, page, image);
+    const uint8_t *slice = file;
+    pick_slice(&slice, &len);
+    bool ok = parse(slice, len, page, dynamic_ok, &layout) && map_image(slice, &layout, page, image);
     free(file);
     if (!ok) ik_unload(image);
     return ok;

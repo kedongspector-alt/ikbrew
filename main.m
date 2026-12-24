@@ -2,6 +2,7 @@
 #include "ikernel.h"
 
 extern const uint8_t guest_blob[], guest_blob_end[];
+extern const uint8_t hello_blob[], hello_blob_end[];
 
 @interface ViewController : UIViewController
 @property (nonatomic, strong) UITextView *output;
@@ -30,7 +31,11 @@ extern const uint8_t guest_blob[], guest_blob_end[];
     [probe setTitle:@"Run probe" forState:UIControlStateNormal];
     [probe addTarget:self action:@selector(runProbe) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, self.output]];
+    UIButton *dyld = [UIButton buttonWithType:UIButtonTypeSystem];
+    [dyld setTitle:@"Run dyld" forState:UIControlStateNormal];
+    [dyld addTarget:self action:@selector(runDyld) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 12;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -43,6 +48,22 @@ extern const uint8_t guest_blob[], guest_blob_end[];
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
     ]];
+}
+
+- (void)runDyld {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *hello = [docs stringByAppendingPathComponent:@"hello.macho"];
+    [[NSData dataWithBytes:hello_blob length:(NSUInteger)(hello_blob_end - hello_blob)]
+        writeToFile:hello atomically:YES];
+
+    // The phone's own dyld, unless a copy was put in Brew's Files folder.
+    NSString *dyld = [docs stringByAppendingPathComponent:@"dyld"];
+    if (![fm fileExistsAtPath:dyld]) dyld = @"/usr/lib/dyld";
+
+    static char log[65536];
+    ik_run_dyld(dyld.fileSystemRepresentation, hello.fileSystemRepresentation, log, sizeof log);
+    self.output.text = [NSString stringWithUTF8String:log] ?: @"log is not text, see trace.txt";
 }
 
 - (void)runProbe {

@@ -1,0 +1,25 @@
+// Shared between the trap core (ikernel.c) and the dyld personality (dyld_run.c).
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#define IK_CARRY (1ull << 29)
+
+// Must match the frame layout in trampoline.S.
+typedef struct {
+    uint64_t x[18];
+    uint64_t lr;
+    uint64_t nzcv;
+} ik_frame;
+
+// The guest's thread pointer. `mrs x, TPIDRRO_EL0` in loaded code is patched to
+// read this, because a process cannot write that register itself.
+extern uint64_t ik_guest_tsd;
+
+// Images named in fault reports.
+void ik_clear_images(void);
+void ik_note_image(const char *name, const uint8_t *base, size_t size);
+
+// Runs guest code on `sp` until it exits or faults. Returns the exit code, or -1.
+int ik_execute(void (*handler)(ik_frame *), const void *entry, void *sp, long argc, char **argv);
+_Noreturn void ik_exit_guest(int code);

@@ -7,3 +7,10 @@
 _guest_blob:
     .incbin "guest.macho"
 _guest_blob_end:
+
+.globl _hello_blob
+.globl _hello_blob_end
+.p2align 3
+_hello_blob:
+    .incbin "hello.macho"
+_hello_blob_end:

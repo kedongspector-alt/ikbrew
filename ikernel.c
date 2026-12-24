@@ -1,6 +1,7 @@
 // The mini kernel: runs a loaded guest and answers its system calls.
 #include "ikernel.h"
 #include "loader.h"
+#include "kernel_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -21,15 +22,22 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 extern _Noreturn void ik_enter(const void *entry, void *sp, long argc, char **argv);
 
-#define CARRY      (1ull << 29)
 #define STACK_SIZE (1u << 20)
 
-// Must match the frame layout in trampoline.S.
-typedef struct {
-    uint64_t x[18];
-    uint64_t lr;
-    uint64_t nzcv;
-} ik_frame;
+uint64_t ik_guest_tsd;
+static void (*g_handler)(ik_frame *);
+static struct { const char *name; const uint8_t *base; size_t size; } g_images[4];
+static int g_image_count;
+
+void ik_clear_images(void) { g_image_count = 0; }
+
+void ik_note_image(const char *name, const uint8_t *base, size_t size) {
+    if (g_image_count == 4) return;
+    g_images[g_image_count].name = name;
+    g_images[g_image_count].base = base;
+    g_images[g_image_count].size = size;
+    g_image_count++;
+}
 
 // Single guest, single thread for this milestone.
 static char *g_log;
@@ -66,10 +74,16 @@ void ik_log(const char *fmt, ...) {
 static void on_fault(int sig, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
-    uint64_t base = (uint64_t)g_image.rx;
-    ik_log("FAULT sig %d addr %p pc 0x%llx\n", sig, info->si_addr, (unsigned long long)pc);
-    if (pc >= base && pc - base < g_image.size)
-        ik_log("pc is image+0x%llx\n", (unsigned long long)(pc - base));
+    uint64_t lr = uc->uc_mcontext->__ss.__lr;
+    ik_log("FAULT sig %d addr %p pc 0x%llx lr 0x%llx\n", sig, info->si_addr,
+           (unsigned long long)pc, (unsigned long long)lr);
+    for (int i = 0; i < g_image_count; i++) {
+        uint64_t base = (uint64_t)g_images[i].base;
+        if (pc >= base && pc - base < g_images[i].size)
+            ik_log("pc is %s+0x%llx\n", g_images[i].name, (unsigned long long)(pc - base));
+        if (lr >= base && lr - base < g_images[i].size)
+            ik_log("lr is %s+0x%llx\n", g_images[i].name, (unsigned long long)(lr - base));
+    }
     if (g_in_guest) siglongjmp(g_fault, 1);
     signal(sig, SIG_DFL);
 }
@@ -102,15 +116,15 @@ bool ik_jit_ready(void) {
 }
 
 // XNU convention: error = carry set, x0 = errno.
-static void ret_ok(ik_frame *f, uint64_t value) { f->x[0] = value; f->nzcv &= ~CARRY; }
-static void ret_err(ik_frame *f, int err)       { f->x[0] = (uint64_t)err; f->nzcv |= CARRY; }
+static void ret_ok(ik_frame *f, uint64_t value) { f->x[0] = value; f->nzcv &= ~IK_CARRY; }
+static void ret_err(ik_frame *f, int err)       { f->x[0] = (uint64_t)err; f->nzcv |= IK_CARRY; }
 
 static bool inside(uint64_t addr, uint64_t len, const uint8_t *start, size_t size) {
     uint64_t base = (uint64_t)start;
     return addr >= base && len <= size && addr - base <= size - len;
 }
 
-void ik_dispatch(ik_frame *f) {
+static void sample_syscall(ik_frame *f) {
     int64_t num = (int64_t)f->x[16];
     // write is not traced, so the trace does not split the guest's own output.
     if (num != 4) ik_log("[svc %lld]\n", (long long)num);
@@ -134,6 +148,25 @@ void ik_dispatch(ik_frame *f) {
         ret_err(f, ENOSYS);
         return;
     }
+}
+
+void ik_dispatch(ik_frame *f) { g_handler(f); }
+
+_Noreturn void ik_exit_guest(int code) {
+    g_exit_code = code;
+    longjmp(g_exit, 1);
+}
+
+int ik_execute(void (*handler)(ik_frame *), const void *entry, void *sp, long argc, char **argv) {
+    g_handler = handler;
+    install_fault_handler();
+    g_exit_code = -1;
+    if (sigsetjmp(g_fault, 1) == 0) {
+        g_in_guest = 1;
+        if (setjmp(g_exit) == 0) ik_enter(entry, sp, argc, argv);
+    }
+    g_in_guest = 0;
+    return g_exit_code;
 }
 
 // Puts argv at the top of a fresh stack and returns the 16-byte aligned sp.
@@ -176,8 +209,9 @@ bool ik_run_guest(const char *path, char *log, size_t log_size) {
         return false;
     }
 
-    install_fault_handler();
-    if (!ik_load(path, &g_image)) return false;
+    if (!ik_load(path, &g_image, false)) return false;
+    ik_clear_images();
+    ik_note_image("guest", g_image.rx, g_image.size);
 
     g_stack = mmap(NULL, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g_stack == MAP_FAILED) {
@@ -189,13 +223,8 @@ bool ik_run_guest(const char *path, char *log, size_t log_size) {
     char **argv;
     uint8_t *sp = build_stack(&argc, &argv);
 
-    g_exit_code = -1;
     ik_log("entering guest...\n");
-    if (sigsetjmp(g_fault, 1) == 0) {
-        g_in_guest = 1;
-        if (setjmp(g_exit) == 0) ik_enter(g_image.entry, sp, argc, argv);
-    }
-    g_in_guest = 0;
+    ik_execute(sample_syscall, g_image.entry, sp, argc, argv);
     ik_log("guest exit code %d\n", g_exit_code);
     munmap(g_stack, STACK_SIZE);
     ik_unload(&g_image);

@@ -17,6 +17,9 @@ void ik_begin_log(char *log, size_t log_size);
 // Reports whether a second shared cache could fit in this process.
 bool ik_probe(char *log, size_t log_size);
 
+// Loads a dyld and a dynamic executable, runs dyld and logs what it asks for.
+bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t log_size);
+
 // Loads the Mach-O at `path`, runs it and writes a trace into `log`.
 // Returns true if it exited 0.
 bool ik_run_guest(const char *path, char *log, size_t log_size);

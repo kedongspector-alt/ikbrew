@@ -8,8 +8,10 @@ typedef struct {
     uint8_t *rw;          // writable alias of the same memory
     size_t size;
     const uint8_t *entry; // inside rx
+    const uint8_t *header; // the loaded mach_header, inside rx
 } ik_image;
 
-// Maps a static arm64 MH_EXECUTE and patches its `svc #0x80` sites.
-bool ik_load(const char *path, ik_image *image);
+// Maps an arm64(e) executable or dylinker and patches its `svc #0x80` and thread
+// pointer reads. Executables that need dyld are refused unless `dynamic_ok`.
+bool ik_load(const char *path, ik_image *image, bool dynamic_ok);
 void ik_unload(ik_image *image);
