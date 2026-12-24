@@ -47,7 +47,8 @@ static int g_fds[MAX_FDS];
 static int g_fd_count;
 
 static const char *host_path(const char *guest) {
-    if (strcmp(guest, "/dev/null") == 0) return "/dev/null";
+    // The console is a sink too; writes are logged whatever the descriptor.
+    if (strcmp(guest, "/dev/null") == 0 || strcmp(guest, "/dev/console") == 0) return "/dev/null";
     if (strcmp(guest, GUEST_EXEC) == 0) return g_main_path;
     return NULL;
 }
@@ -67,7 +68,7 @@ static void guest_open(ik_frame *f, const char *path) {
     ik_log("  path: %s\n", path);
     const char *real = host_path(path);
     if (!real || g_fd_count == MAX_FDS) { fail(f, ENOENT); return; }
-    int fd = open(real, O_RDONLY);
+    int fd = open(real, strcmp(real, "/dev/null") == 0 ? O_RDWR : O_RDONLY);
     if (fd < 0) { fail(f, errno); return; }
     g_fds[g_fd_count++] = fd;
     done(f, (uint64_t)fd);
@@ -102,7 +103,7 @@ static const char *guest_string(uint64_t at) {
 static const char *name_of(int64_t num) {
     static const struct { int num; const char *name; } names[] = {
         { 1, "exit" }, { 3, "read" }, { 4, "write" }, { 5, "open" }, { 6, "close" }, { 20, "getpid" },
-        { 24, "getuid" }, { 25, "geteuid" }, { 33, "access" }, { 73, "munmap" }, { 74, "mprotect" },
+        { 24, "getuid" }, { 25, "geteuid" }, { 33, "access" }, { 73, "munmap" }, { 74, "mprotect" }, { 90, "dup2" }, { 48, "sigprocmask" },
         { 92, "fcntl" }, { 153, "pread" }, { 169, "csops" }, { 170, "csops_audittoken" },
         { 197, "mmap" }, { 199, "lseek" }, { 202, "sysctl" }, { 220, "getattrlist" },
         { 266, "shm_open" }, { 274, "sysctlbyname" }, { 294, "shared_region_check_np" },
@@ -118,6 +119,34 @@ static const char *name_of(int64_t num) {
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
         if (names[i].num == num) return names[i].name;
     return "?";
+}
+
+// Copies a sysctl answer to the guest. `oldp` and `oldlenp` are guest pointers.
+static void give_sysctl(ik_frame *f, const void *value, size_t len, uint64_t oldp, uint64_t oldlenp) {
+    uint64_t room = 0, out = len;
+    if (!oldlenp || !copy_in(&room, oldlenp, sizeof room)) { fail(f, EFAULT); return; }
+    if (oldp && room < len) { fail(f, ENOMEM); return; }
+    if ((oldp && len && !copy_out(oldp, value, len)) || !copy_out(oldlenp, &out, sizeof out)) fail(f, EFAULT);
+    else done(f, 0);
+}
+
+// Reads only, answered by the host kernel. Writes are refused.
+static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
+                         uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
+    static uint8_t value[4096];
+    size_t len = sizeof value;
+    if (newp) { fail(f, EPERM); return; }
+    int result = name ? sysctlbyname(name, value, &len, NULL, 0)
+                      : sysctl(mib, (u_int)count, value, &len, NULL, 0);
+    if (result != 0) {
+        int error = errno;
+        bool bootargs = name ? strcmp(name, "kern.bootargs") == 0
+                             : count == 2 && mib[0] == CTL_KERN && mib[1] == KERN_BOOTARGS;
+        if (!bootargs) { ik_log("  host refused: %d\n", error); fail(f, error); return; }
+        value[0] = 0; // the guest has no boot arguments
+        len = 1;
+    }
+    give_sysctl(f, value, len, oldp, oldlenp);
 }
 
 static void dyld_syscall(ik_frame *f) {
@@ -205,9 +234,21 @@ static void dyld_syscall(ik_frame *f) {
         else done(f, 0);
         return;
     case 48: done(f, 0); return; // sigprocmask: no signals are delivered yet
-    case 274:
-        ik_log("  name: %s\n", guest_string(a));
-        fail(f, ENOENT);
+    case 202: { // sysctl(mib, count, oldp, oldlenp, newp, newlen)
+        int mib[12];
+        if (b == 0 || b > 12 || !copy_in(mib, a, (size_t)b * sizeof mib[0])) { fail(f, EINVAL); return; }
+        ik_log("  mib: %d.%d\n", mib[0], b > 1 ? mib[1] : 0);
+        guest_sysctl(f, mib, (size_t)b, NULL, c, f->x[3], f->x[4]);
+        return;
+    }
+    case 274: { // sysctlbyname(name, namelen, oldp, oldlenp, newp, newlen)
+        const char *name = guest_string(a);
+        ik_log("  name: %s\n", name);
+        guest_sysctl(f, NULL, 0, name, c, f->x[3], f->x[4]);
+        return;
+    }
+    case 90: // dup2: the guest's 0..2 are virtual, so the app's own are left alone
+        if (!owns_fd(a) || b > 2) fail(f, EBADF); else done(f, b);
         return;
     case 20:  done(f, 1); return;
     case 24: case 25: done(f, 501); return;
