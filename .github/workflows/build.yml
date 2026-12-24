@@ -20,7 +20,7 @@ jobs:
         run: |
           xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
             ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host
-          ./test_host guest.macho hello.macho
+          ./test_host guest.macho hello.macho || { echo "--- dyld"; tail -60 trace.txt; echo "--- probe"; exit 1; }
       - name: Compile
         run: |
           mkdir -p Payload/Brew.app

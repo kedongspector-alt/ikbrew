@@ -8,7 +8,9 @@ int main(int argc, char **argv) {
     // Informational: this Mac's dyld is not the phone's, so only print it.
     if (argc == 3) {
         static char big[1 << 20];
+        ik_set_trace_path("trace.txt"); // survives the guest killing us
         ik_run_dyld("/usr/lib/dyld", argv[2], big, sizeof big);
+        ik_set_trace_path("");
         printf("--- dyld\n%s", big);
     }
     if (argc < 2) return 2;
