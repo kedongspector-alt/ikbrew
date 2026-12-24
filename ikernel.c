@@ -26,6 +26,7 @@ extern _Noreturn void ik_enter(const void *entry, void *sp, long argc, char **ar
 #define STACK_SIZE (1u << 20)
 
 uint64_t ik_guest_tsd;
+bool (*ik_fault_hook)(int sig, void *address, void *context);
 static void (*g_handler)(ik_frame *);
 static struct { const char *name; const uint8_t *base; size_t size; } g_images[4];
 static int g_image_count;
@@ -57,18 +58,19 @@ void ik_set_trace_path(const char *path) {
 }
 
 void ik_log(const char *fmt, ...) {
-    if (g_log_used >= g_log_size) return;
+    char line[1024];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(g_log + g_log_used, g_log_size - g_log_used, fmt, ap);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
     if (n <= 0) return;
-    size_t wrote = (size_t)n < g_log_size - g_log_used ? (size_t)n : g_log_size - g_log_used - 1;
-    if (g_trace_fd >= 0) {
-        write(g_trace_fd, g_log + g_log_used, wrote);
-        fsync(g_trace_fd);
+    size_t len = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
+    if (g_trace_fd >= 0) write(g_trace_fd, line, len);
+    if (g_log_used + len < g_log_size) {
+        memcpy(g_log + g_log_used, line, len);
+        g_log_used += len;
+        g_log[g_log_used] = 0;
     }
-    g_log_used += (size_t)n;
 }
 
 // "name+0xoffset" for an address inside a loaded image.
@@ -99,6 +101,7 @@ static void log_backtrace(uint64_t fp) {
 
 // A faulting guest is reported and abandoned instead of taking the app down.
 static void on_fault(int sig, siginfo_t *info, void *context) {
+    if (g_in_guest && ik_fault_hook && ik_fault_hook(sig, info->si_addr, context)) return;
     ucontext_t *uc = context;
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
     uint64_t lr = uc->uc_mcontext->__ss.__lr;
@@ -115,7 +118,9 @@ static void install_fault_handler(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_fault;
-    sa.sa_flags = SA_SIGINFO;
+    // NODEFER: a trap handler may itself touch an unfilled page, and the guest
+    // may leave it by longjmp.
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
     const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, NULL);

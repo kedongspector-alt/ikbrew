@@ -1,5 +1,6 @@
 // Shared between the trap core (ikernel.c) and the dyld personality (dyld_run.c).
 #pragma once
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -15,6 +16,10 @@ typedef struct {
 // The guest's thread pointer. `mrs x, TPIDRRO_EL0` in loaded code is patched to
 // read this, because a process cannot write that register itself.
 extern uint64_t ik_guest_tsd;
+
+// Given first refusal of every fault. `context` is the ucontext_t. Returns true
+// if it dealt with it and the guest should resume.
+extern bool (*ik_fault_hook)(int sig, void *address, void *context);
 
 // Images named in fault reports.
 void ik_clear_images(void);

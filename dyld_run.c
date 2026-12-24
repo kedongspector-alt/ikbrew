@@ -1,6 +1,7 @@
 // Runs a real dyld as the guest and records what it asks the kernel for. Only
 // enough calls are answered to keep it moving; the rest return an error and
 // show up in the log as the to-do list.
+#include "cache.h"
 #include "ikernel.h"
 #include "kernel_internal.h"
 #include "loader.h"
@@ -15,21 +16,24 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 #define STACK_BYTES (8u << 20)
-#define MAX_CALLS   400
+#define MAX_CALLS   3000
 #define PLATFORM    0x80000000u
 
 // Guest pointers are untrusted: copy through the VM layer so a bad one is an
 // error here instead of a crash.
 static bool copy_in(void *to, uint64_t from, size_t len) {
     vm_size_t got = 0;
+    cache_ensure(from, len);
     return vm_read_overwrite(mach_task_self(), (vm_address_t)from, len, (vm_address_t)to, &got)
                == KERN_SUCCESS && got == len;
 }
 
 static bool copy_out(uint64_t to, const void *from, size_t len) {
+    cache_ensure(to, len);
     return vm_write(mach_task_self(), (vm_address_t)to, (vm_offset_t)from,
                     (mach_msg_type_number_t)len) == KERN_SUCCESS;
 }
@@ -216,6 +220,17 @@ static void dyld_syscall(ik_frame *f) {
             return;
         }
         case -12: case -14: f->x[0] = KERN_SUCCESS; return;
+        case -15: { // mach_vm_map(target, *addr, size, mask, flags, protection)
+            vm_address_t at = 0;
+            kern_return_t kr = vm_map(mach_task_self(), &at, (vm_size_t)c, (vm_address_t)f->x[3],
+                                      VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL, 0, FALSE,
+                                      VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE,
+                                      VM_INHERIT_DEFAULT);
+            uint64_t out = at;
+            if (kr == KERN_SUCCESS && !copy_out(b, &out, sizeof out)) kr = KERN_INVALID_ADDRESS;
+            f->x[0] = (uint64_t)kr;
+            return;
+        }
         case -26: f->x[0] = 0x1103; return; // placeholder port names
         case -27: f->x[0] = 0x1203; return;
         case -28: f->x[0] = 0x1303; return;
@@ -277,6 +292,27 @@ static void dyld_syscall(ik_frame *f) {
         return;
     case 48: done(f, 0); return; // sigprocmask: no signals are delivered yet
     case 95: done(f, 0); return; // fsync: the guest only writes to sinks
+    case 73: case 74: done(f, 0); return; // munmap, mprotect: left as they are
+    case 197: { // mmap(addr, len, prot, flags, fd, offset): data only, as a copy
+        uint64_t fd = f->x[4], offset = f->x[5];
+        if ((f->x[3] & MAP_FIXED) || (c & PROT_EXEC)) { ik_log("  unsupported mmap\n"); fail(f, ENOTSUP); return; }
+        void *at = mmap(NULL, (size_t)b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (at == MAP_FAILED) { fail(f, errno); return; }
+        if (!(f->x[3] & MAP_ANON)) {
+            if (!owns_fd(fd)) { munmap(at, (size_t)b); fail(f, EBADF); return; }
+            if (pread((int)fd, at, (size_t)b, (off_t)offset) < 0) { munmap(at, (size_t)b); fail(f, errno); return; }
+        }
+        done(f, (uint64_t)at);
+        return;
+    }
+    case 294: { // shared_region_check_np(uint64_t *base): "already mapped, here"
+        uint64_t base = (uint64_t)cache_base();
+        if (!base) fail(f, ENOMEM);
+        else if (a == ~0ull) done(f, 0);
+        else if (!copy_out(a, &base, sizeof base)) fail(f, EFAULT);
+        else done(f, 0);
+        return;
+    }
     case 202: { // sysctl(mib, count, oldp, oldlenp, newp, newlen)
         int mib[12];
         if (b == 0 || b > 12 || !copy_in(mib, a, (size_t)b * sizeof mib[0])) { fail(f, EINVAL); return; }
@@ -318,6 +354,36 @@ static void dyld_syscall(ik_frame *f) {
     }
 }
 
+// Faults that are part of running the guest: a first touch of a cache page, or
+// one of the `brk` instructions that stand in for svc and mrs in cache code.
+static bool on_guest_fault(int sig, void *address, void *context) {
+    ucontext_t *uc = context;
+    if (sig != SIGTRAP) return cache_fill((uint64_t)address);
+
+    uint64_t pc = uc->uc_mcontext->__ss.__pc, base = (uint64_t)cache_base();
+    if (!base || pc < base || pc - base >= cache_span()) return false;
+    uint32_t imm = (*(const uint32_t *)pc >> 5) & 0xFFFF;
+    if ((imm & ~0x1Fu) == CACHE_BRK_TSD) {
+        uint32_t reg = imm & 0x1F;
+        if (reg < 29) uc->uc_mcontext->__ss.__x[reg] = ik_guest_tsd;
+        else if (reg == 29) uc->uc_mcontext->__ss.__fp = ik_guest_tsd;
+        else uc->uc_mcontext->__ss.__lr = ik_guest_tsd;
+    } else if (imm == CACHE_BRK_SVC) {
+        ik_frame f;
+        for (int i = 0; i < 18; i++) f.x[i] = uc->uc_mcontext->__ss.__x[i];
+        f.lr = uc->uc_mcontext->__ss.__lr;
+        f.nzcv = uc->uc_mcontext->__ss.__cpsr & 0xF0000000u;
+        dyld_syscall(&f);
+        for (int i = 0; i < 18; i++) uc->uc_mcontext->__ss.__x[i] = f.x[i];
+        uc->uc_mcontext->__ss.__cpsr = (uint32_t)((uc->uc_mcontext->__ss.__cpsr & 0x0FFFFFFFu) |
+                                                  (f.nzcv & 0xF0000000u));
+    } else {
+        return false; // the guest's own trap
+    }
+    uc->uc_mcontext->__ss.__pc = pc + 4;
+    return true;
+}
+
 // The stack dyld expects from the kernel:
 // mach_header, argc, argv..., 0, envp..., 0, apple..., 0.
 static uint8_t *dyld_stack(uint8_t *stack) {
@@ -348,17 +414,22 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     sysctlbyname("kern.osversion", build, &n, NULL, 0);
     ik_log("host build %s\ndyld: %s\n", build, dyld_path);
 
-    if (!ik_load(dyld_path, &g_dyld, true)) return false;
-    if (!ik_load(main_path, &g_main, true)) { ik_unload(&g_dyld); return false; }
+    // Reserve the cache first, while the address space is emptiest.
+    if (!cache_map()) return false;
+    if (!ik_load(dyld_path, &g_dyld, true)) { cache_unmap(); return false; }
+    if (!ik_load(main_path, &g_main, true)) { ik_unload(&g_dyld); cache_unmap(); return false; }
     ik_clear_images();
     ik_note_image("dyld", g_dyld.rx, g_dyld.size);
     ik_note_image("main", g_main.rx, g_main.size);
+    ik_note_image("cache", cache_base(), cache_span());
+    ik_fault_hook = on_guest_fault;
     ik_log("dyld at %p, main at %p\n", g_dyld.rx, g_main.header);
 
     uint8_t *stack = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     void *tsd = calloc(1, 1u << 14);
     if (stack == MAP_FAILED || !tsd) {
         ik_log("out of memory\n");
+        cache_unmap();
         ik_unload(&g_main);
         ik_unload(&g_dyld);
         return false;
@@ -369,7 +440,10 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     g_fd_count = 0;
     int code = ik_execute(dyld_syscall, g_dyld.entry, dyld_stack(stack), 0, NULL);
     ik_log("ended with code %d after %d calls\n", code, g_calls);
+    ik_fault_hook = NULL;
+    cache_report();
     close_fds();
+    cache_unmap();
 
     // Memory the guest allocated is left in place until the app closes.
     munmap(stack, STACK_BYTES);

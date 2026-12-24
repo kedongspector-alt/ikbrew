@@ -19,14 +19,14 @@ jobs:
       - name: Test the loader on this Mac
         run: |
           xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
-            ikernel.c loader.c probe.c dyld_run.c trampoline.S test_host.c -o test_host
+            ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host
           ./test_host guest.macho hello.macho
       - name: Compile
         run: |
           mkdir -p Payload/Brew.app
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
             -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation \
-            main.m ikernel.c loader.c probe.c dyld_run.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
+            main.m ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
           cp Info.plist Payload/Brew.app/
           codesign -f -s - --entitlements Brew.entitlements Payload/Brew.app
       - name: Package
