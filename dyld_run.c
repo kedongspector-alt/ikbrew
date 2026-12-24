@@ -423,6 +423,25 @@ static void dyld_syscall(ik_frame *f) {
         else done(f, len);
         return;
     }
+    case 336: { // proc_info(callnum, pid, flavor, arg, buffer, size): ourselves only
+        // libdispatch's logging buffer setup crashes without PROC_PIDUNIQIDENTIFIERINFO.
+        static uint8_t info[4096];
+        uint64_t size = f->x[5];
+        if (a != 2 /* PIDINFO */ || b != (uint64_t)getpid() || size > sizeof info) {
+            ik_log("  unimplemented\n");
+            fail(f, ENOSYS);
+            return;
+        }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        int n = (int)syscall(336, (int)a, (int)b, (int)c, f->x[3], size ? info : NULL, (int)size);
+#pragma clang diagnostic pop
+        if (n < 0) fail(f, errno);
+        else if (n && size && !copy_out(f->x[4], info, (size_t)n < size ? (size_t)n : (size_t)size)) fail(f, EFAULT);
+        else done(f, (uint64_t)n);
+        ik_log("  -> %d\n", n);
+        return;
+    }
     case 294: { // shared_region_check_np(uint64_t *base): "already mapped, here"
         uint64_t base = (uint64_t)cache_base();
         if (!base) fail(f, ENOMEM);
