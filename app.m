@@ -1,0 +1,45 @@
+// The milestone 8 guest: Foundation objects, files in the guest's own folder,
+// and a second thread. Plain write() for output, so each step is visible.
+#import <Foundation/Foundation.h>
+#include <pthread.h>
+#include <string.h>
+#include <unistd.h>
+
+static void say(const char *text) { write(1, text, strlen(text)); }
+
+static void *worker(void *arg) {
+    int *value = arg;
+    *value = *value * 2;
+    say("app: worker thread ran\n");
+    return NULL;
+}
+
+int main(void) {
+    @autoreleasepool {
+        say("app: main\n");
+        NSArray *words = @[ @"brewed", @"inside", @"an", @"app" ];
+        NSString *line = [words componentsJoinedByString:@" "];
+        say("app: foundation ");
+        say(line.UTF8String);
+        say("\n");
+
+        NSError *error = nil;
+        NSString *path = @"/data/notes.txt";
+        if (![line writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:&error]) {
+            say("app: write failed ");
+            say(error.description.UTF8String);
+            return 1;
+        }
+        NSString *back = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&error];
+        if (![back isEqualToString:line]) { say("app: read back failed\n"); return 2; }
+        say("app: file round trip ok\n");
+
+        int value = 21;
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, worker, &value) != 0) { say("app: no thread\n"); return 3; }
+        pthread_join(thread, NULL);
+        if (value != 42) { say("app: wrong value\n"); return 4; }
+        say("app: all checks passed\n");
+    }
+    return 0;
+}

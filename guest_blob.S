@@ -14,3 +14,10 @@ _guest_blob_end:
 _hello_blob:
     .incbin "hello.macho"
 _hello_blob_end:
+
+.globl _app_blob
+.globl _app_blob_end
+.p2align 3
+_app_blob:
+    .incbin "app.macho"
+_app_blob_end:

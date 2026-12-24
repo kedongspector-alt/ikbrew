@@ -3,6 +3,7 @@
 
 extern const uint8_t guest_blob[], guest_blob_end[];
 extern const uint8_t hello_blob[], hello_blob_end[];
+extern const uint8_t app_blob[], app_blob_end[];
 
 @interface ViewController : UIViewController
 @property (nonatomic, strong) UITextView *output;
@@ -35,7 +36,11 @@ extern const uint8_t hello_blob[], hello_blob_end[];
     [dyld setTitle:@"Run dyld" forState:UIControlStateNormal];
     [dyld addTarget:self action:@selector(runDyld) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, self.output]];
+    UIButton *app = [UIButton buttonWithType:UIButtonTypeSystem];
+    [app setTitle:@"Run app" forState:UIControlStateNormal];
+    [app addTarget:self action:@selector(runApp) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 12;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -51,11 +56,18 @@ extern const uint8_t hello_blob[], hello_blob_end[];
 }
 
 - (void)runDyld {
+    [self runProgram:hello_blob length:(NSUInteger)(hello_blob_end - hello_blob) name:@"hello.macho"];
+}
+
+- (void)runApp {
+    [self runProgram:app_blob length:(NSUInteger)(app_blob_end - app_blob) name:@"app.macho"];
+}
+
+- (void)runProgram:(const uint8_t *)blob length:(NSUInteger)length name:(NSString *)name {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *hello = [docs stringByAppendingPathComponent:@"hello.macho"];
-    [[NSData dataWithBytes:hello_blob length:(NSUInteger)(hello_blob_end - hello_blob)]
-        writeToFile:hello atomically:YES];
+    NSString *program = [docs stringByAppendingPathComponent:name];
+    [[NSData dataWithBytes:blob length:length] writeToFile:program atomically:YES];
 
     // The phone's own dyld, unless a copy was put in Brew's Files folder.
     NSString *dyld = [docs stringByAppendingPathComponent:@"dyld"];
@@ -68,7 +80,7 @@ extern const uint8_t hello_blob[], hello_blob_end[];
     self.output.text = @"running dyld... (trace.txt fills as it goes)";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         static char log[1 << 20];
-        ik_run_dyld(dyld.fileSystemRepresentation, hello.fileSystemRepresentation, log, sizeof log);
+        ik_run_dyld(dyld.fileSystemRepresentation, program.fileSystemRepresentation, log, sizeof log);
         NSString *text = [NSString stringWithUTF8String:log] ?: @"log is not text, see trace.txt";
         dispatch_async(dispatch_get_main_queue(), ^{
             self.output.text = text;
