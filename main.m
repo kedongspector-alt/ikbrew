@@ -1,0 +1,67 @@
+#import <UIKit/UIKit.h>
+#include "ikernel.h"
+
+@interface ViewController : UIViewController
+@property (nonatomic, strong) UITextView *output;
+@end
+
+@implementation ViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+
+    UIButton *run = [UIButton buttonWithType:UIButtonTypeSystem];
+    [run setTitle:@"Run guest" forState:UIControlStateNormal];
+    [run addTarget:self action:@selector(runGuest) forControlEvents:UIControlEventTouchUpInside];
+
+    self.output = [UITextView new];
+    self.output.editable = NO;
+    self.output.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightRegular];
+    self.output.text = ik_jit_ready() ? @"JIT: ready" : @"JIT: off (enable with StikDebug)";
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, self.output]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:stack];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
+        [stack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
+        [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+    ]];
+}
+
+- (void)runGuest {
+    char log[4096];
+    bool ok = ik_run_guest(log, sizeof log);
+    self.output.text = [NSString stringWithFormat:@"%s\n%@", log, ok ? @"PASS" : @"FAIL"];
+}
+@end
+
+@interface SceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@end
+
+@implementation SceneDelegate
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session
+      options:(UISceneConnectionOptions *)options {
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    self.window.rootViewController = [ViewController new];
+    [self.window makeKeyAndVisible];
+}
+@end
+
+@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@end
+
+@implementation AppDelegate
+@end
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool {
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass(AppDelegate.class));
+    }
+}
