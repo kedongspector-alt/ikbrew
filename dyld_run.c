@@ -104,7 +104,7 @@ static const char *name_of(int64_t num) {
     static const struct { int num; const char *name; } names[] = {
         { 1, "exit" }, { 3, "read" }, { 4, "write" }, { 5, "open" }, { 6, "close" }, { 20, "getpid" },
         { 24, "getuid" }, { 25, "geteuid" }, { 33, "access" }, { 73, "munmap" }, { 74, "mprotect" }, { 90, "dup2" }, { 48, "sigprocmask" },
-        { 92, "fcntl" }, { 153, "pread" }, { 169, "csops" }, { 170, "csops_audittoken" },
+        { 92, "fcntl" }, { 95, "fsync" }, { 153, "pread" }, { 169, "csops" }, { 170, "csops_audittoken" },
         { 197, "mmap" }, { 199, "lseek" }, { 202, "sysctl" }, { 220, "getattrlist" },
         { 266, "shm_open" }, { 274, "sysctlbyname" }, { 294, "shared_region_check_np" },
         { 327, "issetugid" }, { 336, "proc_info" }, { 338, "stat64" }, { 339, "fstat64" },
@@ -130,6 +130,24 @@ static void give_sysctl(ik_frame *f, const void *value, size_t len, uint64_t old
     else done(f, 0);
 }
 
+static bool mib_is(const char *name, const int *mib, size_t count) {
+    int want[CTL_MAXNAME];
+    size_t n = CTL_MAXNAME;
+    return sysctlnametomib(name, want, &n) == 0 && n == count && memcmp(want, mib, count * sizeof *mib) == 0;
+}
+
+// sysctl {0, 3} turns a name (passed as the "new value") into a mib. It is how
+// sysctlbyname starts, and it changes nothing.
+static void guest_name_to_mib(ik_frame *f, uint64_t namep, uint64_t namelen, uint64_t oldp, uint64_t oldlenp) {
+    char name[128] = { 0 };
+    int mib[CTL_MAXNAME];
+    size_t n = CTL_MAXNAME;
+    if (namelen >= sizeof name || !copy_in(name, namep, (size_t)namelen)) { fail(f, EINVAL); return; }
+    ik_log("  name: %s\n", name);
+    if (sysctlnametomib(name, mib, &n) != 0) { fail(f, errno); return; }
+    give_sysctl(f, mib, n * sizeof mib[0], oldp, oldlenp);
+}
+
 // Reads only, answered by the host kernel. Writes are refused.
 static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
                          uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
@@ -140,11 +158,12 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
                       : sysctl(mib, (u_int)count, value, &len, NULL, 0);
     if (result != 0) {
         int error = errno;
-        int want[CTL_MAXNAME];
-        size_t want_count = CTL_MAXNAME;
-        bool bootargs = name ? strcmp(name, "kern.bootargs") == 0
-                             : sysctlnametomib("kern.bootargs", want, &want_count) == 0 &&
-                               want_count == count && memcmp(want, mib, count * sizeof *mib) == 0;
+        bool bootargs = name ? strcmp(name, "kern.bootargs") == 0 : mib_is("kern.bootargs", mib, count);
+        // The guest has no ignition blob. Its libignition accepts "no such entry"
+        // and halts on any other error.
+        bool blob = name ? strcmp(name, "security.mac.img4.ignition_blob") == 0
+                         : mib_is("security.mac.img4.ignition_blob", mib, count);
+        if (blob) { fail(f, ENOENT); return; }
         if (!bootargs) { ik_log("  host refused: %d\n", error); fail(f, error); return; }
         value[0] = 0; // the guest has no boot arguments
         len = 1;
@@ -237,10 +256,15 @@ static void dyld_syscall(ik_frame *f) {
         else done(f, 0);
         return;
     case 48: done(f, 0); return; // sigprocmask: no signals are delivered yet
+    case 95: done(f, 0); return; // fsync: the guest only writes to sinks
     case 202: { // sysctl(mib, count, oldp, oldlenp, newp, newlen)
         int mib[12];
         if (b == 0 || b > 12 || !copy_in(mib, a, (size_t)b * sizeof mib[0])) { fail(f, EINVAL); return; }
         ik_log("  mib: %d.%d\n", mib[0], b > 1 ? mib[1] : 0);
+        if (b == 2 && mib[0] == 0 && mib[1] == 3) {
+            guest_name_to_mib(f, f->x[4], f->x[5], c, f->x[3]);
+            return;
+        }
         guest_sysctl(f, mib, (size_t)b, NULL, c, f->x[3], f->x[4]);
         return;
     }
