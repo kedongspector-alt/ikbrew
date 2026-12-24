@@ -333,7 +333,16 @@ static void dyld_syscall(ik_frame *f) {
             for (int i = 0; i < 8; i++) cache_ensure(f->x[i], i ? 256 : 4096);
             if ((num == -47 || num == -31) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
+            uint64_t message = f->x[0];
             f->x[0] = ik_raw_trap(f->x, num);
+            if (num == -47 || num == -31) {
+                // A MIG reply carries its own result after the header.
+                struct { mach_msg_header_t head; uint32_t words[4]; } reply;
+                if (copy_in(&reply, message, sizeof reply))
+                    ik_log("  reply id %d size %u bits 0x%x words 0x%x 0x%x 0x%x\n", reply.head.msgh_id,
+                           reply.head.msgh_size, reply.head.msgh_bits, reply.words[0], reply.words[1],
+                           reply.words[2]);
+            }
             ik_log("  -> 0x%llx\n", (unsigned long long)f->x[0]);
             return;
         }
