@@ -212,6 +212,9 @@ static bool routine(ik_frame *f) {
     } else {
         return false;
     }
+#ifdef IK_HOST_TEST
+    ik_log("routine %d(0x%llx, 0x%llx) done\n", num, (unsigned long long)f->x[0], (unsigned long long)f->x[1]);
+#endif
     g_quiet++;
     return true;
 }
@@ -387,6 +390,7 @@ static void dyld_syscall(ik_frame *f) {
             return;
         }
         guest_sysctl(f, mib, (size_t)b, NULL, c, f->x[3], f->x[4]);
+        ik_log("  answered %llu\n", (unsigned long long)f->x[0]);
         return;
     }
     case 274: { // sysctlbyname(name, namelen, oldp, oldlenp, newp, newlen)
