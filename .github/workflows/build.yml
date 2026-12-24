@@ -21,6 +21,7 @@ jobs:
           # The Mac test needs a Mac build: framework paths differ.
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation app.m -o app_mac.macho
       - name: Test the loader on this Mac
+        timeout-minutes: 3
         run: |
           xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
             ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host

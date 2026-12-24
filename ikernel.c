@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -23,11 +24,11 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 #define CS_DEBUGGED   0x10000000u
 
-extern _Noreturn void ik_enter(const void *entry, void *sp, long argc, char **argv);
+extern _Noreturn void ik_enter(const void *entry, void *sp, const uint64_t regs[6]);
 
 #define STACK_SIZE (1u << 20)
 
-uint64_t ik_guest_tsd;
+_Thread_local uint64_t ik_guest_tsd;
 bool (*ik_fault_hook)(int sig, void *address, void *context);
 static void (*g_handler)(ik_frame *);
 static struct { const char *name; const uint8_t *base; size_t size; } g_images[4];
@@ -48,12 +49,13 @@ static char *g_log;
 static size_t g_log_size, g_log_used;
 static ik_image g_image; // static: must survive longjmp
 static uint8_t *g_stack;
-static jmp_buf g_exit;
-static int g_exit_code;
+static _Thread_local jmp_buf g_exit;
+static _Thread_local int g_exit_code;
+static pthread_mutex_t g_log_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static int g_trace_fd = -1;
 static char g_trace_path[1024];
-static sigjmp_buf g_fault;
-static volatile sig_atomic_t g_in_guest;
+static _Thread_local sigjmp_buf g_fault;
+static _Thread_local volatile sig_atomic_t g_in_guest;
 
 void ik_set_trace_path(const char *path) {
     snprintf(g_trace_path, sizeof g_trace_path, "%s", path);
@@ -67,12 +69,14 @@ void ik_log(const char *fmt, ...) {
     va_end(ap);
     if (n <= 0) return;
     size_t len = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
+    pthread_mutex_lock(&g_log_lock);
     if (g_trace_fd >= 0) write(g_trace_fd, line, len);
     if (g_log_used + len < g_log_size) {
         memcpy(g_log + g_log_used, line, len);
         g_log_used += len;
         g_log[g_log_used] = 0;
     }
+    pthread_mutex_unlock(&g_log_lock);
 }
 
 // "name+0xoffset" for an address inside a loaded image.
@@ -200,13 +204,13 @@ _Noreturn void ik_exit_guest(int code) {
     longjmp(g_exit, 1);
 }
 
-int ik_execute(void (*handler)(ik_frame *), const void *entry, void *sp, long argc, char **argv) {
+int ik_execute(void (*handler)(ik_frame *), const void *entry, void *sp, const uint64_t regs[6]) {
     g_handler = handler;
     install_fault_handler();
     g_exit_code = -1;
     if (sigsetjmp(g_fault, 1) == 0) {
         g_in_guest = 1;
-        if (setjmp(g_exit) == 0) ik_enter(entry, sp, argc, argv);
+        if (setjmp(g_exit) == 0) ik_enter(entry, sp, regs);
     }
     g_in_guest = 0;
     return g_exit_code;
@@ -267,7 +271,8 @@ bool ik_run_guest(const char *path, char *log, size_t log_size) {
     uint8_t *sp = build_stack(&argc, &argv);
 
     ik_log("entering guest...\n");
-    ik_execute(sample_syscall, g_image.entry, sp, argc, argv);
+    const uint64_t regs[6] = { (uint64_t)argc, (uint64_t)argv };
+    ik_execute(sample_syscall, g_image.entry, sp, regs);
     ik_log("guest exit code %d\n", g_exit_code);
     munmap(g_stack, STACK_SIZE);
     ik_unload(&g_image);

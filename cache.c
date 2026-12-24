@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,7 @@ static uint8_t *g_base, *g_state; // state: one byte per page, 1 = filled
 static uint8_t *g_wanted;         // protection the guest asked for, plus 1; 0 = none
 static uint64_t g_low, g_span, g_filled, g_code_filled;
 static size_t g_page;
+static pthread_mutex_t g_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static char g_main_file[1024];
 
 const char *cache_path(void) { return g_main_file; }
@@ -226,7 +228,20 @@ static void patch_code(uint32_t *insn) {
     }
 }
 
+static bool fill_locked(uint64_t address);
+
 bool cache_fill(uint64_t address) {
+    if (!g_base || address < (uint64_t)g_base || address - (uint64_t)g_base >= g_span) return false;
+    size_t index = (size_t)((address - (uint64_t)g_base) / g_page);
+    bool untouched = !g_state[index];
+    pthread_mutex_lock(&g_lock);
+    // If another thread filled it while we waited, just retry the access.
+    bool result = g_state[index] ? untouched : fill_locked(address);
+    pthread_mutex_unlock(&g_lock);
+    return result;
+}
+
+static bool fill_locked(uint64_t address) {
     if (!g_base || address < (uint64_t)g_base || address - (uint64_t)g_base >= g_span) return false;
     uint64_t offset = (address - (uint64_t)g_base) & ~(uint64_t)(g_page - 1);
     if (g_state[offset / g_page]) return false;
@@ -239,24 +254,32 @@ bool cache_fill(uint64_t address) {
     uint8_t *target = g_base + offset;
     uint64_t within = unslid - r->address;
     bool code = r->prot & VM_PROT_EXECUTE;
-    // A fresh mapping on top is the one way found to get a runnable page here.
-    if (mmap(target, g_page, code ? PROT_READ | PROT_EXEC : PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != target)
-        return false;
-    uint8_t *writable = target;
+    // Build the page elsewhere and move it into place in one step, so another
+    // thread never sees it half filled.
+    uint8_t *staging = mmap(NULL, g_page, code ? PROT_READ | PROT_EXEC : PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (staging == MAP_FAILED) return false;
+    uint8_t *writable = staging;
     vm_address_t alias = 0;
+    vm_prot_t cur = 0, max = 0;
+    bool ok = true;
     if (code) {
-        vm_prot_t cur = 0, max = 0;
-        if (vm_remap(mach_task_self(), &alias, g_page, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
-                     (vm_address_t)target, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS ||
-            mprotect((void *)alias, g_page, PROT_READ | PROT_WRITE) != 0)
-            return false;
+        ok = vm_remap(mach_task_self(), &alias, g_page, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                      (vm_address_t)staging, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS &&
+             mprotect((void *)alias, g_page, PROT_READ | PROT_WRITE) == 0;
         writable = (uint8_t *)alias;
     }
-    bool ok = read_at(r->fd, writable, g_page, r->file_offset + within);
+    ok = ok && read_at(r->fd, writable, g_page, r->file_offset + within);
     if (ok && code) patch_code((uint32_t *)writable);
     if (ok && r->slide) rebase_page(writable, r->slide, within / g_page, (uint64_t)g_base - g_low);
     if (alias) vm_deallocate(mach_task_self(), alias, g_page);
+    if (ok) {
+        if (code) sys_icache_invalidate(staging, g_page);
+        vm_address_t at = (vm_address_t)target;
+        ok = vm_remap(mach_task_self(), &at, g_page, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                      (vm_address_t)staging, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS;
+    }
+    munmap(staging, g_page);
     if (!ok) return false;
     if (code) {
         sys_icache_invalidate(target, g_page);

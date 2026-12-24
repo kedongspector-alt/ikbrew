@@ -2,6 +2,7 @@
 // view (the only method that works on the test phone). No dyld and no rebasing:
 // the guest must be position independent with no absolute pointers in its data.
 #include "loader.h"
+#include "cache.h"
 #include "ikernel.h"
 #include "kernel_internal.h"
 
@@ -46,19 +47,6 @@ static void write_stub(uint8_t *stub, const uint8_t *resume) {
     uint64_t target = (uint64_t)&ik_trampoline;
     memcpy(stub, code, sizeof code);
     memcpy(stub + 32, &target, sizeof target);
-}
-
-// mrs xN, TPIDRRO_EL0 becomes a branch here. Touches only xN.
-static void write_tsd_stub(uint8_t *stub, const uint8_t *resume, uint32_t reg) {
-    uint32_t code[4] = {
-        0x58000000u | (4u << 5) | reg,         // ldr xN, =&ik_guest_tsd (literal at +16)
-        0xF9400000u | (reg << 5) | reg,        // ldr xN, [xN]
-        enc_b(stub + 8, resume),
-        0xD503201Fu,                           // nop
-    };
-    uint64_t target = (uint64_t)&ik_guest_tsd;
-    memcpy(stub, code, sizeof code);
-    memcpy(stub + 16, &target, sizeof target);
 }
 
 static uint8_t *read_file(const char *path, size_t *len) {
@@ -192,9 +180,14 @@ static bool for_each_svc(const uint8_t *file, const layout_t *l, uint8_t *rw, si
                     uint8_t *site = rw + (sec.addr - l->lo) + off;
                     uint8_t *stub = rw + stubs_off + n * STUB_SIZE;
                     // Branch offsets match in both views since the layout is identical.
-                    if (tsd) write_tsd_stub(stub, site + 4, insn & 0x1F);
-                    else write_stub(stub, site + 4);
-                    uint32_t branch = enc_b(site, stub);
+                    // A thread pointer read becomes a trap, answered per thread.
+                    uint32_t branch;
+                    if (tsd) {
+                        branch = 0xD4200000u | ((CACHE_BRK_TSD | (insn & 0x1F)) << 5);
+                    } else {
+                        write_stub(stub, site + 4);
+                        branch = enc_b(site, stub);
+                    }
                     memcpy(site, &branch, 4);
                 }
                 n++;

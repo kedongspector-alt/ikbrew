@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -289,7 +290,24 @@ static bool answered_locally(uint64_t message) {
     return copy_out(message, &reply, sizeof reply);
 }
 
+static void handle_syscall(ik_frame *f);
+
 static void dyld_syscall(ik_frame *f) {
+    int64_t num = (int32_t)f->x[16];
+    if ((uint32_t)f->x[16] != PLATFORM) {
+        if (thread_syscall(f, num)) return;
+        // Calls that may wait, or that leave the guest, run without the lock.
+        if (num == -31 || num == -47 || (num <= -36 && num >= -38) || num == 1 || num == 520 || num == 521) {
+            handle_syscall(f);
+            return;
+        }
+    }
+    pthread_mutex_lock(&g_syscall_lock);
+    handle_syscall(f);
+    pthread_mutex_unlock(&g_syscall_lock);
+}
+
+static void handle_syscall(ik_frame *f) {
     if (routine(f)) return;
     if (++g_calls > MAX_CALLS) {
         ik_log("stopping: %d calls made\n", MAX_CALLS);
@@ -576,14 +594,89 @@ static void dyld_syscall(ik_frame *f) {
     }
 }
 
+// ---- Threads. A guest thread is a host thread running on the guest's stack.
+
+#define BSDTHREAD_TSD_BASE_SET 0x10000000u
+
+static uint64_t g_thread_start;            // libpthread's entry for new threads
+static uint32_t g_tsd_offset, g_port_offset;
+static pthread_mutex_t g_syscall_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+
+typedef struct { uint64_t func, arg, stack, self, flags; } new_thread;
+
+static void dyld_syscall(ik_frame *f);
+
+static void *thread_main(void *context) {
+    new_thread t = *(new_thread *)context;
+    free(context);
+    ik_guest_tsd = t.self + g_tsd_offset;
+    mach_port_t port = mach_thread_self();
+    uint64_t port_value = port;
+    copy_out(ik_guest_tsd + g_port_offset, &port_value, sizeof port_value);
+    const uint64_t regs[6] = { t.self, port, t.func, t.arg, t.stack, t.flags | BSDTHREAD_TSD_BASE_SET };
+    ik_log("thread %x started\n", port);
+    ik_execute(dyld_syscall, (const void *)g_thread_start, (void *)(t.stack & ~15ull), regs);
+    ik_log("thread %x finished\n", port);
+    return NULL;
+}
+
+// The thread calls: register, create, terminate, and the address wait/wake pair
+// that joins and locks use. None of them may hold the syscall lock.
+static bool thread_syscall(ik_frame *f, int64_t num) {
+    uint64_t a = f->x[0], b = f->x[1], c = f->x[2];
+    switch (num) {
+    case 366: { // bsdthread_register(thread_start, wq_start, size, data, datasize, ...)
+        g_thread_start = a;
+        uint32_t offsets[3] = { 0 }; // tsd, return_to_kernel, mach_thread_self
+        if (!copy_in(offsets, f->x[3] + 24, sizeof offsets)) { fail(f, EFAULT); return true; }
+        g_tsd_offset = offsets[0];
+        g_port_offset = offsets[2];
+        done(f, 0); // no optional kernel features
+        return true;
+    }
+    case 360: { // bsdthread_create(func, arg, stack, pthread, flags)
+        new_thread *t = malloc(sizeof *t);
+        pthread_attr_t attr;
+        pthread_t host;
+        if (!t || !g_thread_start) { free(t); fail(f, ENOTSUP); return true; }
+        *t = (new_thread){ a, b, c, f->x[3], f->x[4] };
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        int error = pthread_create(&host, &attr, thread_main, t);
+        pthread_attr_destroy(&attr);
+        if (error) { free(t); fail(f, error); }
+        else done(f, f->x[3]);
+        return true;
+    }
+    case 361: // bsdthread_terminate(free_address, size, port, join_semaphore)
+        // The stack is left allocated: we are still standing near it.
+        if (f->x[3]) semaphore_signal((semaphore_t)f->x[3]);
+        ik_exit_guest(0);
+    case 515: case 516: { // ulock_wait, ulock_wake: on the guest's own memory
+        cache_ensure(b, 8);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        int result = (int)syscall((int)num, (uint32_t)a, (void *)b, c, (uint32_t)f->x[3]);
+#pragma clang diagnostic pop
+        if (result == -1) fail(f, errno); else done(f, (uint64_t)(int64_t)result);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 // Faults that are part of running the guest: a first touch of a cache page, or
 // one of the `brk` instructions that stand in for svc and mrs in cache code.
 static bool on_guest_fault(int sig, void *address, void *context) {
     ucontext_t *uc = context;
     if (sig != SIGTRAP) return cache_fill((uint64_t)address);
 
-    uint64_t pc = uc->uc_mcontext->__ss.__pc, base = (uint64_t)cache_base();
-    if (!base || pc < base || pc - base >= cache_span()) return false;
+    uint64_t pc = uc->uc_mcontext->__ss.__pc;
+    bool patched_code = (pc >= (uint64_t)cache_base() && pc - (uint64_t)cache_base() < cache_span()) ||
+                        (pc >= (uint64_t)g_dyld.rx && pc - (uint64_t)g_dyld.rx < g_dyld.size) ||
+                        (pc >= (uint64_t)g_main.rx && pc - (uint64_t)g_main.rx < g_main.size);
+    if (!patched_code) return false;
     uint32_t imm = (*(const uint32_t *)pc >> 5) & 0xFFFF;
     if ((imm & ~0x1Fu) == CACHE_BRK_TSD) {
         uint32_t reg = imm & 0x1F;
@@ -681,7 +774,9 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     g_stack_top = (uint64_t)stack + STACK_BYTES;
     g_fd_count = 0;
     mkdir(host_path("/data"), 0700);
-    int code = ik_execute(dyld_syscall, g_dyld.entry, dyld_stack(stack), 0, NULL);
+    g_thread_start = 0;
+    const uint64_t regs[6] = { 0 };
+    int code = ik_execute(dyld_syscall, g_dyld.entry, dyld_stack(stack), regs);
     ik_log("ended with code %d after %d calls (+%d routine)\n", code, g_calls, g_quiet);
     ik_fault_hook = NULL;
     cache_report();

@@ -68,14 +68,15 @@ _ik_trampoline:
     add  sp, sp, #672
     ret
 
-// ik_enter(entry, sp, argc, argv): switch to the guest's stack and jump. The
-// guest never returns; it leaves through the exit syscall.
+// ik_enter(entry, sp, regs[6]): switch to the guest's stack and jump with
+// x0-x5 from `regs`. The guest never returns; it leaves through a syscall.
 .globl _ik_enter
 _ik_enter:
     mov  x9, x0
     mov  sp, x1
-    mov  x0, x2
-    mov  x1, x3
+    ldp  x0, x1, [x2, #0]
+    ldp  x4, x5, [x2, #32]
+    ldp  x2, x3, [x2, #16]
     mov  x29, #0
     mov  x30, #0
     br   x9

@@ -15,7 +15,7 @@ typedef struct {
 
 // The guest's thread pointer. `mrs x, TPIDRRO_EL0` in loaded code is patched to
 // read this, because a process cannot write that register itself.
-extern uint64_t ik_guest_tsd;
+extern _Thread_local uint64_t ik_guest_tsd;
 
 // Given first refusal of every fault. `context` is the ucontext_t. Returns true
 // if it dealt with it and the guest should resume.
@@ -26,5 +26,6 @@ void ik_clear_images(void);
 void ik_note_image(const char *name, const uint8_t *base, size_t size);
 
 // Runs guest code on `sp` until it exits or faults. Returns the exit code, or -1.
-int ik_execute(void (*handler)(ik_frame *), const void *entry, void *sp, long argc, char **argv);
+// May be called on several host threads at once; exit and fault state are per thread.
+int ik_execute(void (*handler)(ik_frame *), const void *entry, void *sp, const uint64_t regs[6]);
 _Noreturn void ik_exit_guest(int code);
