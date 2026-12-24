@@ -425,6 +425,12 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         if (f->x[3]) semaphore_signal((semaphore_t)f->x[3]);
         ik_exit_guest(0);
     case 367: done(f, 0); return true; // workq_open
+    case 374: case 375:
+        // kevent_qos / kevent_id: registrations are accepted and no event is
+        // ever delivered, so dispatch sources (timers, notifications) stay quiet.
+        ik_log("kevent %lld: %llu changes accepted\n", (long long)num, (unsigned long long)c);
+        done(f, 0);
+        return true;
     case 478: done(f, 0); return true; // bsdthread_ctl: QoS hints
     case 331: done(f, 0); return true; // disable_threadsignal
     case 368: // workq_kernreturn(operation, item, count, priority)

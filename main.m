@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #include "display.h"
+#include <stdatomic.h>
 #include "ikernel.h"
 
 extern const uint8_t guest_blob[], guest_blob_end[];
