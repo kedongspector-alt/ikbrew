@@ -277,7 +277,9 @@ static void dyld_syscall(ik_frame *f) {
     case 90: // dup2: the guest's 0..2 are virtual, so the app's own are left alone
         if (!owns_fd(a) || b > 2) fail(f, EBADF); else done(f, b);
         return;
-    case 20:  done(f, 1); return;
+    // Not 1: dyld and libignition take pid 1 to mean they are booting the system,
+    // and start looking for root devices and halting on failure.
+    case 20:  done(f, 100); return;
     case 24: case 25: done(f, 501); return;
     case 327: done(f, 0); return;
     case 372: done(f, 1); return;
