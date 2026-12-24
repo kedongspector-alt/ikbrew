@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <mach/mach.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -45,19 +46,30 @@ static const char *g_main_path;
 // The only files the guest can reach, and the descriptors we opened for it.
 static int g_fds[MAX_FDS];
 static int g_fd_count;
+static char g_fd_paths[MAX_FDS][256]; // the guest's name for each one
 
 static const char *host_path(const char *guest) {
+    // The guest's root is an ordinary folder of ours (where the program lives).
+    static char root[1024];
+    if (strcmp(guest, "/") == 0) {
+        strlcpy(root, g_main_path, sizeof root);
+        char *slash = strrchr(root, '/');
+        if (slash) *slash = 0;
+        return root;
+    }
     // The console is a sink too; writes are logged whatever the descriptor.
     if (strcmp(guest, "/dev/null") == 0 || strcmp(guest, "/dev/console") == 0) return "/dev/null";
     if (strcmp(guest, GUEST_EXEC) == 0) return g_main_path;
     return NULL;
 }
 
-static bool owns_fd(uint64_t fd) {
+static const char *fd_path(uint64_t fd) {
     for (int i = 0; i < g_fd_count; i++)
-        if ((uint64_t)g_fds[i] == fd) return true;
-    return false;
+        if ((uint64_t)g_fds[i] == fd) return g_fd_paths[i];
+    return NULL;
 }
+
+static bool owns_fd(uint64_t fd) { return fd_path(fd) != NULL; }
 
 static void close_fds(void) {
     for (int i = 0; i < g_fd_count; i++) close(g_fds[i]);
@@ -70,6 +82,7 @@ static void guest_open(ik_frame *f, const char *path) {
     if (!real || g_fd_count == MAX_FDS) { fail(f, ENOENT); return; }
     int fd = open(real, strcmp(real, "/dev/null") == 0 ? O_RDWR : O_RDONLY);
     if (fd < 0) { fail(f, errno); return; }
+    strlcpy(g_fd_paths[g_fd_count], path, sizeof g_fd_paths[0]);
     g_fds[g_fd_count++] = fd;
     done(f, (uint64_t)fd);
 }
@@ -227,7 +240,14 @@ static void dyld_syscall(ik_frame *f) {
         ik_log("  guest aborted: %s\n", guest_string(f->x[4]));
         ik_exit_guest(-3);
     case 5: case 398: guest_open(f, guest_string(a)); return;
-    case 463:         guest_open(f, guest_string(b)); return;
+    case 463: { // openat: join a relative path onto the directory we opened
+        static char full[512];
+        const char *rel = guest_string(b), *dir = fd_path(a);
+        if (rel[0] == '/' || !dir) strlcpy(full, rel, sizeof full);
+        else snprintf(full, sizeof full, "%s%s%s", dir, strcmp(dir, "/") ? "/" : "", rel);
+        guest_open(f, full);
+        return;
+    }
     case 6: case 399:
         // Descriptors are closed when the run ends, so numbers are not reused.
         if (!owns_fd(a)) fail(f, EBADF); else done(f, 0);
@@ -252,7 +272,7 @@ static void dyld_syscall(ik_frame *f) {
     }
     case 92: // fcntl: only F_GETPATH needs a real answer
         if (!owns_fd(a)) fail(f, EBADF);
-        else if (b == 50 && !copy_out(c, GUEST_EXEC, sizeof GUEST_EXEC)) fail(f, EFAULT);
+        else if (b == 50 && !copy_out(c, fd_path(a), strlen(fd_path(a)) + 1)) fail(f, EFAULT);
         else done(f, 0);
         return;
     case 48: done(f, 0); return; // sigprocmask: no signals are delivered yet
