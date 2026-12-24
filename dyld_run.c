@@ -306,9 +306,7 @@ static void *thread_main(void *context) {
     new_thread t = *(new_thread *)context;
     free(context);
     ik_guest_tsd = t.self + g_tsd_offset;
-    mach_port_t port = mach_thread_self();
-    uint64_t port_value = port;
-    copy_out(ik_guest_tsd + g_port_offset, &port_value, sizeof port_value);
+    mach_port_t port = pthread_mach_thread_np(pthread_self());
     const uint64_t regs[6] = { t.self, port, t.func, t.arg, t.stack, t.flags | BSDTHREAD_TSD_BASE_SET };
     ik_log("thread %x started\n", port);
     ik_execute(dyld_syscall, (const void *)g_thread_start, (void *)(t.stack & ~15ull), regs);
@@ -340,10 +338,16 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         *t = (new_thread){ a, b, c, f->x[3], f->x[4] };
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        int error = pthread_create(&host, &attr, thread_main, t);
+        int error = pthread_create_suspended_np(&host, &attr, thread_main, t);
         pthread_attr_destroy(&attr);
-        if (error) { free(t); fail(f, error); }
-        else done(f, f->x[3]);
+        if (error) { free(t); fail(f, error); return true; }
+        // The port must be in the thread's storage before this call returns:
+        // pthread_join takes an empty slot to mean the thread is gone.
+        mach_port_t port = pthread_mach_thread_np(host);
+        uint64_t port_value = port;
+        copy_out(f->x[3] + g_tsd_offset + g_port_offset, &port_value, sizeof port_value);
+        done(f, f->x[3]);
+        thread_resume(port);
         return true;
     }
     case 361: // bsdthread_terminate(free_address, size, port, join_semaphore)
