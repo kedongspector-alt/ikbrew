@@ -46,6 +46,7 @@ typedef struct {
 static region g_regions[MAX_REGIONS];
 static int g_region_count, g_fds[MAX_FILES], g_fd_count;
 static uint8_t *g_base, *g_state; // state: one byte per page, 1 = filled
+static uint8_t *g_wanted;         // protection the guest asked for, plus 1; 0 = none
 static uint64_t g_low, g_span, g_filled, g_code_filled;
 static size_t g_page;
 static char g_main_file[1024];
@@ -139,7 +140,8 @@ bool cache_map(void) {
 
     void *base = mmap(NULL, (size_t)g_span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     g_state = calloc((size_t)(g_span / g_page) + 1, 1);
-    if (base == MAP_FAILED || !g_state) {
+    g_wanted = calloc((size_t)(g_span / g_page) + 1, 1);
+    if (base == MAP_FAILED || !g_state || !g_wanted) {
         ik_log("cache: cannot reserve %llu MB: %s\n", (unsigned long long)(g_span >> 20), strerror(errno));
         cache_unmap();
         return false;
@@ -191,7 +193,8 @@ void cache_unmap(void) {
     for (int i = 0; i < g_region_count; i++) free(g_regions[i].slide);
     for (int i = 0; i < g_fd_count; i++) close(g_fds[i]);
     free(g_state);
-    g_base = g_state = NULL;
+    free(g_wanted);
+    g_base = g_state = g_wanted = NULL;
     g_region_count = g_fd_count = 0;
 }
 
@@ -258,8 +261,10 @@ bool cache_fill(uint64_t address) {
     if (code) {
         sys_icache_invalidate(target, g_page);
         g_code_filled++;
-    } else if (!(r->prot & VM_PROT_WRITE)) {
-        mprotect(target, g_page, PROT_READ);
+    } else {
+        uint8_t wanted = g_wanted[offset / g_page];
+        int prot = wanted ? wanted - 1 : (int)(r->prot & (PROT_READ | PROT_WRITE));
+        if (prot != (PROT_READ | PROT_WRITE)) mprotect(target, g_page, prot);
     }
     g_state[offset / g_page] = 1;
     g_filled++;
@@ -277,15 +282,18 @@ bool cache_protect(uint64_t address, uint64_t length, int prot) {
         length > g_span - (address - (uint64_t)g_base))
         return false;
     uint64_t start = address & ~(uint64_t)(g_page - 1);
+    // Untouched pages only remember the request: dyld protects whole segments,
+    // and filling them for that would cost hundreds of megabytes.
     for (uint64_t a = start; a < address + length; a += g_page) {
-        cache_fill(a);
+        size_t index = (size_t)(a - (uint64_t)g_base) / g_page;
         uint64_t unslid = g_low + (a - (uint64_t)g_base);
         bool code = false;
         for (int i = 0; i < g_region_count; i++)
             if (unslid >= g_regions[i].address && unslid - g_regions[i].address < g_regions[i].size)
                 code = g_regions[i].prot & VM_PROT_EXECUTE;
-        if (!code && g_state[(a - (uint64_t)g_base) / g_page] &&
-            mprotect((void *)a, g_page, prot & (PROT_READ | PROT_WRITE)) != 0)
+        if (code) continue;
+        g_wanted[index] = (uint8_t)((prot & (PROT_READ | PROT_WRITE)) + 1);
+        if (g_state[index] && mprotect((void *)a, g_page, prot & (PROT_READ | PROT_WRITE)) != 0)
             ik_log("  cache mprotect failed: %s\n", strerror(errno));
     }
     return true;
