@@ -67,7 +67,7 @@ static const char *host_path(const char *guest) {
         char *out = data[which ^= 1];
         strlcpy(out, g_main_path, sizeof data[0]);
         char *slash = strrchr(out, '/');
-        if (slash) *slash = 0;
+        if (slash) *slash = 0; else strlcpy(out, ".", sizeof data[0]);
         strlcat(out, guest, sizeof data[0]);
         return out;
     }
@@ -76,7 +76,7 @@ static const char *host_path(const char *guest) {
     if (strcmp(guest, "/") == 0) {
         strlcpy(root, g_main_path, sizeof root);
         char *slash = strrchr(root, '/');
-        if (slash) *slash = 0;
+        if (slash) *slash = 0; else strlcpy(root, ".", sizeof root);
         return root;
     }
     // The console is a sink too; writes are logged whatever the descriptor.
