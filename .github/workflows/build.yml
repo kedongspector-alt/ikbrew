@@ -18,6 +18,9 @@ jobs:
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall hello.c -o hello.macho
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O1 -Wall \
             -framework Foundation app.m -o app.macho
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall \
+            -framework CoreGraphics gfx.c -o gfx.macho
+          xcrun -sdk macosx clang -arch arm64 -O1 -Wall -framework CoreGraphics gfx.c -o gfx_mac.macho
           # The Mac test needs a Mac build: framework paths differ.
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation app.m -o app_mac.macho
       - name: Test the loader on this Mac
@@ -25,7 +28,7 @@ jobs:
         run: |
           xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
             ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host
-          ./test_host guest.macho hello.macho app_mac.macho || { echo "--- dyld"; tail -60 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
+          ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho || { echo "--- dyld"; tail -60 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
       - name: Compile
         run: |
           mkdir -p Payload/Brew.app

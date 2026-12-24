@@ -2,6 +2,7 @@
 // enough calls are answered to keep it moving; the rest return an error and
 // show up in the log as the to-do list.
 #include "cache.h"
+#include "display.h"
 #include "ikernel.h"
 #include "kernel_internal.h"
 #include "loader.h"
@@ -455,12 +456,36 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
     }
 }
 
+static ik_display g_display;
+static uint32_t g_screen[IK_SCREEN_W * IK_SCREEN_H];
+
+void ik_set_display(const ik_display *display) { g_display = *display; }
+
+// Frequent and self contained, so they bypass the log, the lock and the limit.
+static bool display_syscall(ik_frame *f, int64_t num) {
+    if (num < IK_CALL_SCREEN || num > IK_CALL_INPUT) return false;
+    if (!g_display.present || !g_display.input) { fail(f, ENOTSUP); return true; }
+    if (num == IK_CALL_SCREEN) {
+        const int32_t size[2] = { IK_SCREEN_W, IK_SCREEN_H };
+        done(f, copy_out(f->x[0], size, sizeof size) ? (uint64_t)g_screen : 0);
+    } else if (num == IK_CALL_PRESENT) {
+        g_display.present(g_screen, IK_SCREEN_W, IK_SCREEN_H);
+        usleep(16000);
+        done(f, 0);
+    } else {
+        int32_t point[2] = { 0, 0 };
+        int input = g_display.input(point);
+        done(f, copy_out(f->x[0], point, sizeof point) ? (uint64_t)input : IK_INPUT_QUIT);
+    }
+    return true;
+}
+
 static void handle_syscall(ik_frame *f);
 
 static void dyld_syscall(ik_frame *f) {
     int64_t num = (int32_t)f->x[16];
     if ((uint32_t)f->x[16] != PLATFORM) {
-        if (thread_syscall(f, num)) return;
+        if (display_syscall(f, num) || thread_syscall(f, num)) return;
         // Calls that may wait, or that leave the guest, run without the lock.
         if (num == -31 || num == -47 || (num <= -36 && num >= -38) || num == 1 || num == 520 || num == 521) {
             handle_syscall(f);

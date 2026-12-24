@@ -21,3 +21,10 @@ _hello_blob_end:
 _app_blob:
     .incbin "app.macho"
 _app_blob_end:
+
+.globl _gfx_blob
+.globl _gfx_blob_end
+.p2align 3
+_gfx_blob:
+    .incbin "gfx.macho"
+_gfx_blob_end:

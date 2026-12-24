@@ -1,12 +1,27 @@
 // Build-machine test: the sample guest must pass, and a dynamic binary must be
 // rejected rather than run.
+#include "display.h"
 #include "ikernel.h"
 #include <stdio.h>
+
+static int g_frames, g_lit;
+
+static void count_frame(const uint32_t *pixels, int width, int height) {
+    g_frames++;
+    int lit = 0; // pixels that differ from the background in the corner
+    for (int i = 0; i < width * height; i++) lit += pixels[i] != pixels[0];
+    if (lit > g_lit) g_lit = lit;
+}
+
+static int scripted_input(int32_t point[2]) {
+    if (g_frames == 10) { point[0] = 200; point[1] = 100; return IK_INPUT_TAP; }
+    return g_frames >= 30 ? IK_INPUT_QUIT : IK_INPUT_NONE;
+}
 
 int main(int argc, char **argv) {
     static char log[8192];
     // Informational: this Mac's dyld is not the phone's, so only print it.
-    if (argc == 4) {
+    if (argc == 5) {
         static char big[1 << 20];
         ik_set_trace_path("trace.txt"); // survives the guest killing us
         ik_run_dyld("/usr/lib/dyld", argv[2], big, sizeof big);
@@ -16,6 +31,11 @@ int main(int argc, char **argv) {
         ik_run_dyld("/usr/lib/dyld", argv[3], big, sizeof big);
         ik_set_trace_path("");
         printf("--- app\n%s", big);
+        ik_set_display(&(ik_display){ count_frame, scripted_input });
+        ik_set_trace_path("trace.txt");
+        ik_run_dyld("/usr/lib/dyld", argv[4], big, sizeof big);
+        ik_set_trace_path("");
+        printf("--- gfx\n%s\ngfx frames %d, drawn pixels %d\n", big, g_frames, g_lit);
     }
     if (argc < 2) return 2;
     bool probed = ik_probe(log, sizeof log);

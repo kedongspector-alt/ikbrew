@@ -1,9 +1,80 @@
 #import <UIKit/UIKit.h>
+#include "display.h"
 #include "ikernel.h"
 
 extern const uint8_t guest_blob[], guest_blob_end[];
 extern const uint8_t hello_blob[], hello_blob_end[];
 extern const uint8_t app_blob[], app_blob_end[];
+extern const uint8_t gfx_blob[], gfx_blob_end[];
+
+// Shared between the UI thread and the guest's thread.
+static UIImageView *gScreen;
+static _Atomic int gTap, gQuit;
+static _Atomic int32_t gTapX, gTapY;
+
+static void presentFrame(const uint32_t *pixels, int width, int height) {
+    NSData *copy = [NSData dataWithBytes:pixels length:(NSUInteger)width * height * 4];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)copy);
+        CGImageRef image = CGImageCreate(width, height, 8, 32, width * 4, space,
+            (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big, provider,
+            NULL, false, kCGRenderingIntentDefault);
+        gScreen.image = [UIImage imageWithCGImage:image];
+        CGImageRelease(image);
+        CGDataProviderRelease(provider);
+        CGColorSpaceRelease(space);
+    });
+}
+
+static int readInput(int32_t point[2]) {
+    if (gQuit) return IK_INPUT_QUIT;
+    if (!atomic_exchange(&gTap, 0)) return IK_INPUT_NONE;
+    point[0] = gTapX;
+    point[1] = gTapY;
+    return IK_INPUT_TAP;
+}
+
+// Full screen view of the guest's framebuffer, with a Stop button.
+@interface ScreenController : UIViewController
+@end
+
+@implementation ScreenController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+    gScreen = [[UIImageView alloc] initWithFrame:self.view.bounds];
+    gScreen.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    gScreen.contentMode = UIViewContentModeScaleAspectFit;
+    gScreen.userInteractionEnabled = YES;
+    [gScreen addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapped:)]];
+    [self.view addSubview:gScreen];
+
+    UIButton *stop = [UIButton buttonWithType:UIButtonTypeSystem];
+    [stop setTitle:@"Stop" forState:UIControlStateNormal];
+    [stop addTarget:self action:@selector(stop) forControlEvents:UIControlEventTouchUpInside];
+    stop.frame = CGRectMake(16, 50, 60, 36);
+    [self.view addSubview:stop];
+}
+
+- (void)tapped:(UITapGestureRecognizer *)tap {
+    // From view points to framebuffer pixels, allowing for the aspect fit bars.
+    CGSize view = gScreen.bounds.size;
+    CGFloat scale = MIN(view.width / IK_SCREEN_W, view.height / IK_SCREEN_H);
+    CGPoint at = [tap locationInView:gScreen];
+    CGFloat x = (at.x - (view.width - IK_SCREEN_W * scale) / 2) / scale;
+    CGFloat y = (at.y - (view.height - IK_SCREEN_H * scale) / 2) / scale;
+    if (x < 0 || y < 0 || x >= IK_SCREEN_W || y >= IK_SCREEN_H) return;
+    gTapX = (int32_t)x;
+    gTapY = (int32_t)y;
+    gTap = 1;
+}
+
+- (void)stop {
+    gQuit = 1;
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
 
 @interface ViewController : UIViewController
 @property (nonatomic, strong) UITextView *output;
@@ -40,7 +111,11 @@ extern const uint8_t app_blob[], app_blob_end[];
     [app setTitle:@"Run app" forState:UIControlStateNormal];
     [app addTarget:self action:@selector(runApp) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, self.output]];
+    UIButton *gfx = [UIButton buttonWithType:UIButtonTypeSystem];
+    [gfx setTitle:@"Run graphics" forState:UIControlStateNormal];
+    [gfx addTarget:self action:@selector(runGraphics) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 12;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -57,6 +132,22 @@ extern const uint8_t app_blob[], app_blob_end[];
 
 - (void)runDyld {
     [self runProgram:hello_blob length:(NSUInteger)(hello_blob_end - hello_blob) name:@"hello.macho"];
+}
+
+- (void)runGraphics {
+    if (!ik_jit_ready()) {
+        self.output.text = @"JIT: off (enable with StikDebug)";
+        return;
+    }
+    gQuit = 0;
+    gTap = 0;
+    ik_display display = { presentFrame, readInput };
+    ik_set_display(&display);
+    ScreenController *screen = [ScreenController new];
+    screen.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:screen animated:YES completion:^{
+        [self runProgram:gfx_blob length:(NSUInteger)(gfx_blob_end - gfx_blob) name:@"gfx.macho"];
+    }];
 }
 
 - (void)runApp {
