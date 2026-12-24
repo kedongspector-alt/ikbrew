@@ -235,6 +235,24 @@ static bool passes_to_kernel(int64_t num) {
     }
 }
 
+// Memory the guest allocated. It may map over these, and over nothing else.
+static struct { vm_address_t at; vm_size_t size; } g_owned[512];
+static int g_owned_count;
+
+static void note_owned(vm_address_t at, vm_size_t size) {
+    if (g_owned_count == 512) return;
+    g_owned[g_owned_count].at = at;
+    g_owned[g_owned_count].size = size;
+    g_owned_count++;
+}
+
+static bool guest_owns(vm_address_t at, vm_size_t size) {
+    for (int i = 0; i < g_owned_count; i++)
+        if (at >= g_owned[i].at && size <= g_owned[i].size && at - g_owned[i].at <= g_owned[i].size - size)
+            return true;
+    return false;
+}
+
 static void dyld_syscall(ik_frame *f) {
     if (routine(f)) return;
     if (++g_calls > MAX_CALLS) {
@@ -264,6 +282,8 @@ static void dyld_syscall(ik_frame *f) {
             kern_return_t kr = vm_allocate(mach_task_self(), &at, (vm_size_t)c, VM_FLAGS_ANYWHERE);
             uint64_t out = at;
             if (kr == KERN_SUCCESS && !copy_out(b, &out, sizeof out)) kr = KERN_INVALID_ADDRESS;
+            if (kr == KERN_SUCCESS) note_owned(at, (vm_size_t)c);
+            else ik_log("  -> %d\n", kr);
             f->x[0] = (uint64_t)kr;
             return;
         }
@@ -272,7 +292,8 @@ static void dyld_syscall(ik_frame *f) {
             uint64_t wanted = 0;
             if (!copy_in(&wanted, b, sizeof wanted)) { f->x[0] = KERN_INVALID_ADDRESS; return; }
             vm_address_t at = (vm_address_t)wanted;
-            int flags = (int)f->x[4] & (VM_FLAGS_ANYWHERE | 0xFF000000); // never overwrite
+            int flags = (int)f->x[4] & (VM_FLAGS_ANYWHERE | 0xFF000000);
+            if (((int)f->x[4] & VM_FLAGS_OVERWRITE) && guest_owns(at, (vm_size_t)c)) flags |= VM_FLAGS_OVERWRITE;
             ik_log("  want 0x%llx flags 0x%x prot %d\n", (unsigned long long)wanted, (int)f->x[4], (int)f->x[5]);
             kern_return_t kr = vm_map(mach_task_self(), &at, (vm_size_t)c, (vm_address_t)f->x[3],
                                       flags, MEMORY_OBJECT_NULL, 0, FALSE,
@@ -280,6 +301,8 @@ static void dyld_syscall(ik_frame *f) {
                                       VM_INHERIT_DEFAULT);
             uint64_t out = at;
             if (kr == KERN_SUCCESS && !copy_out(b, &out, sizeof out)) kr = KERN_INVALID_ADDRESS;
+            if (kr == KERN_SUCCESS) note_owned(at, (vm_size_t)c);
+            else ik_log("  -> %d\n", kr);
             f->x[0] = (uint64_t)kr;
             return;
         }
@@ -523,6 +546,7 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     }
     ik_guest_tsd = (uint64_t)tsd; // until dyld installs its own
     g_calls = g_quiet = 0;
+    g_owned_count = 0;
     g_main_path = main_path;
     g_stack_top = (uint64_t)stack + STACK_BYTES;
     g_fd_count = 0;
