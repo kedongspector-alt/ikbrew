@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 
@@ -21,6 +23,9 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 extern const uint8_t guest_start[], guest_code_end[], guest_end[];
 extern void ik_trampoline(void);
+// StikDebug universal script protocol (see trampoline.S).
+extern void *jit26_prepare(void *addr, size_t len);
+extern void jit26_detach(void);
 
 #define SVC_80    0xD4001001u
 #define STUB_SIZE 40
@@ -44,6 +49,8 @@ static int g_trace_fd = -1;
 static char g_trace_path[1024];
 static const uint8_t *g_mem;
 static size_t g_mem_size;
+static sigjmp_buf g_probe;
+static volatile sig_atomic_t g_probing;
 
 void ik_set_trace_path(const char *path) {
     snprintf(g_trace_path, sizeof g_trace_path, "%s", path);
@@ -64,7 +71,8 @@ static void logf_(const char *fmt, ...) {
     g_log_used += (size_t)n;
 }
 
-// Records where we faulted, then returns so the default action still crashes.
+// Logs where we faulted. While probing, jumps back so the next method can be
+// tried; otherwise restores the default action and lets the crash happen.
 static void on_fault(int sig, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
@@ -72,36 +80,85 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     logf_("FAULT sig %d addr %p pc 0x%llx\n", sig, info->si_addr, (unsigned long long)pc);
     if (pc >= base && pc - base < g_mem_size)
         logf_("pc is mapping+0x%llx\n", (unsigned long long)(pc - base));
+    if (g_probing) siglongjmp(g_probe, 1);
+    signal(sig, SIG_DFL);
 }
 
 static void install_fault_handler(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_fault;
-    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, NULL);
 }
 
-// Smallest possible JIT test: one `ret` on its own page. Separates "this phone
-// will not run our pages" from "our patching is wrong".
-static bool canary(size_t page) {
-    uint32_t *p = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (p == MAP_FAILED) { logf_("canary mmap failed: %s\n", strerror(errno)); return false; }
-    p[0] = 0xD65F03C0u; // ret
-    if (mprotect(p, page, PROT_READ | PROT_EXEC) != 0) {
-        logf_("canary mprotect failed: %s\n", strerror(errno));
-        munmap(p, page);
+static bool debugger_attached(void) {
+    int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+    struct kinfo_proc info;
+    size_t size = sizeof info;
+    memset(&info, 0, sizeof info);
+    return sysctl(mib, 4, &info, &size, NULL, 0) == 0 && (info.kp_proc.p_flag & P_TRACED);
+}
+
+static void log_protection(const void *addr) {
+    vm_address_t at = (vm_address_t)addr;
+    vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64,
+                     (vm_region_info_t)&info, &count, &object) == KERN_SUCCESS)
+        logf_("protection %d, max %d (r=1 w=2 x=4)\n", info.protection, info.max_protection);
+}
+
+// Three ways to get runnable memory. `rx` is where code runs, `rw` is where it
+// is written (the same address for METHOD_FLIP).
+typedef enum { METHOD_FLIP, METHOD_DUAL, METHOD_SCRIPT } method_t;
+typedef struct { uint8_t *rx, *rw; size_t size; } region_t;
+
+static void region_free(region_t *r) {
+    if (r->rw && r->rw != r->rx) munmap(r->rw, r->size);
+    if (r->rx) munmap(r->rx, r->size);
+    r->rx = r->rw = NULL;
+}
+
+static bool region_alloc(method_t method, size_t size, region_t *r) {
+    r->size = size;
+    r->rw = NULL;
+    int prot = method == METHOD_FLIP ? PROT_READ | PROT_WRITE : PROT_READ | PROT_EXEC;
+    void *rx = mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (rx == MAP_FAILED) { r->rx = NULL; logf_("mmap failed: %s\n", strerror(errno)); return false; }
+    r->rx = rx;
+    if (method == METHOD_FLIP) { r->rw = rx; return true; }
+
+    if (method == METHOD_SCRIPT) {
+        logf_("asking StikDebug to prepare the region...\n");
+        jit26_prepare(rx, size);
+        logf_("prepared\n");
+    }
+    vm_address_t alias = 0;
+    vm_prot_t cur = 0, max = 0;
+    kern_return_t kr = vm_remap(mach_task_self(), &alias, size, 0, VM_FLAGS_ANYWHERE,
+                                mach_task_self(), (vm_address_t)rx, FALSE,
+                                &cur, &max, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) { logf_("vm_remap failed: %d\n", kr); return false; }
+    r->rw = (uint8_t *)alias;
+    if (mprotect(r->rw, size, PROT_READ | PROT_WRITE) != 0) {
+        logf_("alias mprotect RW failed: %s\n", strerror(errno));
         return false;
     }
-    sys_icache_invalidate(p, 4);
-    g_mem = (const uint8_t *)p;
-    g_mem_size = page;
-    logf_("canary: calling...\n");
-    ((void (*)(void))p)();
-    logf_("canary: ok\n");
-    munmap(p, page);
+    if (method == METHOD_SCRIPT) jit26_detach();
+    return true;
+}
+
+static bool region_seal(method_t method, region_t *r) {
+    if (method == METHOD_FLIP && mprotect(r->rx, r->size, PROT_READ | PROT_EXEC) != 0) {
+        logf_("mprotect RX failed: %s\n", strerror(errno));
+        return false;
+    }
+    sys_icache_invalidate(r->rx, r->size);
     return true;
 }
 
@@ -183,7 +240,6 @@ bool ik_run_guest(char *log, size_t log_size) {
 
     size_t page = (size_t)getpagesize();
     install_fault_handler();
-    if (!canary(page)) return false;
 
     size_t image_size = (size_t)(guest_end - guest_start);
     size_t code_size = (size_t)(guest_code_end - guest_start);
@@ -196,40 +252,69 @@ bool ik_run_guest(char *log, size_t log_size) {
         if (insn == SVC_80) sites++;
     }
 
-    size_t map_size = (stubs_at + sites * STUB_SIZE + page - 1) & ~(page - 1);
-    uint8_t *mem = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (mem == MAP_FAILED) { logf_("mmap failed: %s\n", strerror(errno)); return false; }
-    memcpy(mem, guest_start, image_size);
+    // The canary (a lone `ret`) lives after the stubs, in the same region.
+    size_t canary_at = stubs_at + sites * STUB_SIZE;
+    size_t map_size = (canary_at + 4 + page - 1) & ~(page - 1);
 
-    uint8_t *stub = mem + stubs_at;
-    for (size_t off = 0; off + 4 <= code_size; off += 4) {
-        uint32_t insn;
-        memcpy(&insn, mem + off, 4);
-        if (insn != SVC_80) continue;
-        write_stub(stub, mem + off + 4);
-        uint32_t branch = enc_b(mem + off, stub);
-        memcpy(mem + off, &branch, 4);
-        stub += STUB_SIZE;
+    // A script-driven debugger sees our faults before we do, so only use the
+    // script protocol while one is attached, and only probe when none is.
+    bool attached = debugger_attached();
+    logf_("debugger attached: %s\n", attached ? "yes" : "no");
+    method_t methods[] = { METHOD_FLIP, METHOD_DUAL, METHOD_SCRIPT };
+    size_t first = attached ? 2 : 0;
+    size_t last = attached ? 3 : 2;
+
+    static region_t region; // static: must survive siglongjmp
+    memset(&region, 0, sizeof region);
+    bool found = false;
+    for (volatile size_t i = first; i < last && !found; i++) {
+        method_t method = methods[i];
+        logf_("trying method %d...\n", (int)method);
+        g_probing = 1;
+        if (sigsetjmp(g_probe, 1) == 0) {
+            if (region_alloc(method, map_size, &region)) {
+                memcpy(region.rw, guest_start, image_size);
+                uint8_t *stub = region.rw + stubs_at;
+                for (size_t off = 0; off + 4 <= code_size; off += 4) {
+                    uint32_t insn;
+                    memcpy(&insn, region.rw + off, 4);
+                    if (insn != SVC_80) continue;
+                    // Branch offsets match in both views since the layout is identical.
+                    write_stub(stub, region.rw + off + 4);
+                    uint32_t branch = enc_b(region.rw + off, stub);
+                    memcpy(region.rw + off, &branch, 4);
+                    stub += STUB_SIZE;
+                }
+                uint32_t ret = 0xD65F03C0u;
+                memcpy(region.rw + canary_at, &ret, 4);
+                if (region_seal(method, &region)) {
+                    g_mem = region.rx;
+                    g_mem_size = map_size;
+                    log_protection(region.rx);
+                    logf_("canary: calling...\n");
+                    ((void (*)(void))(region.rx + canary_at))();
+                    logf_("canary: ok (method %d)\n", (int)method);
+                    found = true;
+                }
+            }
+        }
+        g_probing = 0;
+        if (!found) region_free(&region);
     }
-    logf_("patched %zu svc sites\n", sites);
 
-    if (mprotect(mem, map_size, PROT_READ | PROT_EXEC) != 0) {
-        logf_("mprotect RX failed: %s\n", strerror(errno));
-        munmap(mem, map_size);
+    if (!found) {
+        logf_("no method worked. In StikDebug, assign the universal script to Brew and enable JIT again.\n");
         return false;
     }
-    sys_icache_invalidate(mem, map_size);
 
-    g_image = mem;
+    g_image = region.rx;
     g_image_size = image_size;
     g_exit_code = -1;
-    g_mem = mem;
-    g_mem_size = map_size;
-    logf_("entering guest...\n");
+    logf_("patched %zu svc sites, entering guest...\n", sites);
     if (setjmp(g_exit) == 0) {
-        ((void (*)(void))mem)();
+        ((void (*)(void))region.rx)();
     }
     logf_("guest exit code %d\n", g_exit_code);
-    munmap(mem, map_size);
+    region_free(&region);
     return g_exit_code == 0;
 }

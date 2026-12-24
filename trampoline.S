@@ -67,3 +67,16 @@ _ik_trampoline:
     ldp  x16, x17, [sp, #128]
     add  sp, sp, #672
     ret
+
+// StikDebug universal script: x16 selects the command, args in x0/x1.
+.globl _jit26_detach
+_jit26_detach:
+    mov  x16, #0
+    brk  #0xf00d
+    ret
+
+.globl _jit26_prepare
+_jit26_prepare:
+    mov  x16, #1
+    brk  #0xf00d
+    ret
