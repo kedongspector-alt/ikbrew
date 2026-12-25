@@ -517,6 +517,9 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         else done(f, (uint64_t)(100 + child->number));
         return true;
     }
+    case 111: case 410: // sigsuspend: no signals are ever delivered, so it sleeps
+        ik_log("sigsuspend: thread sleeps\n");
+        for (;;) sleep(3600);
     case 367: done(f, 0); return true; // workq_open
     case 374: case 375:
         // kevent_qos / kevent_id: registrations are accepted and no event is
