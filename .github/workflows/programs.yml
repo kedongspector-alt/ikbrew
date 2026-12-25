@@ -1,0 +1,25 @@
+# Extracts a few of iOS's own programs for use on the owner's phone. They are
+# never committed; the download expires after a day.
+name: extract-programs
+on: [workflow_dispatch]
+
+jobs:
+  extract:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Install ipsw
+        run: brew install blacktop/tap/ipsw
+      - name: Extract
+        run: |
+          URL=$(ipsw download ipsw --device iPhone13,4 --version 26.2 --urls | grep -m1 '^https://.*\.ipsw')
+          ipsw extract --files --pattern '^/?(sbin/launchd|usr/sbin/notifyd|usr/sbin/cfprefsd)$' --remote "$URL" --output "$RUNNER_TEMP/out"
+          mkdir -p "$RUNNER_TEMP/programs"
+          find "$RUNNER_TEMP/out" -type f \( -name launchd -o -name notifyd -o -name cfprefsd \) -exec cp {} "$RUNNER_TEMP/programs/" \;
+          ls -l "$RUNNER_TEMP/programs"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: programs
+          path: ${{ runner.temp }}/programs
+          retention-days: 1
+          if-no-files-found: error
