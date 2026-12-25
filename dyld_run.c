@@ -6,6 +6,7 @@
 #include "ikernel.h"
 #include "kernel_internal.h"
 #include "loader.h"
+#include "service.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -570,13 +571,40 @@ static bool display_syscall(ik_frame *f, int64_t num) {
     return true;
 }
 
+// Names offered by guest processes (ikbrew's own lookup, see service.h).
+static struct { char name[64]; uint32_t port; } g_services[16];
+static int g_service_count;
+static pthread_mutex_t g_service_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool service_syscall(ik_frame *f, int64_t num) {
+    if (num != IK_CALL_REGISTER && num != IK_CALL_LOOKUP) return false;
+    char name[64];
+    strlcpy(name, guest_string(f->x[0]), sizeof name);
+    pthread_mutex_lock(&g_service_lock);
+    int found = -1;
+    for (int i = 0; i < g_service_count; i++)
+        if (strcmp(g_services[i].name, name) == 0) found = i;
+    if (num == IK_CALL_LOOKUP) {
+        done(f, found < 0 ? 0 : g_services[found].port);
+    } else if (found >= 0 || g_service_count == 16) {
+        done(f, 1);
+    } else {
+        strlcpy(g_services[g_service_count].name, name, sizeof g_services[0].name);
+        g_services[g_service_count++].port = (uint32_t)f->x[1];
+        done(f, 0);
+    }
+    pthread_mutex_unlock(&g_service_lock);
+    ik_log("process %d %s service %s\n", P->number, num == IK_CALL_LOOKUP ? "looked up" : "offered", name);
+    return true;
+}
+
 static void handle_syscall(ik_frame *f);
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv_at);
 
 static void dyld_syscall(ik_frame *f) {
     int64_t num = (int32_t)f->x[16];
     if ((uint32_t)f->x[16] != PLATFORM) {
-        if (display_syscall(f, num) || thread_syscall(f, num)) return;
+        if (display_syscall(f, num) || service_syscall(f, num) || thread_syscall(f, num)) return;
         // Calls that may wait, or that leave the guest, run without the lock.
         if (num == -31 || num == -47 || (num <= -36 && num >= -38) || num == 1 || num == 520 || num == 521) {
             handle_syscall(f);
@@ -649,7 +677,7 @@ static void handle_syscall(ik_frame *f) {
             }
             // The kernel cannot fault a lazy cache page in; do it first.
             for (int i = 0; i < 8; i++) cache_ensure(f->x[i], i ? 256 : 4096);
-            if ((num == -47 || num == -31) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
+            if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             uint64_t message = f->x[0];
             f->x[0] = ik_raw_trap(f->x, num);
@@ -1061,6 +1089,7 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     g_processes[0] = &first;
     g_process_count = 1;
     g_calls = g_quiet = 0;
+    g_service_count = 0;
     ik_clear_images();
 
     P = &first;
