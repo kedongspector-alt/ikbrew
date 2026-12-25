@@ -46,17 +46,29 @@ typedef struct {
 
 static region g_regions[MAX_REGIONS];
 static int g_region_count, g_fds[MAX_FILES], g_fd_count;
-static uint8_t *g_base, *g_state; // state: one byte per page, 1 = filled
-static uint8_t *g_wanted;         // protection the guest asked for, plus 1; 0 = none
-static uint64_t g_low, g_span, g_filled, g_code_filled;
+static uint64_t g_low, g_span, g_dynamic_at, g_dynamic_size;
+typedef struct {
+    uint8_t *state;  // one byte per page, 1 = filled; NULL = copy not in use
+    uint8_t *wanted; // protection the guest asked for, plus 1; 0 = none
+    uint64_t filled, code_filled;
+} copy_t;
+static copy_t g_copies[CACHE_COPIES];
+#define COPY_BASE(i) (0x400000000ull + (uint64_t)(i) * 0x200000000ull)
 static size_t g_page;
 static pthread_mutex_t g_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static char g_main_file[1024];
 
 const char *cache_path(void) { return g_main_file; }
 
-uint8_t *cache_base(void) { return g_base; }
-size_t cache_span(void) { return g_base ? (size_t)g_span : 0; }
+uint8_t *cache_base(int copy) { return (uint8_t *)COPY_BASE(copy); }
+size_t cache_span(void) { return (size_t)g_span; }
+
+// The copy an address falls in, or -1.
+static int copy_of(uint64_t address) {
+    for (int i = 0; i < CACHE_COPIES; i++)
+        if (g_copies[i].state && address >= COPY_BASE(i) && address - COPY_BASE(i) < g_span) return i;
+    return -1;
+}
 
 static bool read_at(int fd, void *to, size_t len, uint64_t at) {
     return pread(fd, to, len, (off_t)at) == (ssize_t)len;
@@ -117,87 +129,80 @@ static bool scan(const char *dir, uint64_t *dynamic_at, uint64_t *dynamic_size) 
     return ok && g_region_count > 0;
 }
 
-bool cache_map(void) {
+bool cache_open(void) {
     g_page = (size_t)getpagesize();
-    g_filled = g_code_filled = 0;
-    uint64_t dynamic_at = 0, dynamic_size = 0;
+    g_dynamic_at = g_dynamic_size = 0;
     if (g_page > PAGE_MAX ||
-        (!scan("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld", &dynamic_at, &dynamic_size) &&
-         !scan("/System/Cryptexes/OS/System/Library/dyld", &dynamic_at, &dynamic_size))) {
+        (!scan("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld", &g_dynamic_at, &g_dynamic_size) &&
+         !scan("/System/Cryptexes/OS/System/Library/dyld", &g_dynamic_at, &g_dynamic_size))) {
         ik_log("cache: could not read the cache files\n");
-        cache_unmap();
+        cache_close();
         return false;
     }
-
     g_low = UINT64_MAX;
     uint64_t high = 0;
     for (int i = 0; i < g_region_count; i++) {
         region *r = &g_regions[i];
         if (r->address < g_low) g_low = r->address;
         if (r->address + r->size > high) high = r->address + r->size;
-        if (r->address % g_page || r->file_offset % g_page) { ik_log("cache: unaligned mapping\n"); cache_unmap(); return false; }
+        if (r->address % g_page || r->file_offset % g_page) { ik_log("cache: unaligned mapping\n"); cache_close(); return false; }
     }
-    if (dynamic_at && dynamic_at + dynamic_size > high) high = dynamic_at + dynamic_size;
+    g_dynamic_size = (g_dynamic_size + g_page - 1) & ~(uint64_t)(g_page - 1);
+    if (g_dynamic_at && g_dynamic_at + g_dynamic_size > high) high = g_dynamic_at + g_dynamic_size;
     g_span = high - g_low;
-
-    void *base = mmap(NULL, (size_t)g_span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    g_state = calloc((size_t)(g_span / g_page) + 1, 1);
-    g_wanted = calloc((size_t)(g_span / g_page) + 1, 1);
-    if (base == MAP_FAILED || !g_state || !g_wanted) {
-        ik_log("cache: cannot reserve %llu MB: %s\n", (unsigned long long)(g_span >> 20), strerror(errno));
-        cache_unmap();
-        return false;
-    }
-    g_base = base;
-
-    // Data with no pointers to adjust can stay file backed, which costs nothing.
-    int direct = 0;
-    for (int i = 0; i < g_region_count; i++) {
-        region *r = &g_regions[i];
-        if ((r->prot & VM_PROT_EXECUTE) || r->slide) continue;
-        uint8_t *at = g_base + (r->address - g_low);
-        if (mmap(at, (size_t)r->size, (int)(r->prot & (PROT_READ | PROT_WRITE)), MAP_PRIVATE | MAP_FIXED,
-                 r->fd, (off_t)r->file_offset) == at) {
-            memset(g_state + (r->address - g_low) / g_page, 1, (size_t)(r->size / g_page));
-            direct++;
-        }
-    }
-    // The kernel normally writes a small "dynamic data" block after the cache.
-    // dyld requires it. Layout (DyldSharedCache::DynamicRegion): 16 byte magic,
-    // then the id of the cache file, which dyld turns back into a path with
-    // fsgetpath. We answer that call, so any non-zero id will do.
-    if (dynamic_at) {
-        uint8_t *at = g_base + (dynamic_at - g_low);
-        size_t size = ((size_t)dynamic_size + g_page - 1) & ~(g_page - 1);
-        if ((uint64_t)(at - g_base) + size <= g_span &&
-            mmap(at, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == at)
-        {
-            static const uint64_t file_id[2] = { 1, 1 };
-            memcpy(at, "dyld_data    v3", 16);
-            memcpy(at + 16, file_id, sizeof file_id);
-            // Offsets of two strings stored after the 80 byte structure: the OS
-            // cryptex and the cache file. dyld does not expect either to be absent.
-            static const uint32_t where[2] = { 80, 112 };
-            memcpy(at + 32, where, sizeof where);
-            strlcpy((char *)at + where[0], "/System/Cryptexes/OS", where[1] - where[0]);
-            strlcpy((char *)at + where[1], g_main_file, size - where[1]);
-            memset(g_state + (at - g_base) / g_page, 1, size / g_page);
-        }
-    }
-    ik_log("cache: %d files, %d mappings (%d file backed), %llu MB at %p (moved by 0x%llx)\n",
-           g_fd_count, g_region_count, direct, (unsigned long long)(g_span >> 20), g_base,
-           (unsigned long long)((uint64_t)g_base - g_low));
+    ik_log("cache: %d files, %d mappings, %llu MB per copy\n", g_fd_count, g_region_count,
+           (unsigned long long)(g_span >> 20));
     return true;
 }
 
-void cache_unmap(void) {
-    if (g_base) munmap(g_base, (size_t)g_span);
+static bool copy_start(int i) {
+    copy_t *c = &g_copies[i];
+    c->filled = c->code_filled = 0;
+    c->state = calloc((size_t)(g_span / g_page) + 1, 1);
+    c->wanted = calloc((size_t)(g_span / g_page) + 1, 1);
+    return c->state && c->wanted;
+}
+
+int cache_new(void) {
+    for (int i = 0; i < CACHE_COPIES; i++) {
+        if (g_copies[i].state) continue;
+        return copy_start(i) ? i : -1;
+    }
+    return -1;
+}
+
+void cache_drop(int i) {
+    copy_t *c = &g_copies[i];
+    pthread_mutex_lock(&g_lock);
+    if (c->state)
+        for (uint64_t page = 0; page < g_span / g_page; page++)
+            if (c->state[page]) munmap((void *)(COPY_BASE(i) + page * g_page), g_page);
+    free(c->state);
+    free(c->wanted);
+    c->state = c->wanted = NULL;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void cache_close(void) {
+    for (int i = 0; i < CACHE_COPIES; i++) cache_drop(i);
     for (int i = 0; i < g_region_count; i++) free(g_regions[i].slide);
     for (int i = 0; i < g_fd_count; i++) close(g_fds[i]);
-    free(g_state);
-    free(g_wanted);
-    g_base = g_state = g_wanted = NULL;
     g_region_count = g_fd_count = 0;
+}
+
+// The kernel normally writes a small "dynamic data" block after the cache.
+// dyld requires it. Layout (DyldSharedCache::DynamicRegion): 16 byte magic,
+// then the id of the cache file, which dyld turns back into a path with
+// fsgetpath (we answer that call, so any non-zero id will do), then offsets of
+// two strings stored after the 80 byte structure.
+static void write_dynamic_data(uint8_t *page) {
+    static const uint64_t file_id[2] = { 1, 1 };
+    static const uint32_t where[2] = { 80, 112 };
+    memcpy(page, "dyld_data    v3", 16);
+    memcpy(page + 16, file_id, sizeof file_id);
+    memcpy(page + 32, where, sizeof where);
+    strlcpy((char *)page + where[0], "/System/Cryptexes/OS", where[1] - where[0]);
+    strlcpy((char *)page + where[1], g_main_file, g_page - where[1]);
 }
 
 // Version 5 chains: each pointer holds an offset from value_add and the distance
@@ -231,27 +236,38 @@ static void patch_code(uint32_t *insn) {
 static bool fill_locked(uint64_t address);
 
 bool cache_fill(uint64_t address) {
-    if (!g_base || address < (uint64_t)g_base || address - (uint64_t)g_base >= g_span) return false;
-    size_t index = (size_t)((address - (uint64_t)g_base) / g_page);
-    bool untouched = !g_state[index];
+    int i = copy_of(address);
+    if (i < 0) return false;
+    size_t index = (size_t)((address - COPY_BASE(i)) / g_page);
+    bool untouched = !g_copies[i].state[index];
     pthread_mutex_lock(&g_lock);
     // If another thread filled it while we waited, just retry the access.
-    bool result = g_state[index] ? untouched : fill_locked(address);
+    bool result = g_copies[i].state[index] ? untouched : fill_locked(address);
     pthread_mutex_unlock(&g_lock);
     return result;
 }
 
 static bool fill_locked(uint64_t address) {
-    if (!g_base || address < (uint64_t)g_base || address - (uint64_t)g_base >= g_span) return false;
-    uint64_t offset = (address - (uint64_t)g_base) & ~(uint64_t)(g_page - 1);
-    if (g_state[offset / g_page]) return false;
+    int i = copy_of(address);
+    if (i < 0) return false;
+    copy_t *c = &g_copies[i];
+    uint64_t offset = (address - COPY_BASE(i)) & ~(uint64_t)(g_page - 1);
+    if (c->state[offset / g_page]) return false;
     uint64_t unslid = g_low + offset;
+    uint8_t *target = (uint8_t *)(COPY_BASE(i) + offset);
+
+    if (g_dynamic_at && unslid >= g_dynamic_at && unslid - g_dynamic_at < g_dynamic_size) {
+        if (mmap(target, g_page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != target)
+            return false;
+        if (unslid == g_dynamic_at) write_dynamic_data(target);
+        c->state[offset / g_page] = 1;
+        return true;
+    }
     const region *r = NULL;
-    for (int i = 0; i < g_region_count && !r; i++)
-        if (unslid >= g_regions[i].address && unslid - g_regions[i].address < g_regions[i].size) r = &g_regions[i];
+    for (int n = 0; n < g_region_count && !r; n++)
+        if (unslid >= g_regions[n].address && unslid - g_regions[n].address < g_regions[n].size) r = &g_regions[n];
     if (!r) return false;
 
-    uint8_t *target = g_base + offset;
     uint64_t within = unslid - r->address;
     bool code = r->prot & VM_PROT_EXECUTE;
     // Build the page elsewhere and move it into place in one step, so another
@@ -271,7 +287,7 @@ static bool fill_locked(uint64_t address) {
     }
     ok = ok && read_at(r->fd, writable, g_page, r->file_offset + within);
     if (ok && code) patch_code((uint32_t *)writable);
-    if (ok && r->slide) rebase_page(writable, r->slide, within / g_page, (uint64_t)g_base - g_low);
+    if (ok && r->slide) rebase_page(writable, r->slide, within / g_page, COPY_BASE(i) - g_low);
     if (alias) vm_deallocate(mach_task_self(), alias, g_page);
     if (ok) {
         if (code) sys_icache_invalidate(staging, g_page);
@@ -283,47 +299,46 @@ static bool fill_locked(uint64_t address) {
     if (!ok) return false;
     if (code) {
         sys_icache_invalidate(target, g_page);
-        g_code_filled++;
+        c->code_filled++;
     } else {
-        uint8_t wanted = g_wanted[offset / g_page];
+        uint8_t wanted = c->wanted[offset / g_page];
         int prot = wanted ? wanted - 1 : (int)(r->prot & (PROT_READ | PROT_WRITE));
         if (prot != (PROT_READ | PROT_WRITE)) mprotect(target, g_page, prot);
     }
-    g_state[offset / g_page] = 1;
-    g_filled++;
+    c->state[offset / g_page] = 1;
+    c->filled++;
     return true;
 }
 
 void cache_ensure(uint64_t address, size_t length) {
-    if (!g_base || !length) return;
+    if (!length || copy_of(address) < 0) return;
     for (uint64_t a = address & ~(uint64_t)(g_page - 1); a < address + length; a += g_page)
         cache_fill(a);
 }
 
 bool cache_protect(uint64_t address, uint64_t length, int prot) {
-    if (!g_base || address < (uint64_t)g_base || address - (uint64_t)g_base >= g_span ||
-        length > g_span - (address - (uint64_t)g_base))
-        return false;
+    int i = copy_of(address);
+    if (i < 0 || length > g_span - (address - COPY_BASE(i))) return false;
+    copy_t *c = &g_copies[i];
     uint64_t start = address & ~(uint64_t)(g_page - 1);
     // Untouched pages only remember the request: dyld protects whole segments,
     // and filling them for that would cost hundreds of megabytes.
     for (uint64_t a = start; a < address + length; a += g_page) {
-        size_t index = (size_t)(a - (uint64_t)g_base) / g_page;
-        uint64_t unslid = g_low + (a - (uint64_t)g_base);
+        size_t index = (size_t)((a - COPY_BASE(i)) / g_page);
+        uint64_t unslid = g_low + (a - COPY_BASE(i));
         bool code = false;
-        for (int i = 0; i < g_region_count; i++)
-            if (unslid >= g_regions[i].address && unslid - g_regions[i].address < g_regions[i].size)
-                code = g_regions[i].prot & VM_PROT_EXECUTE;
+        for (int n = 0; n < g_region_count; n++)
+            if (unslid >= g_regions[n].address && unslid - g_regions[n].address < g_regions[n].size)
+                code = g_regions[n].prot & VM_PROT_EXECUTE;
         if (code) continue;
-        g_wanted[index] = (uint8_t)((prot & (PROT_READ | PROT_WRITE)) + 1);
-        if (g_state[index] && mprotect((void *)a, g_page, prot & (PROT_READ | PROT_WRITE)) != 0)
+        c->wanted[index] = (uint8_t)((prot & (PROT_READ | PROT_WRITE)) + 1);
+        if (c->state[index] && mprotect((void *)a, g_page, prot & (PROT_READ | PROT_WRITE)) != 0)
             ik_log("  cache mprotect failed: %s\n", strerror(errno));
     }
     return true;
 }
 
-void cache_report(void) {
-    if (g_base)
-        ik_log("cache: %llu pages filled (%llu code)\n", (unsigned long long)g_filled,
-               (unsigned long long)g_code_filled);
+void cache_report(int i) {
+    ik_log("cache copy %d: %llu pages filled (%llu code)\n", i, (unsigned long long)g_copies[i].filled,
+           (unsigned long long)g_copies[i].code_filled);
 }

@@ -31,13 +31,13 @@ extern _Noreturn void ik_enter(const void *entry, void *sp, const uint64_t regs[
 _Thread_local uint64_t ik_guest_tsd;
 bool (*ik_fault_hook)(int sig, void *address, void *context);
 static void (*g_handler)(ik_frame *);
-static struct { const char *name; const uint8_t *base; size_t size; } g_images[4];
+static struct { const char *name; const uint8_t *base; size_t size; } g_images[24];
 static int g_image_count;
 
 void ik_clear_images(void) { g_image_count = 0; }
 
 void ik_note_image(const char *name, const uint8_t *base, size_t size) {
-    if (g_image_count == 4) return;
+    if (g_image_count == 24) return;
     g_images[g_image_count].name = name;
     g_images[g_image_count].base = base;
     g_images[g_image_count].size = size;

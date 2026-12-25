@@ -5,16 +5,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
-bool cache_map(void);                 // reserve and describe; fills nothing lazy
-void cache_unmap(void);
-uint8_t *cache_base(void);            // guest address of the cache header, or NULL
+// The files are read once; every guest process then gets its own copy at a
+// fixed address. Nothing is reserved: pages are mapped as they are touched.
+#define CACHE_COPIES 6
+
+bool cache_open(void);
+void cache_close(void);
+int cache_new(void);                 // a new copy, or -1
+uint8_t *cache_base(int copy);       // guest address of that copy's header
 size_t cache_span(void);
-bool cache_fill(uint64_t address);    // true if `address` was an untouched page, now filled
+void cache_drop(int copy);           // unmap everything the copy filled
+bool cache_fill(uint64_t address);   // true if `address` was an untouched page, now filled
 void cache_ensure(uint64_t address, size_t length); // fill before the kernel reads it
-void cache_report(void);
+void cache_report(int copy);
 // The guest's vm_protect on cache data (never on code, which must stay RX).
 bool cache_protect(uint64_t address, uint64_t length, int prot);
-const char *cache_path(void);         // the main cache file
+const char *cache_path(void);        // the main cache file
 
 // Cache code is patched with `brk` instead of branches: no stub can be within
 // branch range of everywhere in a region this large.

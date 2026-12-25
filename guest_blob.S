@@ -28,3 +28,17 @@ _app_blob_end:
 _gfx_blob:
     .incbin "gfx.macho"
 _gfx_blob_end:
+
+.globl _parent_blob
+.globl _parent_blob_end
+.p2align 3
+_parent_blob:
+    .incbin "parent.macho"
+_parent_blob_end:
+
+.globl _child_blob
+.globl _child_blob_end
+.p2align 3
+_child_blob:
+    .incbin "child.macho"
+_child_blob_end:

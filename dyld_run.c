@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 #define STACK_BYTES (8u << 20)
-#define MAX_CALLS   3000
+#define MAX_CALLS   20000
 #define PLATFORM    0x80000000u
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
@@ -47,15 +47,67 @@ static void fail(ik_frame *f, int err)       { f->x[0] = (uint64_t)err; f->nzcv 
 
 #define GUEST_EXEC "/private/var/containers/hello"
 #define MAX_FDS    32
+#define MAX_PROCS CACHE_COPIES
+#define MAX_ARGS  8
 
-static ik_image g_dyld, g_main;
-static const char *g_main_path;
-static uint64_t g_stack_top; // of the guest's main thread
+// Everything one guest process owns. The macros let the code below read as if
+// there were one process: each thread works on its own, `P`.
+typedef struct process {
+    ik_image dyld, main;
+    char main_path[1024];
+    int copy;                 // which shared cache copy
+    uint64_t stack_top;
+    int fds[MAX_FDS], fd_count;
+    char fd_paths[MAX_FDS][256];
+    bool fd_inherited[MAX_FDS];
+    struct { vm_address_t at; vm_size_t size; } owned[512];
+    int owned_count;
+    uint64_t thread_start, wq_start, pthread_size;
+    uint32_t tsd_offset, port_offset, wq_qos;
+    pthread_mutex_t wq_lock;
+    pthread_cond_t wq_wake;
+    int wq_wanted, wq_threads, wq_idle;
+    bool wq_stop;
+    // Set up by whoever launches the process.
+    int number, argc;
+    char args[MAX_ARGS][128];
+    uint8_t *stack;
+    void *tsd;
+    int exit_code;
+    bool finished;
+} process;
+
+static process *g_processes[MAX_PROCS];
+static int g_process_count;
+static _Thread_local process *P;
+static pthread_mutex_t g_exit_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_exit_wake = PTHREAD_COND_INITIALIZER;
+
+#define g_dyld (P->dyld)
+#define g_main (P->main)
+#define g_main_path (P->main_path)
+#define g_stack_top (P->stack_top)
+#define g_fds (P->fds)
+#define g_fd_count (P->fd_count)
+#define g_fd_paths (P->fd_paths)
+#define g_owned (P->owned)
+#define g_owned_count (P->owned_count)
+#define g_thread_start (P->thread_start)
+#define g_tsd_offset (P->tsd_offset)
+#define g_port_offset (P->port_offset)
+#define g_wq_start (P->wq_start)
+#define g_pthread_size (P->pthread_size)
+#define g_wq_lock (P->wq_lock)
+#define g_wq_wake (P->wq_wake)
+#define g_wq_wanted (P->wq_wanted)
+#define g_wq_threads (P->wq_threads)
+#define g_wq_idle (P->wq_idle)
+#define g_wq_qos (P->wq_qos)
+#define g_wq_stop (P->wq_stop)
+
+
 
 // The only files the guest can reach, and the descriptors we opened for it.
-static int g_fds[MAX_FDS];
-static int g_fd_count;
-static char g_fd_paths[MAX_FDS][256]; // the guest's name for each one
 
 // /data is the one folder the guest may change. It is a real folder of ours.
 static bool is_data(const char *guest) {
@@ -98,8 +150,14 @@ static const char *fd_path(uint64_t fd) {
 
 static bool owns_fd(uint64_t fd) { return fd_path(fd) != NULL; }
 
+static bool is_pipe(uint64_t fd) {
+    const char *path = fd_path(fd);
+    return path && strcmp(path, "pipe") == 0;
+}
+
 static void close_fds(void) {
-    for (int i = 0; i < g_fd_count; i++) close(g_fds[i]);
+    for (int i = 0; i < g_fd_count; i++)
+        if (!P->fd_inherited[i]) close(g_fds[i]);
     g_fd_count = 0;
 }
 
@@ -260,8 +318,6 @@ static bool passes_to_kernel(int64_t num) {
 }
 
 // Memory the guest allocated. It may map over these, and over nothing else.
-static struct { vm_address_t at; vm_size_t size; } g_owned[512];
-static int g_owned_count;
 
 static void note_owned(vm_address_t at, vm_size_t size) {
     if (g_owned_count == 512) return;
@@ -298,17 +354,16 @@ static bool answered_locally(uint64_t message) {
 
 #define BSDTHREAD_TSD_BASE_SET 0x10000000u
 
-static uint64_t g_thread_start;            // libpthread's entry for new threads
-static uint32_t g_tsd_offset, g_port_offset;
 static pthread_mutex_t g_syscall_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 
-typedef struct { uint64_t func, arg, stack, self, flags; } new_thread;
+typedef struct { uint64_t func, arg, stack, self, flags; process *owner; } new_thread;
 
 static void dyld_syscall(ik_frame *f);
 
 static void *thread_main(void *context) {
     new_thread t = *(new_thread *)context;
     free(context);
+    P = t.owner;
     ik_guest_tsd = t.self + g_tsd_offset;
     mach_port_t port = pthread_mach_thread_np(pthread_self());
     const uint64_t regs[6] = { t.self, port, t.func, t.arg, t.stack, t.flags | BSDTHREAD_TSD_BASE_SET };
@@ -327,17 +382,16 @@ static void *thread_main(void *context) {
 #define WQ_NEWSPI     0x00040000u
 #define WQ_TSD_SET    0x00200000u
 
-static uint64_t g_wq_start, g_pthread_size;
-static pthread_mutex_t g_wq_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_wq_wake = PTHREAD_COND_INITIALIZER;
-static int g_wq_wanted, g_wq_threads, g_wq_idle;
-static uint32_t g_wq_qos = 4; // default QoS
-static bool g_wq_stop;
 
 // A worker parks by leaving the guest; its next job enters start_wqthread again
 // on the same stack, flagged as reused.
+typedef struct { process *owner; uint8_t *memory; } new_worker;
+
 static void *worker_main(void *context) {
-    uint8_t *memory = context; // stack below, pthread structure above
+    new_worker w = *(new_worker *)context;
+    free(context);
+    P = w.owner;
+    uint8_t *memory = w.memory; // stack below, pthread structure above
     size_t page = (size_t)getpagesize();
     uint64_t self = ((uint64_t)memory + WQ_STACK + page - 1) & ~(uint64_t)(page - 1);
     mach_port_t port = pthread_mach_thread_np(pthread_self());
@@ -374,7 +428,10 @@ static void request_workers(int count, uint64_t priority) {
         size_t size = WQ_STACK + (size_t)g_pthread_size + 2 * (size_t)getpagesize();
         void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         pthread_t host;
-        if (memory == MAP_FAILED || pthread_create(&host, NULL, worker_main, memory)) break;
+        new_worker *w = malloc(sizeof *w);
+        if (memory == MAP_FAILED || !w) break;
+        *w = (new_worker){ P, memory };
+        if (pthread_create(&host, NULL, worker_main, w)) break;
         pthread_detach(host);
         g_wq_threads++;
         if (g_wq_threads >= count) break;
@@ -408,7 +465,7 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         pthread_attr_t attr;
         pthread_t host;
         if (!t || !g_thread_start) { free(t); fail(f, ENOTSUP); return true; }
-        *t = (new_thread){ a, b, c, f->x[3], f->x[4] };
+        *t = (new_thread){ a, b, c, f->x[3], f->x[4], P };
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         int error = pthread_create_suspended_np(&host, &attr, thread_main, t);
@@ -427,6 +484,30 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         // The stack is left allocated: we are still standing near it.
         if (f->x[3]) semaphore_signal((semaphore_t)f->x[3]);
         ik_exit_guest(0);
+    case 3: case 396: { // read from a pipe blocks, so it cannot hold the lock
+        if (!is_pipe(a)) return false;
+        char chunk[4096];
+        ssize_t n = read((int)a, chunk, c < sizeof chunk ? (size_t)c : sizeof chunk);
+        if (n < 0) fail(f, errno);
+        else if (n && !copy_out(b, chunk, (size_t)n)) fail(f, EFAULT);
+        else done(f, (uint64_t)n);
+        return true;
+    }
+    case 7: case 400: { // wait4(pid, status, options, rusage)
+        process *child = NULL;
+        for (int i = 0; i < g_process_count; i++)
+            if (g_processes[i] != P && ((int)a == -1 || (int)a == 100 + g_processes[i]->number)) child = g_processes[i];
+        if (!child) { fail(f, ECHILD); return true; }
+        pthread_mutex_lock(&g_exit_lock);
+        while (!child->finished && !(c & 1 /* WNOHANG */)) pthread_cond_wait(&g_exit_wake, &g_exit_lock);
+        bool finished = child->finished;
+        int status = (child->exit_code & 0xFF) << 8;
+        pthread_mutex_unlock(&g_exit_lock);
+        if (!finished) done(f, 0);
+        else if (b && !copy_out(b, &status, sizeof status)) fail(f, EFAULT);
+        else done(f, (uint64_t)(100 + child->number));
+        return true;
+    }
     case 367: done(f, 0); return true; // workq_open
     case 374: case 375:
         // kevent_qos / kevent_id: registrations are accepted and no event is
@@ -490,6 +571,7 @@ static bool display_syscall(ik_frame *f, int64_t num) {
 }
 
 static void handle_syscall(ik_frame *f);
+static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv_at);
 
 static void dyld_syscall(ik_frame *f) {
     int64_t num = (int32_t)f->x[16];
@@ -588,7 +670,7 @@ static void handle_syscall(ik_frame *f) {
     case 1:
         ik_exit_guest((int)a);
     case 4: case 397: {
-        if (owns_fd(a) && is_data(fd_path(a))) { // a real file
+        if (owns_fd(a) && (is_data(fd_path(a)) || is_pipe(a))) { // a real descriptor
             static uint8_t chunk[1u << 16];
             size_t len = c < sizeof chunk ? (size_t)c : sizeof chunk;
             if (!copy_in(chunk, b, len)) { fail(f, EFAULT); return; }
@@ -600,7 +682,7 @@ static void handle_syscall(ik_frame *f) {
         size_t n = c < sizeof text - 1 ? (size_t)c : sizeof text - 1;
         if (!copy_in(text, b, n)) { fail(f, EFAULT); return; }
         text[n] = 0;
-        ik_log("  output: %s\n", text);
+        ik_log("  output[%d]: %s\n", P->number, text);
         done(f, c);
         return;
     }
@@ -721,7 +803,7 @@ static void handle_syscall(ik_frame *f) {
         return;
     }
     case 294: { // shared_region_check_np(uint64_t *base): "already mapped, here"
-        uint64_t base = (uint64_t)cache_base();
+        uint64_t base = (uint64_t)cache_base(P->copy);
         if (!base) fail(f, ENOMEM);
         else if (a == ~0ull) done(f, 0);
         else if (!copy_out(a, &base, sizeof base)) fail(f, EFAULT);
@@ -769,6 +851,19 @@ static void handle_syscall(ik_frame *f) {
         else if (ftruncate((int)a, (off_t)b)) fail(f, errno);
         else done(f, 0);
         return;
+    case 42: { // pipe: the two descriptors come back in x0 and x1
+        int ends[2];
+        if (g_fd_count + 2 > MAX_FDS || pipe(ends)) { fail(f, EMFILE); return; }
+        for (int i = 0; i < 2; i++) {
+            strlcpy(g_fd_paths[g_fd_count], "pipe", sizeof g_fd_paths[0]);
+            P->fd_inherited[g_fd_count] = false;
+            g_fds[g_fd_count++] = ends[i];
+        }
+        done(f, (uint64_t)ends[0]);
+        f->x[1] = (uint64_t)ends[1];
+        return;
+    }
+    case 244: spawn(f, a, b, f->x[3]); return; // posix_spawn(pid, path, desc, argv, envp)
     case 90: // dup2: the guest's 0..2 are virtual, so the app's own are left alone
         if (!owns_fd(a) || b > 2) fail(f, EBADF); else done(f, b);
         return;
@@ -800,7 +895,7 @@ static bool on_guest_fault(int sig, void *address, void *context) {
     if (sig != SIGTRAP) return cache_fill((uint64_t)address);
 
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
-    bool patched_code = (pc >= (uint64_t)cache_base() && pc - (uint64_t)cache_base() < cache_span()) ||
+    bool patched_code = (pc >= (uint64_t)cache_base(P->copy) && pc - (uint64_t)cache_base(P->copy) < cache_span()) ||
                         (pc >= (uint64_t)g_dyld.rx && pc - (uint64_t)g_dyld.rx < g_dyld.size) ||
                         (pc >= (uint64_t)g_main.rx && pc - (uint64_t)g_main.rx < g_main.size);
     if (!patched_code) return false;
@@ -846,13 +941,15 @@ static uint8_t *dyld_stack(uint8_t *stack) {
              STACK_BYTES, (unsigned long long)stack, STACK_BYTES);
     snprintf(text[5], sizeof text[5], "th_port=0x%x", mach_thread_self());
 
-    uint64_t *sp = (uint64_t *)(stack + STACK_BYTES - AREA - 16 * 8);
+    uint64_t *sp = (uint64_t *)(stack + STACK_BYTES - AREA - 32 * 8);
     int n = 0;
     sp[n++] = (uint64_t)g_main.header;
-    sp[n++] = 1; // argc
+    sp[n++] = (uint64_t)P->argc;
     char *at = strings;
-    sp[n++] = (uint64_t)at; // argv[0]
-    at += strlcpy(at, GUEST_EXEC, (size_t)(end - at)) + 1;
+    for (int i = 0; i < P->argc; i++) {
+        sp[n++] = (uint64_t)at;
+        at += strlcpy(at, P->args[i], (size_t)(end - at)) + 1;
+    }
     sp[n++] = 0;
     sp[n++] = 0; // empty envp
     for (int i = 0; i < 6; i++) {
@@ -861,6 +958,85 @@ static uint8_t *dyld_stack(uint8_t *stack) {
     }
     sp[n++] = 0;
     return (uint8_t *)sp;
+}
+
+// Loads dyld, the program and a cache copy for `p`, ready to run.
+static bool process_load(process *p, const char *dyld_path) {
+    p->copy = cache_new();
+    if (p->copy < 0) { ik_log("no room for another process\n"); return false; }
+    if (!ik_load(dyld_path, &p->dyld, true) || !ik_load(p->main_path, &p->main, true)) return false;
+    p->stack = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    p->tsd = calloc(1, 1u << 14);
+    if (p->stack == MAP_FAILED || !p->tsd) { ik_log("out of memory\n"); return false; }
+    pthread_mutex_init(&p->wq_lock, NULL);
+    pthread_cond_init(&p->wq_wake, NULL);
+    p->wq_qos = 4;
+    p->stack_top = (uint64_t)p->stack + STACK_BYTES;
+    ik_note_image("dyld", p->dyld.rx, p->dyld.size);
+    ik_note_image("main", p->main.rx, p->main.size);
+    ik_note_image("cache", cache_base(p->copy), cache_span());
+    ik_log("process %d: %s, cache at %p\n", p->number, p->args[0], cache_base(p->copy));
+    return true;
+}
+
+// Runs `p` on the calling thread until its main thread exits or faults.
+static void process_run(process *p) {
+    P = p;
+    ik_guest_tsd = (uint64_t)p->tsd; // until dyld installs its own
+    const uint64_t regs[6] = { 0 };
+    int code = ik_execute(dyld_syscall, p->dyld.entry, dyld_stack(p->stack), regs);
+    ik_log("process %d ended with code %d\n", p->number, code);
+    pthread_mutex_lock(&g_exit_lock);
+    p->exit_code = code;
+    p->finished = true;
+    pthread_cond_broadcast(&g_exit_wake);
+    pthread_mutex_unlock(&g_exit_lock);
+}
+
+static char g_dyld_path[1024];
+
+static void *child_main(void *context) {
+    process_run(context);
+    return NULL;
+}
+
+// /programs/<name> is the file <name>.macho beside the parent program.
+static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv_at) {
+    const char *path = guest_string(path_at);
+    ik_log("  spawn: %s\n", path);
+    if (strncmp(path, "/programs/", 10) != 0 || strchr(path + 10, '/') || g_process_count == MAX_PROCS) {
+        fail(f, ENOENT);
+        return;
+    }
+    process *child = calloc(1, sizeof *child);
+    if (!child) { fail(f, ENOMEM); return; }
+    strlcpy(child->main_path, g_main_path, sizeof child->main_path);
+    char *slash = strrchr(child->main_path, '/');
+    size_t stem = slash ? (size_t)(slash + 1 - child->main_path) : 0;
+    snprintf(child->main_path + stem, sizeof child->main_path - stem, "%s.macho", path + 10);
+    if (access(child->main_path, R_OK) != 0) { free(child); fail(f, ENOENT); return; }
+
+    for (; child->argc < MAX_ARGS; child->argc++) {
+        uint64_t arg = 0;
+        if (!copy_in(&arg, argv_at + (uint64_t)child->argc * 8, sizeof arg) || !arg) break;
+        strlcpy(child->args[child->argc], guest_string(arg), sizeof child->args[0]);
+    }
+    // Pipes are inherited, under the same numbers.
+    for (int i = 0; i < g_fd_count; i++) {
+        if (strcmp(g_fd_paths[i], "pipe") != 0) continue;
+        child->fds[child->fd_count] = g_fds[i];
+        strlcpy(child->fd_paths[child->fd_count], "pipe", sizeof child->fd_paths[0]);
+        child->fd_inherited[child->fd_count++] = true;
+    }
+    child->number = g_process_count + 1;
+    pthread_t host;
+    if (!process_load(child, g_dyld_path)) { free(child); fail(f, ENOMEM); return; }
+    g_processes[g_process_count++] = child;
+    int pid = 100 + child->number;
+    if (pid_out && !copy_out(pid_out, &pid, sizeof pid)) { fail(f, EFAULT); return; }
+    if (pthread_create(&host, NULL, child_main, child)) { fail(f, EAGAIN); return; }
+    pthread_detach(host);
+    done(f, 0);
 }
 
 bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t log_size) {
@@ -873,49 +1049,51 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     size_t n = sizeof build;
     sysctlbyname("kern.osversion", build, &n, NULL, 0);
     ik_log("host build %s\ndyld: %s\n", build, dyld_path);
+    if (!cache_open()) return false;
 
-    // Reserve the cache first, while the address space is emptiest.
-    if (!cache_map()) return false;
-    if (!ik_load(dyld_path, &g_dyld, true)) { cache_unmap(); return false; }
-    if (!ik_load(main_path, &g_main, true)) { ik_unload(&g_dyld); cache_unmap(); return false; }
-    ik_clear_images();
-    ik_note_image("dyld", g_dyld.rx, g_dyld.size);
-    ik_note_image("main", g_main.rx, g_main.size);
-    ik_note_image("cache", cache_base(), cache_span());
-    ik_fault_hook = on_guest_fault;
-    ik_log("dyld at %p, main at %p\n", g_dyld.rx, g_main.header);
-
-    uint8_t *stack = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    void *tsd = calloc(1, 1u << 14);
-    if (stack == MAP_FAILED || !tsd) {
-        ik_log("out of memory\n");
-        cache_unmap();
-        ik_unload(&g_main);
-        ik_unload(&g_dyld);
-        return false;
-    }
-    ik_guest_tsd = (uint64_t)tsd; // until dyld installs its own
+    static process first; // static: threads may still look at it after we return
+    memset(&first, 0, sizeof first);
+    first.number = 1;
+    first.argc = 1;
+    strlcpy(first.args[0], GUEST_EXEC, sizeof first.args[0]);
+    strlcpy(first.main_path, main_path, sizeof first.main_path);
+    strlcpy(g_dyld_path, dyld_path, sizeof g_dyld_path);
+    g_processes[0] = &first;
+    g_process_count = 1;
     g_calls = g_quiet = 0;
-    g_owned_count = 0;
-    g_main_path = main_path;
-    g_stack_top = (uint64_t)stack + STACK_BYTES;
-    g_fd_count = 0;
-    mkdir(host_path("/data"), 0700);
-    g_thread_start = g_wq_start = 0;
-    g_wq_stop = false;
-    g_wq_wanted = 0;
-    const uint64_t regs[6] = { 0 };
-    int code = ik_execute(dyld_syscall, g_dyld.entry, dyld_stack(stack), regs);
-    ik_log("ended with code %d after %d calls (+%d routine)\n", code, g_calls, g_quiet);
-    ik_fault_hook = NULL;
-    cache_report();
-    close_fds();
-    cache_unmap();
+    ik_clear_images();
 
-    // Memory the guest allocated is left in place until the app closes.
-    munmap(stack, STACK_BYTES);
-    free(tsd);
-    ik_unload(&g_main);
-    ik_unload(&g_dyld);
+    P = &first;
+    if (!process_load(&first, dyld_path)) { cache_close(); return false; }
+    ik_fault_hook = on_guest_fault;
+    mkdir(host_path("/data"), 0700);
+    process_run(&first);
+
+    // Give children a moment to finish before their memory goes away.
+    bool all = false;
+    for (int tries = 0; tries < 300 && !all; tries++) {
+        all = true;
+        for (int i = 1; i < g_process_count; i++) all &= g_processes[i]->finished;
+        if (!all) usleep(10000);
+    }
+    ik_log("ended with code %d after %d calls (+%d routine)\n", first.exit_code, g_calls, g_quiet);
+    int code = first.exit_code;
+    if (all) {
+        ik_fault_hook = NULL;
+        for (int i = 0; i < g_process_count; i++) {
+            process *p = g_processes[i];
+            P = p;
+            cache_report(p->copy);
+            close_fds();
+            // Guest allocations are left in place until the app closes.
+            munmap(p->stack, STACK_BYTES);
+            free(p->tsd);
+            ik_unload(&p->main);
+            ik_unload(&p->dyld);
+            if (i) free(p);
+        }
+        cache_close();
+    }
+    g_process_count = 0;
     return code == 0;
 }

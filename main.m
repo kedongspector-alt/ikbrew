@@ -7,6 +7,7 @@ extern const uint8_t guest_blob[], guest_blob_end[];
 extern const uint8_t hello_blob[], hello_blob_end[];
 extern const uint8_t app_blob[], app_blob_end[];
 extern const uint8_t gfx_blob[], gfx_blob_end[];
+extern const uint8_t parent_blob[], parent_blob_end[], child_blob[], child_blob_end[];
 
 // Shared between the UI thread and the guest's thread.
 static UIImageView *gScreen;
@@ -116,9 +117,13 @@ static int readInput(int32_t point[2]) {
     [gfx setTitle:@"Run graphics" forState:UIControlStateNormal];
     [gfx addTarget:self action:@selector(runGraphics) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, self.output]];
+    UIButton *two = [UIButton buttonWithType:UIButtonTypeSystem];
+    [two setTitle:@"Run two processes" forState:UIControlStateNormal];
+    [two addTarget:self action:@selector(runTwo) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, two, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 12;
+    stack.spacing = 6;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:stack];
 
@@ -149,6 +154,13 @@ static int readInput(int32_t point[2]) {
     [self presentViewController:screen animated:YES completion:^{
         [self runProgram:gfx_blob length:(NSUInteger)(gfx_blob_end - gfx_blob) name:@"gfx.macho"];
     }];
+}
+
+- (void)runTwo {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    [[NSData dataWithBytes:child_blob length:(NSUInteger)(child_blob_end - child_blob)]
+        writeToFile:[docs stringByAppendingPathComponent:@"child.macho"] atomically:YES];
+    [self runProgram:parent_blob length:(NSUInteger)(parent_blob_end - parent_blob) name:@"parent.macho"];
 }
 
 - (void)runApp {

@@ -21,7 +21,7 @@ static int scripted_input(int32_t point[2]) {
 int main(int argc, char **argv) {
     static char log[8192];
     // Informational: this Mac's dyld is not the phone's, so only print it.
-    if (argc == 5) {
+    if (argc == 6) {
         static char big[1 << 20];
         ik_set_trace_path("trace.txt"); // survives the guest killing us
         ik_run_dyld("/usr/lib/dyld", argv[2], big, sizeof big);
@@ -36,6 +36,10 @@ int main(int argc, char **argv) {
         ik_run_dyld("/usr/lib/dyld", argv[4], big, sizeof big);
         ik_set_trace_path("");
         printf("--- gfx\n%s\ngfx frames %d, drawn pixels %d\n", big, g_frames, g_lit);
+        ik_set_trace_path("trace.txt");
+        ik_run_dyld("/usr/lib/dyld", argv[5], big, sizeof big);
+        ik_set_trace_path("");
+        printf("--- two\n%s", big);
     }
     if (argc < 2) return 2;
     bool probed = ik_probe(log, sizeof log);
