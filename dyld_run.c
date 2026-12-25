@@ -367,21 +367,6 @@ typedef struct { uint64_t func, arg, stack, self, flags; process *owner; } new_t
 
 static void dyld_syscall(ik_frame *f);
 
-// Hex of an XPC message (they are sent with msgh_id 0x400000xx and answered
-// with 0x20000000), to learn the protocol launchd speaks.
-static void dump_message(const char *label, uint64_t at, size_t size) {
-    uint8_t bytes[512];
-    if (size > sizeof bytes) size = sizeof bytes;
-    if (size < sizeof(mach_msg_header_t) || !copy_in(bytes, at, size)) return;
-    ik_log("%s %zu bytes\n", label, size);
-    for (size_t i = 0; i < size; i += 16) {
-        char line[64];
-        size_t n = 0;
-        for (size_t j = i; j < i + 16 && j < size; j++)
-            n += (size_t)snprintf(line + n, sizeof line - n, "%02x%s", bytes[j], j % 4 == 3 ? " " : "");
-        ik_log("  %03zx: %s\n", i, line);
-    }
-}
 
 static void *thread_main(void *context) {
     new_thread t = *(new_thread *)context;
@@ -625,6 +610,83 @@ static bool service_syscall(ik_frame *f, int64_t num) {
     return true;
 }
 
+// ---- The part of launchd we implement: bootstrap check-in.
+//
+// libxpc sends an XPC dictionary in a Mach message with id 0x400000ce; launchd
+// answers with id 0x20000000 and a dictionary {"port": <receive right>}. The
+// layouts below were captured from a successful check-in on macOS 2026.
+#define XPC_CHECK_IN 0x400000ceu
+#define XPC_REPLY    0x20000000u
+#define XPC_MAGIC    0x40585043u // "CPX@"
+
+typedef struct {
+    mach_msg_header_t head;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t port;
+    uint32_t magic, version, type, length, count;
+    char key[8];
+    uint32_t value_type;
+} check_in_reply;
+
+// Reads the string stored under "name" in the request.
+static bool service_name(const uint8_t *bytes, size_t size, char *name, size_t room) {
+    static const uint8_t key[8] = { 'n', 'a', 'm', 'e', 0, 0, 0, 0 };
+    for (size_t at = 0; at + 16 <= size; at += 4) {
+        uint32_t type, length;
+        if (memcmp(bytes + at, key, sizeof key) != 0) continue;
+        memcpy(&type, bytes + at + 8, 4);
+        memcpy(&length, bytes + at + 12, 4);
+        if (type != 0x9000 /* string */ || length == 0 || length > room || length > size - at - 16) return false;
+        memcpy(name, bytes + at + 16, length);
+        name[length - 1] = 0;
+        return true;
+    }
+    return false;
+}
+
+// Guest services never reach the real launchd: we give each its own port.
+static bool check_in(uint64_t message, size_t send_size) {
+    uint8_t request[512];
+    mach_msg_header_t header;
+    char name[64];
+    if (send_size < sizeof header || send_size > sizeof request || !copy_in(request, message, send_size))
+        return false;
+    memcpy(&header, request, sizeof header);
+    if ((uint32_t)header.msgh_id != XPC_CHECK_IN || !service_name(request, send_size, name, sizeof name))
+        return false;
+
+    mach_port_t port = MACH_PORT_NULL;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS ||
+        mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS)
+        return false;
+    pthread_mutex_lock(&g_service_lock);
+    if (g_service_count < 16) {
+        strlcpy(g_services[g_service_count].name, name, sizeof g_services[0].name);
+        g_services[g_service_count++].port = port;
+    }
+    pthread_mutex_unlock(&g_service_lock);
+
+    check_in_reply reply = { 0 };
+    reply.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(0, MACH_MSG_TYPE_MOVE_SEND_ONCE);
+    reply.head.msgh_size = sizeof reply;
+    reply.head.msgh_local_port = header.msgh_local_port;
+    reply.head.msgh_id = XPC_REPLY;
+    reply.body.msgh_descriptor_count = 1;
+    reply.port.name = port;
+    reply.port.disposition = MACH_MSG_TYPE_MOVE_RECEIVE;
+    reply.port.type = MACH_MSG_PORT_DESCRIPTOR;
+    reply.magic = XPC_MAGIC;
+    reply.version = 5;
+    reply.type = 0xF000; // dictionary
+    reply.length = 16;   // bytes following this field
+    reply.count = 1;
+    memcpy(reply.key, "port", 5);
+    reply.value_type = 0x15000; // mach receive right
+    if (!copy_out(message, &reply, sizeof reply)) return false;
+    ik_log("launchd: process %d checked in %s\n", P->number, name);
+    return true;
+}
+
 static void handle_syscall(ik_frame *f);
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv_at);
 
@@ -704,19 +766,16 @@ static void handle_syscall(ik_frame *f) {
             }
             // The kernel cannot fault a lazy cache page in; do it first.
             for (int i = 0; i < 8; i++) cache_ensure(f->x[i], i ? 256 : 4096);
+            // For mach_msg2 the send size is the upper half of the third argument.
+            if (num == -47 && (f->x[1] & 1) && (f->x[4] >> 32) == XPC_CHECK_IN &&
+                check_in(f->x[0], (size_t)(f->x[2] >> 32))) {
+                f->x[0] = 0;
+                return;
+            }
             if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
-            uint64_t message = f->x[0], options = f->x[1], sizes = f->x[2], id = f->x[4] >> 32;
-            bool xpc = num == -47 && (options & 1) && (id & 0xFFFFFF00u) == 0x40000000u;
-            if (xpc) {
-                ik_log("xpc request id 0x%llx options 0x%llx\n", (unsigned long long)id, (unsigned long long)options);
-                dump_message("sent", message, (size_t)(sizes >> 32));
-            }
+            uint64_t message = f->x[0];
             f->x[0] = ik_raw_trap(f->x, num);
-            if (xpc) {
-                mach_msg_header_t got;
-                if (copy_in(&got, message, sizeof got)) dump_message("reply", message, got.msgh_size);
-            }
             if (num == -47 || num == -31) {
                 // A MIG reply carries its own result after the header.
                 struct { mach_msg_header_t head; uint32_t words[4]; } reply;
