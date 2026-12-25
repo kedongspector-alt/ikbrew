@@ -768,6 +768,12 @@ static void handle_syscall(ik_frame *f) {
     case 197: { // mmap(addr, len, prot, flags, fd, offset): data only, as a copy
         uint64_t fd = f->x[4], offset = f->x[5];
         if ((f->x[3] & MAP_FIXED) || (c & PROT_EXEC)) { ik_log("  unsupported mmap\n"); fail(f, ENOTSUP); return; }
+        if (!(f->x[3] & MAP_ANON) && owns_fd(fd) && strncmp(fd_path(fd), "/data/.shm-", 11) == 0) {
+            void *shared = mmap(NULL, (size_t)b, (int)c & (PROT_READ | PROT_WRITE), MAP_SHARED, (int)fd,
+                                (off_t)offset);
+            if (shared == MAP_FAILED) fail(f, errno); else done(f, (uint64_t)shared);
+            return;
+        }
         void *at = mmap(NULL, (size_t)b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (at == MAP_FAILED) { fail(f, errno); return; }
         if (!(f->x[3] & MAP_ANON)) {
@@ -850,6 +856,18 @@ static void handle_syscall(ik_frame *f) {
         struct rlimit limit;
         if (getrlimit((int)(a & 0xFF), &limit)) fail(f, errno);
         else if (!copy_out(b, &limit, sizeof limit)) fail(f, EFAULT);
+        else done(f, 0);
+        return;
+    }
+    case 266: case 267: { // shm_open(name, flags, mode), shm_unlink(name)
+        char name[96] = "/data/.shm-";
+        const char *wanted = guest_string(a);
+        size_t at = strlen(name);
+        for (; *wanted && at < sizeof name - 1; wanted++) name[at++] = *wanted == '/' ? '_' : *wanted;
+        name[at] = 0;
+        ik_log("  shared memory %s\n", name);
+        if (num == 266) guest_open(f, name, (int)b, (int)c | 0600);
+        else if (unlink(host_path(name))) fail(f, errno);
         else done(f, 0);
         return;
     }
