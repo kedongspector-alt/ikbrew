@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
@@ -808,7 +809,15 @@ static void handle_syscall(ik_frame *f) {
         // which containermanager aborts). Both only read; nothing else passes.
         const char *policy = guest_string(a);
         ik_log("  policy %s\n", policy);
-        if (strcmp(policy, "Sandbox") != 0 || (b != 2 && b != 0x43)) {
+        // Other Sandbox calls ask to confine the process further. The guest is
+        // already inside our own app's sandbox, and applying a profile would
+        // confine the app itself, so they are acknowledged and not performed.
+        if (strcmp(policy, "Sandbox") == 0 && b != 2 && b != 0x43) {
+            ik_log("  sandbox call 0x%llx acknowledged, not applied\n", (unsigned long long)b);
+            done(f, 0);
+            return;
+        }
+        if (strcmp(policy, "Sandbox") != 0) {
             ik_log("  unimplemented\n");
             fail(f, ENOSYS);
             return;
@@ -834,6 +843,13 @@ static void handle_syscall(ik_frame *f) {
         int error = errno;
         if (size && !copy_out(c, blob, (size_t)size)) fail(f, EFAULT);
         else if (result < 0) fail(f, error);
+        else done(f, 0);
+        return;
+    }
+    case 194: { // getrlimit(resource, out)
+        struct rlimit limit;
+        if (getrlimit((int)(a & 0xFF), &limit)) fail(f, errno);
+        else if (!copy_out(b, &limit, sizeof limit)) fail(f, EFAULT);
         else done(f, 0);
         return;
     }
