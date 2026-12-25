@@ -33,6 +33,7 @@ jobs:
         run: |
           xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
             ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host
+          cp /usr/sbin/notifyd mac/notifyd
           ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho || { echo "--- dyld"; tail -60 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
       - name: Compile
         run: |

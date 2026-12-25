@@ -43,7 +43,7 @@ int main(int argc, char **argv) {
         printf("--- two\n%s", big);
         // Informational: this Mac's own notifyd, as a stand-in for the phone's.
         ik_set_trace_path("trace.txt");
-        ik_run_service("/usr/lib/dyld", "/usr/sbin/notifyd", "/usr/sbin/notifyd", 5, big, sizeof big);
+        ik_run_service("/usr/lib/dyld", "mac/notifyd", "/usr/sbin/notifyd", 5, big, sizeof big);
         ik_set_trace_path("");
         printf("--- service\n%s", big);
         fflush(stdout);
