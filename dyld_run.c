@@ -964,7 +964,7 @@ static uint8_t *dyld_stack(uint8_t *stack) {
     enum { AREA = 2048 };
     char *strings = (char *)(stack + STACK_BYTES - AREA);
     char *end = (char *)(stack + STACK_BYTES);
-    static char text[6][160];
+    static char text[7][160];
     uint64_t random[5];
     arc4random_buf(random, sizeof random);
     snprintf(text[0], sizeof text[0], "executable_path=%s", P->exec_path);
@@ -976,6 +976,11 @@ static uint8_t *dyld_stack(uint8_t *stack) {
              STACK_BYTES, (unsigned long long)stack, STACK_BYTES);
     snprintf(text[5], sizeof text[5], "th_port=0x%x", mach_thread_self());
 
+    // The allocator in system services seeds itself from this and aborts if the
+    // kernel did not supply it.
+    snprintf(text[6], sizeof text[6], "executable_boothash=%016llx%016llx%016llx%016llx",
+             (unsigned long long)random[4], (unsigned long long)random[0] + 1,
+             (unsigned long long)random[2] + 1, (unsigned long long)random[1] + 1);
     uint64_t *sp = (uint64_t *)(stack + STACK_BYTES - AREA - 32 * 8);
     int n = 0;
     sp[n++] = (uint64_t)g_main.header;
@@ -987,7 +992,7 @@ static uint8_t *dyld_stack(uint8_t *stack) {
     }
     sp[n++] = 0;
     sp[n++] = 0; // empty envp
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         sp[n++] = (uint64_t)at;
         at += strlcpy(at, text[i], (size_t)(end - at)) + 1;
     }
