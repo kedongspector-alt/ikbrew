@@ -3,7 +3,8 @@
 // host process, so a Mach port name means the same thing in each of them.
 #pragma once
 #include <mach/mach.h>
-#include <mach/mach_traps.h>
+
+extern mach_port_t mach_reply_port(void); // not declared by every SDK
 
 #define IK_CALL_REGISTER 4099 // (name, port) -> 0 on success
 #define IK_CALL_LOOKUP   4100 // (name) -> port, or 0
