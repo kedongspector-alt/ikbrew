@@ -1,110 +1,117 @@
-// Milestone 6, first step: where can the guest's shared cache come from?
-//   1. the cache files on this system, if the sandbox lets us read them
-//   2. the copy already mapped into this process
-// and whether the two agree on code pages.
+// Milestone 11 probe. Each guest process needs its own copy of the shared
+// cache, and only one 4882 MB reservation fits. Can copies exist without any
+// reservation, as pages mapped one by one at fixed addresses?
 #include "ikernel.h"
 
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
-extern const void *_dyld_get_shared_cache_range(size_t *length);
+#define MB        (1ull << 20)
+#define SPAN      (4882ull * MB)
+#define PAGES     1500 // per copy, about what a small program touches
+#define COPIES    6
 
-#define MB (1ull << 20)
+static const uint64_t k_bases[COPIES] = { 0x400000000ull, 0x600000000ull, 0x800000000ull,
+                                          0xA00000000ull, 0xC00000000ull, 0xE00000000ull };
 
-static const char *const k_dirs[] = {
-    "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
-    "/System/Library/Caches/com.apple.dyld",
-    "/System/Cryptexes/OS/System/Library/dyld",
-    "/System/Library/dyld",
-    "/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
-};
+static sigjmp_buf g_recover;
+static volatile sig_atomic_t g_probing;
 
-// Fields of the cache header and mapping table used here.
-typedef struct { uint64_t address, size, file_offset; uint32_t max_prot, init_prot; } mapping_t;
-
-static bool read_at(int fd, void *to, size_t len, off_t at) { return pread(fd, to, len, at) == (ssize_t)len; }
-
-// Compares the first code page of the file with the same page in memory.
-static void compare_code(int fd, const uint8_t *host) {
-    uint32_t table[2]; // mappingOffset, mappingCount at header offset 0x10
-    mapping_t first;
-    if (!read_at(fd, table, sizeof table, 0x10) || !table[1] || !read_at(fd, &first, sizeof first, table[0])) {
-        ik_log("  could not read the mapping table\n");
-        return;
-    }
-    ik_log("  first mapping 0x%llx, %llu MB, prot %u\n", (unsigned long long)first.address,
-           (unsigned long long)(first.size / MB), first.init_prot);
-
-    size_t page = (size_t)getpagesize();
-    if (first.size < 4 * page) return;
-    // Skip the header pages; compare a page further into the code.
-    uint64_t skip = (first.size / 2) & ~(uint64_t)(page - 1);
-    static uint8_t from_file[1u << 14];
-    size_t len = page < sizeof from_file ? page : sizeof from_file;
-    if (read_at(fd, from_file, len, (off_t)(first.file_offset + skip)))
-        ik_log("  code page in memory %s the file\n", memcmp(from_file, host + skip, len) ? "DIFFERS from" : "matches");
-
-    void *map = mmap(NULL, page, PROT_READ, MAP_PRIVATE, fd, (off_t)first.file_offset);
-    ik_log("  mapping the file read-only: %s\n", map == MAP_FAILED ? strerror(errno) : "ok");
-    if (map != MAP_FAILED) munmap(map, page);
+static void on_fault(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    ik_log("  FAULT sig %d addr %p\n", sig, info->si_addr);
+    if (g_probing) siglongjmp(g_recover, 1);
+    signal(sig, SIG_DFL);
 }
 
-static bool check_dir(const char *dir, const uint8_t *host) {
-    DIR *d = opendir(dir);
-    int list_error = d ? 0 : errno;
-    int files = 0, readable = 0;
-    unsigned long long bytes = 0;
-    char path[1024], main_path[1024] = { 0 };
-    struct dirent *entry;
-    while (d && (entry = readdir(d))) {
-        if (strncmp(entry->d_name, "dyld_shared_cache_arm64", 23) != 0) continue;
-        snprintf(path, sizeof path, "%s/%s", dir, entry->d_name);
-        files++;
-        struct stat st;
-        int fd = open(path, O_RDONLY);
-        if (fd < 0) continue;
-        if (fstat(fd, &st) == 0) { readable++; bytes += (unsigned long long)st.st_size; }
-        close(fd);
-        if (!strchr(entry->d_name, '.') && (!main_path[0] || strstr(entry->d_name, "arm64e")))
-            strlcpy(main_path, path, sizeof main_path);
-    }
-    if (d) closedir(d);
+// Fixed, without overwriting anything that is already there.
+static bool claim(uint64_t address, size_t size, int prot) {
+    vm_address_t at = (vm_address_t)address;
+    return vm_allocate(mach_task_self(), &at, size, VM_FLAGS_FIXED) == KERN_SUCCESS &&
+           mprotect((void *)address, size, prot) == 0;
+}
 
-    ik_log("%s\n", dir);
-    if (list_error) ik_log("  cannot list: %s\n", strerror(list_error));
-    else ik_log("  %d cache files, %d openable, %llu MB\n", files, readable, bytes / MB);
-
-    // Listing and opening can be allowed separately, so try the known name too.
-    if (!main_path[0]) snprintf(main_path, sizeof main_path, "%s/dyld_shared_cache_arm64e", dir);
-    int fd = open(main_path, O_RDONLY);
-    if (fd < 0) { ik_log("  open main file: %s\n", strerror(errno)); return false; }
-    char magic[16] = { 0 };
-    bool ok = read_at(fd, magic, sizeof magic - 1, 0) && strncmp(magic, "dyld_v1", 7) == 0;
-    ik_log("  main file magic: %s\n", ok ? magic : "not readable");
-    if (ok && host) compare_code(fd, host);
-    close(fd);
-    return ok;
+// One runnable page at `address` that returns `value`, built the working way:
+// a fresh RX mapping written through an alias.
+static bool code_page(uint64_t address, uint16_t value, size_t page) {
+    if (mmap((void *)address, page, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) !=
+        (void *)address)
+        return false;
+    vm_address_t rw = 0;
+    vm_prot_t cur = 0, max = 0;
+    if (vm_remap(mach_task_self(), &rw, page, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (vm_address_t)address,
+                 FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS ||
+        mprotect((void *)rw, page, PROT_READ | PROT_WRITE) != 0)
+        return false;
+    ((uint32_t *)rw)[0] = 0x52800000u | ((uint32_t)value << 5); // mov w0, #value
+    ((uint32_t *)rw)[1] = 0xD65F03C0u;                          // ret
+    vm_deallocate(mach_task_self(), rw, page);
+    sys_icache_invalidate((void *)address, 8);
+    return true;
 }
 
 bool ik_probe(char *log, size_t log_size) {
     ik_begin_log(log, log_size);
+    if (!ik_jit_ready()) { ik_log("blocked: no JIT. Enable it with StikDebug.\n"); return false; }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_fault;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
 
-    size_t len = 0;
-    const uint8_t *host = _dyld_get_shared_cache_range(&len);
-    bool memory_ok = host && strncmp((const char *)host, "dyld_v1", 7) == 0;
-    ik_log("mapped cache: %p, %llu MB, header %s\n", (const void *)host,
-           (unsigned long long)(len / MB), memory_ok ? "readable" : "not found");
+    size_t page = (size_t)getpagesize();
+    size_t stride = (size_t)(SPAN / page / PAGES) * page;
+    static volatile int good; // static: must survive siglongjmp
+    good = 0;
 
-    bool found = false;
-    for (size_t i = 0; i < sizeof k_dirs / sizeof k_dirs[0]; i++)
-        found |= check_dir(k_dirs[i], memory_ok ? host : NULL);
-    ik_log("cache files: %s\n", found ? "READABLE" : "not readable");
-    return found || memory_ok;
+    for (int copy = 0; copy < COPIES; copy++) {
+        uint64_t base = k_bases[copy];
+        ik_log("copy %d at 0x%llx:\n", copy, (unsigned long long)base);
+        bool ok = true;
+        g_probing = 1;
+        if (sigsetjmp(g_recover, 1) == 0) {
+            // Both ends of the span must be usable addresses.
+            ok = claim(base + SPAN - page, page, PROT_READ | PROT_WRITE);
+            if (!ok) ik_log("  end of span refused\n");
+            for (int i = 0; ok && i < PAGES; i++) {
+                uint64_t at = base + (uint64_t)i * stride;
+                if (i % 2 == 0) {
+                    uint16_t value = (uint16_t)(copy * 1000 + i);
+                    ok = code_page(at, value, page) && ((int (*)(void))at)() == value;
+                } else {
+                    ok = claim(at, page, PROT_READ | PROT_WRITE);
+                    if (ok) *(uint64_t *)at = at;
+                }
+                if (!ok) ik_log("  page %d failed: %s\n", i, strerror(errno));
+            }
+        } else {
+            ok = false;
+        }
+        g_probing = 0;
+        if (ok) good++;
+        ik_log("  %s\n", ok ? "1500 pages mapped, code runs" : "FAILED");
+    }
+
+    // Every copy stays mapped above, so this checks they really coexist.
+    void *room = mmap(NULL, 1024 * MB, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    ik_log("another 1024 MB reservation: %s\n", room == MAP_FAILED ? strerror(errno) : "ok");
+    if (room != MAP_FAILED) munmap(room, 1024 * MB);
+    ik_log("copies that work: %d of %d\n", (int)good, COPIES);
+
+    // Release everything, so the other buttons still have their room.
+    for (int copy = 0; copy < COPIES; copy++) {
+        for (int i = 0; i < PAGES; i++) munmap((void *)(k_bases[copy] + (uint64_t)i * stride), page);
+        munmap((void *)(k_bases[copy] + SPAN - page), page);
+    }
+    return good >= 2;
 }
