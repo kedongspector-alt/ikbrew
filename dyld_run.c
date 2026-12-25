@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -626,6 +627,9 @@ typedef struct {
     uint32_t magic, version, type, length, count;
     char key[8];
     uint32_t value_type;
+    // The kernel appends this to every received message. libxpc asks for the
+    // audit token and only believes a reply that comes from pid 1.
+    mach_msg_audit_trailer_t trailer;
 } check_in_reply;
 
 // Reads the string stored under "name" in the request.
@@ -668,7 +672,7 @@ static bool check_in(uint64_t message, size_t send_size) {
 
     check_in_reply reply = { 0 };
     reply.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(0, MACH_MSG_TYPE_MOVE_SEND_ONCE);
-    reply.head.msgh_size = sizeof reply;
+    reply.head.msgh_size = offsetof(check_in_reply, trailer);
     reply.head.msgh_local_port = header.msgh_local_port;
     reply.head.msgh_id = XPC_REPLY;
     reply.body.msgh_descriptor_count = 1;
@@ -682,6 +686,9 @@ static bool check_in(uint64_t message, size_t send_size) {
     reply.count = 1;
     memcpy(reply.key, "port", 5);
     reply.value_type = 0x15000; // mach receive right
+    reply.trailer.msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
+    reply.trailer.msgh_trailer_size = sizeof reply.trailer;
+    reply.trailer.msgh_audit.val[5] = 1; // pid; user and group ids are 0
     if (!copy_out(message, &reply, sizeof reply)) return false;
     ik_log("launchd: process %d checked in %s\n", P->number, name);
     return true;
