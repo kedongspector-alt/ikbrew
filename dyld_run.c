@@ -367,6 +367,22 @@ typedef struct { uint64_t func, arg, stack, self, flags; process *owner; } new_t
 
 static void dyld_syscall(ik_frame *f);
 
+// Hex of an XPC message (they are sent with msgh_id 0x400000xx and answered
+// with 0x20000000), to learn the protocol launchd speaks.
+static void dump_message(const char *label, uint64_t at, size_t size) {
+    uint8_t bytes[512];
+    if (size > sizeof bytes) size = sizeof bytes;
+    if (size < sizeof(mach_msg_header_t) || !copy_in(bytes, at, size)) return;
+    ik_log("%s %zu bytes\n", label, size);
+    for (size_t i = 0; i < size; i += 16) {
+        char line[64];
+        size_t n = 0;
+        for (size_t j = i; j < i + 16 && j < size; j++)
+            n += (size_t)snprintf(line + n, sizeof line - n, "%02x%s", bytes[j], j % 4 == 3 ? " " : "");
+        ik_log("  %03zx: %s\n", i, line);
+    }
+}
+
 static void *thread_main(void *context) {
     new_thread t = *(new_thread *)context;
     free(context);
@@ -690,8 +706,17 @@ static void handle_syscall(ik_frame *f) {
             for (int i = 0; i < 8; i++) cache_ensure(f->x[i], i ? 256 : 4096);
             if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
-            uint64_t message = f->x[0];
+            uint64_t message = f->x[0], options = f->x[1], sizes = f->x[2], id = f->x[4] >> 32;
+            bool xpc = num == -47 && (options & 1) && (id & 0xFFFFFF00u) == 0x40000000u;
+            if (xpc) {
+                ik_log("xpc request id 0x%llx options 0x%llx\n", (unsigned long long)id, (unsigned long long)options);
+                dump_message("sent", message, (size_t)(sizes >> 32));
+            }
             f->x[0] = ik_raw_trap(f->x, num);
+            if (xpc) {
+                mach_msg_header_t got;
+                if (copy_in(&got, message, sizeof got)) dump_message("reply", message, got.msgh_size);
+            }
             if (num == -47 || num == -31) {
                 // A MIG reply carries its own result after the header.
                 struct { mach_msg_header_t head; uint32_t words[4]; } reply;
