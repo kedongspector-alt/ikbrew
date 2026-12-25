@@ -56,6 +56,9 @@ static void fail(ik_frame *f, int err)       { f->x[0] = (uint64_t)err; f->nzcv 
 typedef struct process {
     ik_image dyld, main;
     char main_path[1024];
+    char exec_path[256];      // where the guest believes its program is
+    pthread_t main_thread;
+    bool main_left;           // main thread ended but the process goes on
     int copy;                 // which shared cache copy
     uint64_t stack_top;
     int fds[MAX_FDS], fd_count;
@@ -136,7 +139,7 @@ static const char *host_path(const char *guest) {
     }
     // The console is a sink too; writes are logged whatever the descriptor.
     if (strcmp(guest, "/dev/null") == 0 || strcmp(guest, "/dev/console") == 0) return "/dev/null";
-    if (strcmp(guest, GUEST_EXEC) == 0) return g_main_path;
+    if (strcmp(guest, P->exec_path) == 0) return g_main_path;
     // Other files of the cache set, which dyld may open for itself.
     size_t stem = strlen(cache_path());
     if (stem && strncmp(guest, cache_path(), stem) == 0 && !strstr(guest, "..")) return guest;
@@ -290,7 +293,9 @@ static bool routine(ik_frame *f) {
         else done(f, 0);
     } else if (num == 338) {
         const char *path = guest_string(f->x[0]);
-        if (strncmp(path, "/System/", 8) != 0 && strncmp(path, "/usr/", 5) != 0) return false;
+        if ((strncmp(path, "/System/", 8) != 0 && strncmp(path, "/usr/", 5) != 0) ||
+            strcmp(path, P->exec_path) == 0)
+            return false;
         fail(f, ENOENT);
     } else {
         return false;
@@ -484,6 +489,8 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
     case 361: // bsdthread_terminate(free_address, size, port, join_semaphore)
         // The stack is left allocated: we are still standing near it.
         if (f->x[3]) semaphore_signal((semaphore_t)f->x[3]);
+        // dispatch_main() ends the main thread and lives on in worker threads.
+        if (pthread_equal(pthread_self(), P->main_thread)) P->main_left = true;
         ik_exit_guest(0);
     case 3: case 396: { // read from a pipe blocks, so it cannot hold the lock
         if (!is_pipe(a)) return false;
@@ -960,7 +967,7 @@ static uint8_t *dyld_stack(uint8_t *stack) {
     static char text[6][160];
     uint64_t random[5];
     arc4random_buf(random, sizeof random);
-    snprintf(text[0], sizeof text[0], "executable_path=%s", GUEST_EXEC);
+    snprintf(text[0], sizeof text[0], "executable_path=%s", P->exec_path);
     snprintf(text[1], sizeof text[1], "ptr_munge=0x%llx", (unsigned long long)(random[0] | 1));
     snprintf(text[2], sizeof text[2], "stack_guard=0x%llx", (unsigned long long)(random[1] & ~0xffull));
     snprintf(text[3], sizeof text[3], "malloc_entropy=0x%llx,0x%llx", (unsigned long long)random[2],
@@ -1010,9 +1017,14 @@ static bool process_load(process *p, const char *dyld_path) {
 // Runs `p` on the calling thread until its main thread exits or faults.
 static void process_run(process *p) {
     P = p;
+    p->main_thread = pthread_self();
     ik_guest_tsd = (uint64_t)p->tsd; // until dyld installs its own
     const uint64_t regs[6] = { 0 };
     int code = ik_execute(dyld_syscall, p->dyld.entry, dyld_stack(p->stack), regs);
+    if (p->main_left) {
+        ik_log("process %d: main thread ended, worker threads carry on\n", p->number);
+        return;
+    }
     ik_log("process %d ended with code %d\n", p->number, code);
     pthread_mutex_lock(&g_exit_lock);
     p->exit_code = code;
@@ -1038,6 +1050,7 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv
     }
     process *child = calloc(1, sizeof *child);
     if (!child) { fail(f, ENOMEM); return; }
+    strlcpy(child->exec_path, GUEST_EXEC, sizeof child->exec_path);
     strlcpy(child->main_path, g_main_path, sizeof child->main_path);
     char *slash = strrchr(child->main_path, '/');
     size_t stem = slash ? (size_t)(slash + 1 - child->main_path) : 0;
@@ -1084,6 +1097,7 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     first.number = 1;
     first.argc = 1;
     strlcpy(first.args[0], GUEST_EXEC, sizeof first.args[0]);
+    strlcpy(first.exec_path, GUEST_EXEC, sizeof first.exec_path);
     strlcpy(first.main_path, main_path, sizeof first.main_path);
     strlcpy(g_dyld_path, dyld_path, sizeof g_dyld_path);
     g_processes[0] = &first;
@@ -1125,4 +1139,47 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     }
     g_process_count = 0;
     return code == 0;
+}
+
+// A system service is expected to keep running. It gets its own thread, and we
+// report what it did after `seconds`. A service that is still alive then cannot
+// be torn down, so only one such run is possible per launch of the app.
+bool ik_run_service(const char *dyld_path, const char *main_path, const char *exec_path, int seconds,
+                    char *log, size_t log_size) {
+    static bool used;
+    ik_begin_log(log, log_size);
+    if (used) { ik_log("close and reopen Brew before running another service\n"); return false; }
+    if (!ik_jit_ready()) { ik_log("blocked: no JIT. Enable it with StikDebug, then run again.\n"); return false; }
+    if (access(main_path, R_OK) != 0) { ik_log("not found: %s\nPut the file in Brew's folder in Files.\n", main_path); return false; }
+    if (!cache_open()) return false;
+    used = true;
+
+    static process service;
+    service.number = 1;
+    service.argc = 1;
+    strlcpy(service.args[0], exec_path, sizeof service.args[0]);
+    strlcpy(service.exec_path, exec_path, sizeof service.exec_path);
+    strlcpy(service.main_path, main_path, sizeof service.main_path);
+    strlcpy(g_dyld_path, dyld_path, sizeof g_dyld_path);
+    g_processes[0] = &service;
+    g_process_count = 1;
+    g_calls = g_quiet = g_service_count = 0;
+    ik_clear_images();
+    P = &service;
+    if (!process_load(&service, dyld_path)) return false;
+    ik_fault_hook = on_guest_fault;
+    mkdir(host_path("/data"), 0700);
+    pthread_t host;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+    if (pthread_create(&host, &attr, child_main, &service)) return false;
+    pthread_attr_destroy(&attr);
+    pthread_detach(host);
+    for (int i = 0; i < seconds * 10 && !service.finished; i++) usleep(100000);
+    if (service.finished) ik_log("%s exited with code %d", exec_path, service.exit_code);
+    else ik_log("%s is still running after %d s", exec_path, seconds);
+    ik_log(", %d calls (+%d routine)\n", g_calls, g_quiet);
+    cache_report(service.copy);
+    return !service.finished || service.exit_code == 0;
 }

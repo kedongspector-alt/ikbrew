@@ -3,6 +3,7 @@
 #include "display.h"
 #include "ikernel.h"
 #include <stdio.h>
+#include <unistd.h>
 
 static int g_frames, g_lit;
 
@@ -40,6 +41,13 @@ int main(int argc, char **argv) {
         ik_run_dyld("/usr/lib/dyld", argv[5], big, sizeof big);
         ik_set_trace_path("");
         printf("--- two\n%s", big);
+        // Informational: this Mac's own notifyd, as a stand-in for the phone's.
+        ik_set_trace_path("trace.txt");
+        ik_run_service("/usr/lib/dyld", "/usr/sbin/notifyd", "/usr/sbin/notifyd", 5, big, sizeof big);
+        ik_set_trace_path("");
+        printf("--- service\n%s", big);
+        fflush(stdout);
+        _exit(0); // its threads are still running
     }
     if (argc < 2) return 2;
     bool probed = ik_probe(log, sizeof log);

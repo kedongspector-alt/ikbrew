@@ -121,9 +121,13 @@ static int readInput(int32_t point[2]) {
     [two setTitle:@"Run two processes" forState:UIControlStateNormal];
     [two addTarget:self action:@selector(runTwo) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, two, self.output]];
+    UIButton *apple = [UIButton buttonWithType:UIButtonTypeSystem];
+    [apple setTitle:@"Run notifyd (Apple)" forState:UIControlStateNormal];
+    [apple addTarget:self action:@selector(runNotifyd) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, two, apple, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 6;
+    stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:stack];
 
@@ -154,6 +158,19 @@ static int readInput(int32_t point[2]) {
     [self presentViewController:screen animated:YES completion:^{
         [self runProgram:gfx_blob length:(NSUInteger)(gfx_blob_end - gfx_blob) name:@"gfx.macho"];
     }];
+}
+
+- (void)runNotifyd {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *program = [docs stringByAppendingPathComponent:@"notifyd"];
+    self.output.text = @"running notifyd for 10 seconds...";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        static char log[1 << 20];
+        ik_run_service("/usr/lib/dyld", program.fileSystemRepresentation, "/usr/sbin/notifyd", 10,
+                       log, sizeof log);
+        NSString *text = [NSString stringWithUTF8String:log] ?: @"log is not text, see trace.txt";
+        dispatch_async(dispatch_get_main_queue(), ^{ self.output.text = text; });
+    });
 }
 
 - (void)runTwo {
