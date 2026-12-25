@@ -226,6 +226,9 @@ static bool routine(ik_frame *f) {
     if (num == -14) {
         if (!f->x[3]) cache_protect(f->x[1], f->x[2], (int)f->x[4]);
         f->x[0] = KERN_SUCCESS;
+    } else if (num == 75) { // madvise: malloc returning memory, every frame
+        if (madvise((void *)f->x[0], (size_t)f->x[1], (int)f->x[2])) fail(f, errno);
+        else done(f, 0);
     } else if (num == 338) {
         const char *path = guest_string(f->x[0]);
         if (strncmp(path, "/System/", 8) != 0 && strncmp(path, "/usr/", 5) != 0) return false;
