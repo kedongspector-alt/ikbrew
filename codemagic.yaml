@@ -50,6 +50,19 @@ workflows:
           grep -E '^--- |^host build|^cache: |FAULT|^(pc|lr) is|ended with code|client|gfx frames|^exception' test.log || true
           echo "tests exited with code $code"
           exit $code
+      - name: Draw with this Mac's GPU
+        ignore_failure: true
+        script: |
+          #!/bin/bash
+          code=0
+          rm -f trace.txt
+          ./test_host metal mac/metal.macho > metal.log 2>&1 || code=$?
+          [ $code = 0 ] || { sleep 6; python3 tools/crash_report.py >> metal.log 2>&1 || true; }
+          cp trace.txt metal-trace.txt || true
+          grep -hE 'metal: |metal frames|FAULT|is cache|from cache|ended with' metal-trace.txt | head -60 || true
+          grep -E 'metal frames|^exception|^  cache' metal.log || true
+          echo "metal exited with code $code"
+          exit $code
       - name: Try this Mac's launchd
         ignore_failure: true
         script: |
@@ -76,3 +89,5 @@ workflows:
       - Brew.ipa
       - trace.txt
       - test.log
+      - metal-trace.txt
+      - metal.log
