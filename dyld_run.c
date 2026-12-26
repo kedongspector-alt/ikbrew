@@ -1403,6 +1403,11 @@ static void handle_syscall(ik_frame *f) {
             return;
         }
         case -12: f->x[0] = KERN_SUCCESS; return;
+        case -48: case -49: case -51: case -52: case -53: // swap files: the host has its own
+            if (!P->first_process) { f->x[0] = KERN_FAILURE; return; }
+            ik_log("  acknowledged\n");
+            f->x[0] = KERN_SUCCESS;
+            return;
         case -15: { // mach_vm_map(target, *addr, size, mask, flags, protection)
             uint64_t wanted = 0;
             if (!copy_in(&wanted, b, sizeof wanted)) { f->x[0] = KERN_INVALID_ADDRESS; return; }
@@ -1532,7 +1537,7 @@ static void handle_syscall(ik_frame *f) {
         }
         if (!owns_fd(a) && a > 2) fail(f, EBADF); else done(f, 0);
         return;
-    case 3:   guest_read(f, a, b, c, -1); return;
+    case 3: case 396: guest_read(f, a, b, c, -1); return;
     case 153: guest_read(f, a, b, c, (int64_t)f->x[3]); return;
     case 33: case 338: case 340: {
         const char *path = guest_string(a);
