@@ -5,6 +5,10 @@
 // True once a debugger has attached (CS_DEBUGGED), which is what JIT needs here.
 bool ik_jit_ready(void);
 
+// Whether the app may use addresses far past 16 GB. Without that, only one guest
+// program fits at a time.
+bool ik_large_addresses(void);
+
 // Every log line is also appended to this file, so it survives a crash.
 void ik_set_trace_path(const char *path);
 

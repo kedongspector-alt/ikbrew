@@ -145,6 +145,14 @@ static void install_fault_handler(void) {
     for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, NULL);
 }
 
+bool ik_large_addresses(void) {
+    size_t page = (size_t)getpagesize();
+    vm_address_t at = 0xF00000000ull;
+    if (vm_allocate(mach_task_self(), &at, page, VM_FLAGS_FIXED) != KERN_SUCCESS) return false;
+    vm_deallocate(mach_task_self(), at, page);
+    return true;
+}
+
 static bool debugger_attached(void) {
     int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
     struct kinfo_proc info;

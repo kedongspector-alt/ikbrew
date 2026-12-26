@@ -55,6 +55,7 @@ typedef struct {
 } copy_t;
 static copy_t g_copies[CACHE_COPIES];
 #define COPY_BASE(i) (g_copies[i].base)
+#define SEARCH_LOW   0x300000000ull // only one span fits below the small limit
 #define SEARCH_FROM  0x400000000ull
 #define SEARCH_TO    0x1000000000ull
 #define SEARCH_STEP  0x20000000ull
@@ -172,9 +173,8 @@ bool cache_open(void) {
 // The first span of addresses with nothing in it. It cannot be reserved (the
 // phone's limit on mapped memory is little more than one span), and the app's
 // own memory lands somewhere else on every launch, so look each time.
-static uint64_t free_span(void) {
-    uint64_t base = SEARCH_FROM;
-    while (base + g_span <= SEARCH_TO) {
+static uint64_t free_span_in(uint64_t base, uint64_t to) {
+    while (base + g_span <= to) {
         uint64_t end = 0;
         for (int i = 0; i < CACHE_COPIES; i++) // other copies are mostly unmapped
             if (g_copies[i].state && base < COPY_BASE(i) + g_span && COPY_BASE(i) < base + g_span)
@@ -187,8 +187,16 @@ static uint64_t free_span(void) {
             mach_port_t object = MACH_PORT_NULL;
             // Finds the region holding `at`, or the next one above it.
             if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
-                             &count, &object) != KERN_SUCCESS || (uint64_t)at >= base + g_span)
-                return base;
+                             &count, &object) != KERN_SUCCESS || (uint64_t)at >= base + g_span) {
+                // Empty is not enough: addresses past the app's limit look empty too.
+                void *last = (void *)(base + g_span - g_page);
+                if (mmap(last, g_page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == last) {
+                    munmap(last, g_page);
+                    return base;
+                }
+                ik_log("cache: %p is past this app's address limit (%s)\n", last, strerror(errno));
+                return 0; // and so is everything above
+            }
             end = (uint64_t)at + size;
             ik_log("cache: 0x%llx is taken (0x%llx, size 0x%llx, prot %d/%d)\n", (unsigned long long)base,
                    (unsigned long long)at, (unsigned long long)size, info.protection, info.max_protection);
@@ -196,8 +204,15 @@ static uint64_t free_span(void) {
         uint64_t next = (end + SEARCH_STEP - 1) & ~(SEARCH_STEP - 1);
         base = next > base ? next : base + SEARCH_STEP;
     }
-    ik_log("cache: no free span of %llu MB\n", (unsigned long long)(g_span >> 20));
     return 0;
+}
+
+static uint64_t free_span(void) {
+    uint64_t base = free_span_in(SEARCH_FROM, SEARCH_TO);
+    if (!base) base = free_span_in(SEARCH_LOW, SEARCH_FROM + g_span);
+    if (!base) ik_log("cache: no free span of %llu MB. More than one program needs the Extended Virtual "
+                      "Addressing entitlement.\n", (unsigned long long)(g_span >> 20));
+    return base;
 }
 
 static bool copy_start(int i) {
