@@ -1,0 +1,64 @@
+# The same build as .github/workflows/build.yml, for when GitHub has no free Mac.
+# There are no triggers: start it by hand. Keep the two files in step.
+workflows:
+  ikbrew:
+    name: ikbrew
+    instance_type: mac_mini_m2
+    max_build_duration: 8
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build the guest
+        script: |
+          #!/bin/bash
+          set -e
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -O1 -Wall \
+            -Wl,-e,_start guest.c -o guest.macho
+          otool -hl guest.macho
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall hello.c -o hello.macho
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O1 -Wall \
+            -framework Foundation app.m -o app.macho
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall \
+            -framework CoreGraphics gfx.c -o gfx.macho
+          xcrun -sdk macosx clang -arch arm64 -O1 -Wall -framework CoreGraphics gfx.c -o gfx_mac.macho
+          mkdir -p mac
+          for p in parent child notify; do
+            xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall $p.c -o $p.macho
+            xcrun -sdk macosx clang -arch arm64 -O1 -Wall $p.c -o mac/$p.macho
+          done
+          # The Mac test needs a Mac build: framework paths differ.
+          xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation app.m -o app_mac.macho
+      - name: Test the loader on this Mac
+        script: |
+          #!/bin/bash
+          set -e
+          xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
+            ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host
+          cp /usr/sbin/notifyd mac/notifyd
+          ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho || { echo "--- dyld"; tail -700 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
+      - name: Try this Mac's launchd
+        ignore_failure: true
+        script: |
+          #!/bin/bash
+          set -e
+          cp /sbin/launchd mac/launchd
+          ./test_host launchd mac/launchd || { echo "--- trace"; tail -500 trace.txt; sleep 8; python3 tools/crash_report.py; exit 1; }
+      - name: Compile
+        script: |
+          #!/bin/bash
+          set -e
+          mkdir -p Payload/Brew.app
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics \
+            main.m ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
+          cp Info.plist Payload/Brew.app/
+          codesign -f -s - --entitlements Brew.entitlements Payload/Brew.app
+      - name: Package
+        script: |
+          #!/bin/bash
+          set -e
+          zip -r Brew.ipa Payload
+    artifacts:
+      - Brew.ipa
+      - trace.txt
