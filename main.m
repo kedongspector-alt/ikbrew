@@ -137,7 +137,11 @@ static BOOL running; // one guest run at a time; main thread only
     [first setTitle:@"Run launchd (Apple)" forState:UIControlStateNormal];
     [first addTarget:self action:@selector(runLaunchd) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, two, apple, notify, first, self.output]];
+    UIButton *both = [UIButton buttonWithType:UIButtonTypeSystem];
+    [both setTitle:@"Notify through launchd" forState:UIControlStateNormal];
+    [both addTarget:self action:@selector(runNotifyThroughLaunchd) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, two, apple, notify, first, both, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -175,12 +179,15 @@ static BOOL running; // one guest run at a time; main thread only
 - (void)runNotifyd { [self runService:@"notifyd" at:"/usr/sbin/notifyd" client:nil]; }
 - (void)runLaunchd { [self runService:@"launchd" at:"/sbin/launchd" client:nil]; }
 
-- (void)runNotify {
+- (void)runNotifyThroughLaunchd { [self runNotifyWith:@"launchd" at:"/sbin/launchd"]; }
+- (void)runNotify { [self runNotifyWith:@"notifyd" at:"/usr/sbin/notifyd"]; }
+
+- (void)runNotifyWith:(NSString *)service at:(const char *)path {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *client = [docs stringByAppendingPathComponent:@"notify.macho"];
     [[NSData dataWithBytes:notify_blob length:(NSUInteger)(notify_blob_end - notify_blob)]
         writeToFile:client atomically:YES];
-    [self runService:@"notifyd" at:"/usr/sbin/notifyd" client:client];
+    [self runService:service at:path client:client];
 }
 
 // `name` is a file in Brew's folder; `path` is where it lives in iOS.

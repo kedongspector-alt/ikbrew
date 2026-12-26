@@ -48,6 +48,21 @@ jobs:
           done
           rm -rf mac/data
           ./test_host launchd mac/launchd || { echo "--- trace"; tail -500 trace.txt; sleep 8; python3 tools/crash_report.py; exit 1; }
+      - name: Notify through this Mac's launchd
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          rm -rf mac/data
+          ./test_host launchd mac/launchd mac/notify.macho > through.log 2>&1 && echo "through launchd: PASS" || echo "through launchd: FAILED"
+          sleep 6; python3 tools/crash_report.py || true
+          cp trace.txt through.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: through-launchd
+          path: through.txt
+          if-no-files-found: ignore
       - name: Compile
         run: |
           mkdir -p Payload/Brew.app

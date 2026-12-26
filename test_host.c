@@ -23,11 +23,12 @@ static int scripted_input(int32_t point[2]) {
 
 int main(int argc, char **argv) {
     static char log[8192];
-    if (argc == 3 && strcmp(argv[1], "launchd") == 0) { // on its own: it cannot be torn down
+    if (argc >= 3 && strcmp(argv[1], "launchd") == 0) { // on its own: it cannot be torn down
         static char big[1 << 20];
         setvbuf(stdout, NULL, _IOLBF, 0);
         ik_set_trace_path("trace.txt");
-        bool runs = ik_run_service("/usr/lib/dyld", argv[2], "/sbin/launchd", NULL, 10, big, sizeof big);
+        bool runs = ik_run_service("/usr/lib/dyld", argv[2], "/sbin/launchd", argc > 3 ? argv[3] : NULL,
+                                   argc > 3 ? 20 : 10, big, sizeof big);
         printf("--- launchd\n%s", big);
         fflush(stdout);
         _exit(runs ? 0 : 1);
