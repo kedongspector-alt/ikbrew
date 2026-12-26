@@ -1087,10 +1087,15 @@ static bool launchd_answers(ik_frame *f, uint32_t id) {
         f->x[0] = 0;
         return true;
     }
-    if (id == XPC_EVENT_LIST) { // the subscribers so far: an empty dictionary
+    if (id == XPC_EVENT_LIST) { // the subscribers so far
+        // {"events": [], "initial-load-completed": true}, the keys libxpc reads.
         struct {
             mach_msg_header_t head;
             uint32_t magic, version, type, length, count;
+            char events[8];
+            uint32_t array, array_length, array_count;
+            char loaded[24];
+            uint32_t boolean, value;
             mach_msg_audit_trailer_t trailer;
         } none = { 0 };
         none.head.msgh_bits = MACH_MSGH_BITS(0, MACH_MSG_TYPE_MOVE_SEND_ONCE);
@@ -1100,7 +1105,14 @@ static bool launchd_answers(ik_frame *f, uint32_t id) {
         none.magic = XPC_MAGIC;
         none.version = 5;
         none.type = 0xF000;
-        none.length = 4;
+        none.length = offsetof(typeof(none), trailer) - offsetof(typeof(none), count);
+        none.count = 2;
+        memcpy(none.events, "events", 7);
+        none.array = 0xE000;
+        none.array_length = 4;
+        memcpy(none.loaded, "initial-load-completed", 23);
+        none.boolean = 0x2000;
+        none.value = 1;
         fill_trailer(&none.trailer);
         ik_log("launchd: process %d publishes events, no subscribers\n", P->number);
         launchd_reply(f, header.msgh_local_port, &none, sizeof none);
