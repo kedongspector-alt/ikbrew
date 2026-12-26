@@ -2126,6 +2126,12 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc
             if (!argv_at || !copy_in(&arg, argv_at + (uint64_t)i * 8, sizeof arg) || !arg) break;
             ik_log("    argument %d: %s\n", i, guest_string(arg));
         }
+        // For these two, success means "restart the device now". They are optional.
+        if (strstr(guest_string(path_at), "/sysstatuscheck") || strstr(guest_string(path_at), "/deferred_install")) {
+            ik_log("  not run: reported as missing, since its success asks for a reboot\n");
+            fail(f, ENOENT);
+            return;
+        }
         if (g_stand_ins == STAND_IN_MAX) { fail(f, EAGAIN); return; }
         // launchd checks that a boot task is Apple's and carries the right name.
         char *name = g_stand_in_names[g_stand_ins];
