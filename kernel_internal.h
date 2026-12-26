@@ -25,6 +25,9 @@ extern bool (*ik_fault_hook)(int sig, void *address, void *context);
 void ik_clear_images(void);
 void ik_note_image(const char *name, const uint8_t *base, size_t size);
 
+// True if `address` is code of dyld: the loaded one, or the one in a guest cache.
+bool ik_in_dyld(uint64_t address);
+
 // Runs guest code on `sp` until it exits or faults. Returns the exit code, or -1.
 // May be called on several host threads at once; exit and fault state are per thread.
 int ik_execute(void (*handler)(ik_frame *), const void *entry, void *sp, const uint64_t regs[6]);

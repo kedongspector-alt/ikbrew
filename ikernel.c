@@ -79,6 +79,21 @@ void ik_log(const char *fmt, ...) {
     pthread_mutex_unlock(&g_log_lock);
 }
 
+bool ik_in_dyld(uint64_t address) {
+    for (int i = 0; i < g_image_count; i++) {
+        uint64_t base = (uint64_t)g_images[i].base;
+        if (address < base || address - base >= g_images[i].size) continue;
+        if (strcmp(g_images[i].name, "dyld") == 0) return true;
+        if (strcmp(g_images[i].name, "cache") != 0) return false;
+        Dl_info info;
+        size_t host_size = 0;
+        const uint8_t *host = _dyld_get_shared_cache_range(&host_size);
+        return host && address - base < host_size && dladdr(host + (address - base), &info) &&
+               info.dli_fname && strcmp(info.dli_fname, "/usr/lib/dyld") == 0;
+    }
+    return false;
+}
+
 // "name+0xoffset" for an address inside a loaded image.
 static void log_address(const char *label, uint64_t address) {
     for (int i = 0; i < g_image_count; i++) {

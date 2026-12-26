@@ -83,6 +83,7 @@ typedef struct process {
     void *tsd;
     int exit_code;
     bool finished, exit_called;
+    bool first_process; // launchd: process 1, running as root
 } process;
 
 static process *g_processes[MAX_PROCS];
@@ -346,17 +347,34 @@ static bool guest_owns(vm_address_t at, vm_size_t size) {
 // The kernel lets a task register its restartable ranges once, and the app's
 // own Objective-C runtime already has. Answer the guest's request ourselves
 // (task_restartable.defs, subsystem 8000) with a plain MIG success reply.
+//
+// The task the guest sees is the whole app, so requests to end or freeze it, or
+// to replace its exception ports, are refused. launchd also replaces its own
+// bootstrap, registered and host special ports: it is told that worked.
 static bool answered_locally(uint64_t message) {
     mach_msg_header_t header;
     if (!copy_in(&header, message, sizeof header)) return false;
     ik_log("  message id %d\n", header.msgh_id);
-    if (header.msgh_id != 8000 && header.msgh_id != 8001) return false;
+    kern_return_t answer;
+    switch (header.msgh_id) {
+    case 8000: case 8001: answer = KERN_SUCCESS; break;
+    case 3401: case 3407: case 3413: case 3415: // task_terminate, _suspend, _set/_swap_exception_ports
+        answer = KERN_DENIED;
+        break;
+    case 3403: case 3410: case 413: // mach_ports_register, task_ and host_set_special_port
+        if (!P->first_process) return false;
+        answer = KERN_SUCCESS;
+        break;
+    default: return false;
+    }
+    if (header.msgh_id < 8000) ik_log("  answered here: %d\n", answer);
     struct { mach_msg_header_t head; uint8_t ndr[8]; kern_return_t result; } reply = { 0 };
     reply.head.msgh_bits = MACH_MSGH_BITS(0, MACH_MSG_TYPE_MOVE_SEND_ONCE);
     reply.head.msgh_size = sizeof reply;
     reply.head.msgh_local_port = header.msgh_local_port;
     reply.head.msgh_id = header.msgh_id + 100;
     reply.ndr[4] = 1; // little endian integers, as in NDR_record
+    reply.result = answer;
     return copy_out(message, &reply, sizeof reply);
 }
 
@@ -1414,6 +1432,7 @@ static void handle_syscall(ik_frame *f) {
         // libdispatch's logging buffer setup crashes without PROC_PIDUNIQIDENTIFIERINFO.
         static uint8_t info[4096];
         uint64_t size = f->x[5];
+        if (P->first_process && b == 1) b = (uint64_t)getpid();
         if (a != 2 /* PIDINFO */ || b != (uint64_t)getpid() || size > sizeof info) {
             ik_log("  unimplemented\n");
             fail(f, ENOSYS);
@@ -1458,6 +1477,7 @@ static void handle_syscall(ik_frame *f) {
     case 169: { // csops(pid, operation, buffer, size): reading about ourselves
         static uint8_t blob[16384];
         uint64_t size = f->x[3];
+        if (P->first_process && a == 1) a = (uint64_t)getpid();
         bool reads = b == 0 || b == 5 || b == 7 || b == 11 || b == 14 || b == 16;
         if (a != (uint64_t)getpid() || !reads || size > sizeof blob || !copy_in(blob, c, (size_t)size)) {
             ik_log("  unimplemented\n");
@@ -1557,8 +1577,16 @@ static void handle_syscall(ik_frame *f) {
         return;
     // The real pid: libraries compare it with the pid in the kernel's audit
     // token. (It is never 1, which dyld would take to mean it is booting.)
-    case 20:  done(f, (uint64_t)getpid()); return;
-    case 24: case 25: done(f, 501); return;
+    // launchd insists on being 1, so everything in its process but dyld is told so.
+    case 20:  done(f, P->first_process && !ik_in_dyld(f->lr) ? 1 : (uint64_t)getpid()); return;
+    case 24: case 25: done(f, P->first_process ? 0 : 501); return;
+    case 43: case 47: // getegid, getgid
+        if (!P->first_process) break;
+        done(f, 0);
+        return;
+    case 55: // reboot
+        ik_log("  asked to reboot (flags 0x%llx): stopping it instead\n", (unsigned long long)a);
+        ik_exit_guest(-5);
     case 327: done(f, 0); return;
     case 372: done(f, 1); return;
     case 500: { // getentropy(buffer, length <= 256)
@@ -1570,10 +1598,10 @@ static void handle_syscall(ik_frame *f) {
         return;
     }
     default:
-        ik_log("  unimplemented\n");
-        fail(f, ENOSYS);
-        return;
+        break;
     }
+    ik_log("  unimplemented\n");
+    fail(f, ENOSYS);
 }
 
 // Faults that are part of running the guest: a first touch of a cache page, or
@@ -1825,6 +1853,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     service.argc = 1;
     strlcpy(service.args[0], exec_path, sizeof service.args[0]);
     strlcpy(service.exec_path, exec_path, sizeof service.exec_path);
+    service.first_process = strcmp(exec_path, "/sbin/launchd") == 0;
     strlcpy(service.main_path, main_path, sizeof service.main_path);
     strlcpy(g_dyld_path, dyld_path, sizeof g_dyld_path);
     g_processes[0] = &service;

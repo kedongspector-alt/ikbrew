@@ -133,7 +133,11 @@ static BOOL running; // one guest run at a time; main thread only
     [notify setTitle:@"Notify through notifyd" forState:UIControlStateNormal];
     [notify addTarget:self action:@selector(runNotify) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, two, apple, notify, self.output]];
+    UIButton *first = [UIButton buttonWithType:UIButtonTypeSystem];
+    [first setTitle:@"Run launchd (Apple)" forState:UIControlStateNormal];
+    [first addTarget:self action:@selector(runLaunchd) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, two, apple, notify, first, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -168,26 +172,28 @@ static BOOL running; // one guest run at a time; main thread only
     }];
 }
 
-- (void)runNotifyd { [self runNotifydWithClient:nil]; }
+- (void)runNotifyd { [self runService:@"notifyd" at:"/usr/sbin/notifyd" client:nil]; }
+- (void)runLaunchd { [self runService:@"launchd" at:"/sbin/launchd" client:nil]; }
 
 - (void)runNotify {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *client = [docs stringByAppendingPathComponent:@"notify.macho"];
     [[NSData dataWithBytes:notify_blob length:(NSUInteger)(notify_blob_end - notify_blob)]
         writeToFile:client atomically:YES];
-    [self runNotifydWithClient:client];
+    [self runService:@"notifyd" at:"/usr/sbin/notifyd" client:client];
 }
 
-- (void)runNotifydWithClient:(NSString *)client {
+// `name` is a file in Brew's folder; `path` is where it lives in iOS.
+- (void)runService:(NSString *)name at:(const char *)path client:(NSString *)client {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *program = [docs stringByAppendingPathComponent:@"notifyd"];
+    NSString *program = [docs stringByAppendingPathComponent:name];
     if (running) return;
     running = YES;
     int seconds = client ? 30 : 10; // with a client it ends as soon as that does
-    self.output.text = [NSString stringWithFormat:@"running notifyd for up to %d seconds...", seconds];
+    self.output.text = [NSString stringWithFormat:@"running %@ for up to %d seconds...", name, seconds];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         static char log[1 << 20];
-        ik_run_service("/usr/lib/dyld", program.fileSystemRepresentation, "/usr/sbin/notifyd",
+        ik_run_service("/usr/lib/dyld", program.fileSystemRepresentation, path,
                        client.fileSystemRepresentation, seconds, log, sizeof log);
         NSString *text = [NSString stringWithUTF8String:log] ?: @"log is not text, see trace.txt";
         dispatch_async(dispatch_get_main_queue(), ^{
