@@ -1053,6 +1053,51 @@ static void fill_trailer(mach_msg_audit_trailer_t *trailer) {
     trailer->msgh_audit.val[5] = 1; // pid; user and group ids are 0
 }
 
+// {"rec_execcnt": 1, "req_pid": <caller>, "port": <send right>}, as launchd
+// answers a look-up. libxpc turns down a reply without the caller's pid.
+static void look_up_reply(ik_frame *f, mach_port_t local, mach_port_t port) {
+#pragma pack(push, 4)
+    struct {
+        mach_msg_header_t head;
+        mach_msg_body_t body;
+        mach_msg_port_descriptor_t port;
+        uint32_t magic, version, type, length, count;
+        char launches[12];
+        uint32_t launches_type;
+        uint64_t launches_value;
+        char pid[8];
+        uint32_t pid_type;
+        uint64_t pid_value;
+        char name[8];
+        uint32_t right;
+        mach_msg_audit_trailer_t trailer;
+    } reply = { 0 };
+#pragma pack(pop)
+    _Static_assert(sizeof reply == 0x74 + sizeof(mach_msg_audit_trailer_t), "look-up reply layout");
+    reply.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(0, MACH_MSG_TYPE_MOVE_SEND_ONCE);
+    reply.head.msgh_size = 0x74;
+    reply.head.msgh_local_port = local;
+    reply.head.msgh_id = XPC_REPLY;
+    reply.body.msgh_descriptor_count = 1;
+    reply.port.name = port;
+    reply.port.disposition = MACH_MSG_TYPE_MOVE_SEND;
+    reply.port.type = MACH_MSG_PORT_DESCRIPTOR;
+    reply.magic = XPC_MAGIC;
+    reply.version = 5;
+    reply.type = 0xF000;
+    reply.length = 60;
+    reply.count = 3;
+    memcpy(reply.launches, "rec_execcnt", 12);
+    reply.launches_type = reply.pid_type = 0x4000; // unsigned integers
+    reply.launches_value = 1;
+    memcpy(reply.pid, "req_pid", 8);
+    reply.pid_value = (uint64_t)getpid();
+    memcpy(reply.name, "port", 5);
+    reply.right = 0xD000; // mach send right
+    fill_trailer(&reply.trailer);
+    launchd_reply(f, local, &reply, sizeof reply);
+}
+
 // Reads the string stored under "name" in the request.
 static bool service_name(const uint8_t *bytes, size_t size, char *name, size_t room) {
     static const uint8_t key[8] = { 'n', 'a', 'm', 'e', 0, 0, 0, 0 };
@@ -1131,6 +1176,8 @@ static bool launchd_answers(ik_frame *f, uint32_t id) {
         // Every guest shares one port space, so a right is one more reference.
         if (!port || mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1) != KERN_SUCCESS)
             return false;
+        look_up_reply(f, header.msgh_local_port, port);
+        return true;
     } else {
         if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS ||
             mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS)
@@ -1150,7 +1197,7 @@ static bool launchd_answers(ik_frame *f, uint32_t id) {
     reply.head.msgh_id = XPC_REPLY;
     reply.body.msgh_descriptor_count = 1;
     reply.port.name = port;
-    reply.port.disposition = look_up ? MACH_MSG_TYPE_MOVE_SEND : MACH_MSG_TYPE_MOVE_RECEIVE;
+    reply.port.disposition = MACH_MSG_TYPE_MOVE_RECEIVE;
     reply.port.type = MACH_MSG_PORT_DESCRIPTOR;
     reply.magic = XPC_MAGIC;
     reply.version = 5;
@@ -1158,10 +1205,10 @@ static bool launchd_answers(ik_frame *f, uint32_t id) {
     reply.length = 16;   // bytes following this field
     reply.count = 1;
     memcpy(reply.key, "port", 5);
-    reply.value_type = look_up ? 0xD000 : 0x15000; // mach send right, receive right
+    reply.value_type = 0x15000; // mach receive right
     fill_trailer(&reply.trailer);
     launchd_reply(f, header.msgh_local_port, &reply, sizeof reply);
-    if (!look_up) ik_log("launchd: process %d checked in %s\n", P->number, name);
+    ik_log("launchd: process %d checked in %s\n", P->number, name);
     return true;
 }
 
