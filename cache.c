@@ -58,7 +58,7 @@ static copy_t g_copies[CACHE_COPIES];
 #define SEARCH_LOW   0x300000000ull // only one span fits below the small limit
 #define SEARCH_FROM  0x400000000ull
 #define SEARCH_TO    0x1000000000ull
-#define SEARCH_STEP  0x20000000ull
+#define SEARCH_STEP  0x1000000ull // gaps can be only just large enough
 static size_t g_page;
 static pthread_mutex_t g_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static char g_main_file[1024];
