@@ -1056,8 +1056,8 @@ static void fill_trailer(mach_msg_audit_trailer_t *trailer) {
     trailer->msgh_audit.val[5] = 1; // pid; user and group ids are 0
 }
 
-// {"rec_execcnt": 1, "req_pid": <caller>, "port": <send right>}, as launchd
-// answers a look-up.
+// {"rec_execcnt": <caller's pid version>, "req_pid": <caller>, "port": <send
+// right>}, as launchd answers a look-up. libxpc checks the reply is meant for it.
 static void look_up_reply(ik_frame *f, mach_port_t local, mach_port_t port) {
 #pragma pack(push, 4)
     struct {
@@ -1092,7 +1092,10 @@ static void look_up_reply(ik_frame *f, mach_port_t local, mach_port_t port) {
     reply.count = 3;
     memcpy(reply.launches, "rec_execcnt", 12);
     reply.launches_type = reply.pid_type = 0x4000; // unsigned integers
-    reply.launches_value = 1;
+    audit_token_t self = { { 0 } };
+    mach_msg_type_number_t words = TASK_AUDIT_TOKEN_COUNT;
+    task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&self, &words);
+    reply.launches_value = self.val[7];
     memcpy(reply.pid, "req_pid", 8);
     reply.pid_value = (uint64_t)getpid();
     memcpy(reply.name, "port", 5);
