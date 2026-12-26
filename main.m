@@ -189,13 +189,16 @@ static BOOL running; // one guest run at a time; main thread only
     NSString *program = [docs stringByAppendingPathComponent:name];
     if (running) return;
     running = YES;
-    int seconds = client ? 30 : 10; // with a client it ends as soon as that does
+    int seconds = client ? 30 : strcmp(path, "/sbin/launchd") == 0 ? 20 : 10; // with a client it ends as soon as that does
     self.output.text = [NSString stringWithFormat:@"running %@ for up to %d seconds...", name, seconds];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         static char log[1 << 20];
         ik_run_service("/usr/lib/dyld", program.fileSystemRepresentation, path,
                        client.fileSystemRepresentation, seconds, log, sizeof log);
         NSString *text = [NSString stringWithUTF8String:log] ?: @"log is not text, see trace.txt";
+        if (text.length > 40000) // the text view crawls with more; trace.txt has it all
+            text = [NSString stringWithFormat:@"%@\n...\n%@", [text substringToIndex:2000],
+                    [text substringFromIndex:text.length - 30000]];
         dispatch_async(dispatch_get_main_queue(), ^{
             self.output.text = text;
             running = NO;

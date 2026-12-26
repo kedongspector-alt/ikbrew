@@ -72,7 +72,7 @@ typedef struct process {
     int fds[MAX_FDS], fd_count;
     char fd_paths[MAX_FDS][256];
     bool fd_inherited[MAX_FDS];
-    struct { vm_address_t at; vm_size_t size; } owned[512];
+    struct { vm_address_t at; vm_size_t size; } owned[4096];
     int owned_count;
     uint64_t thread_start, wq_start, pthread_size;
     uint32_t tsd_offset, port_offset, wq_qos;
@@ -98,6 +98,7 @@ static process *g_processes[MAX_PROCS];
 #define STAND_IN_FIRST 1000
 #define STAND_IN_MAX   2000
 static int g_stand_ins;
+static char g_stand_in_names[STAND_IN_MAX][64]; // their code signing identity
 static bool is_stand_in(uint64_t pid) {
     return pid >= STAND_IN_FIRST && pid < STAND_IN_FIRST + (uint64_t)g_stand_ins;
 }
@@ -202,7 +203,8 @@ static void guest_open(ik_frame *f, const char *path, int flags, int mode) {
     const char *real = host_path(path);
     if (!real || g_fd_count == MAX_FDS) { fail(f, ENOENT); return; }
     int fd;
-    if (is_data(path)) fd = open(real, flags, mode);
+    // 0x20000000 is O_NOFOLLOW_ANY; the way to our folder has links in it.
+    if (is_data(path)) fd = open(real, flags & ~0x20000000, mode);
     else fd = open(real, strcmp(real, "/dev/null") == 0 ? O_RDWR : O_RDONLY);
     if (fd < 0) { fail(f, errno); return; }
     strlcpy(g_fd_paths[g_fd_count], path, sizeof g_fd_paths[0]);
@@ -377,7 +379,7 @@ static bool passes_to_kernel(int64_t num) {
 // Memory the guest allocated. It may map over these, and over nothing else.
 
 static void note_owned(vm_address_t at, vm_size_t size) {
-    if (g_owned_count == 512) return;
+    if (g_owned_count == 4096) return;
     g_owned[g_owned_count].at = at;
     g_owned[g_owned_count].size = size;
     g_owned_count++;
@@ -544,8 +546,8 @@ _Static_assert(sizeof(guest_event) == 72, "kevent_qos_s layout");
 #define WQ_MANAGER    0x00100000u
 #define WQ_WORKLOOP   0x00400000u
 
-#define MAX_LOOPS  128
-#define MAX_KNOTES 512
+#define MAX_LOOPS  1024
+#define MAX_KNOTES 8192
 #define EVENT_LIST 16         // what the kernel gives a worker room for
 #define EVENT_DATA (64u << 10) // received messages
 
@@ -1349,7 +1351,7 @@ static bool launchd_answers(ik_frame *f, uint32_t id) {
 }
 
 static void handle_syscall(ik_frame *f);
-static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv_at);
+static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc_at, uint64_t argv_at);
 
 static void dyld_syscall(ik_frame *f) {
     int64_t num = (int32_t)f->x[16];
@@ -1538,6 +1540,7 @@ static void handle_syscall(ik_frame *f) {
         const char *real = host_path(path);
         struct stat st;
         if (!real) fail(f, ENOENT);
+        else if (num == 33 && P->first_process) { if (access(real, (int)b & (R_OK | W_OK))) fail(f, errno); else done(f, 0); }
         else if (num == 33) done(f, 0);
         else guest_stat(f, stat(real, &st), &st, b);
         return;
@@ -1591,6 +1594,12 @@ static void handle_syscall(ik_frame *f) {
         // libdispatch's logging buffer setup crashes without PROC_PIDUNIQIDENTIFIERINFO.
         static uint8_t info[4096];
         uint64_t size = f->x[5];
+        if (P->first_process && is_stand_in(b) && a == 2 && c == 25) { // why it ended: nothing special
+            static const uint8_t none[24];
+            if (size < sizeof none || !copy_out(f->x[4], none, sizeof none)) fail(f, EFAULT);
+            else done(f, sizeof none);
+            return;
+        }
         if (P->first_process && (b == 1 || is_stand_in(b))) b = (uint64_t)getpid();
         if (P->first_process && a != 2 && a != 0xF) { // limits and usage of a process
             ik_log("  acknowledged\n");
@@ -1644,6 +1653,23 @@ static void handle_syscall(ik_frame *f) {
     case 169: { // csops(pid, operation, buffer, size): reading about ourselves
         static uint8_t blob[16384];
         uint64_t size = f->x[3];
+        if (P->first_process && is_stand_in(a) && b == 0) {
+            const uint32_t flags = 0x26000301; // valid, hard, kill, signed, platform binary
+            if (!copy_out(c, &flags, sizeof flags)) fail(f, EFAULT); else done(f, 0);
+            return;
+        }
+        if (P->first_process && is_stand_in(a) && b == 11) { // its identity: type, length, text
+            const char *name = g_stand_in_names[a - STAND_IN_FIRST];
+            uint8_t answer[8 + 64] = { 0 };
+            size_t length = 8 + strlen(name) + 1;
+            uint32_t swapped = __builtin_bswap32((uint32_t)length);
+            memcpy(answer + 4, &swapped, sizeof swapped);
+            strlcpy((char *)answer + 8, name, 64);
+            if (!copy_out(c, answer, size < length ? 8 : length)) fail(f, EFAULT);
+            else if (size < length) fail(f, ERANGE);
+            else done(f, 0);
+            return;
+        }
         if (P->first_process && (a == 1 || is_stand_in(a))) a = (uint64_t)getpid();
         bool reads = b == 0 || b == 5 || b == 7 || b == 11 || b == 14 || b == 16;
         if (P->first_process && !reads) {
@@ -1731,6 +1757,7 @@ static void handle_syscall(ik_frame *f) {
     case 12: case 36: case 82: case 96: // chdir (paths are absolute), sync, setpgid, setpriority
     case 50: case 80: case 23: case 181: case 182: case 183: // setlogin, setgroups, setuid, setgid, setegid, seteuid
     case 104: case 105: case 106: // bind, setsockopt, listen
+    case 552: // record_system_event
     case 159: case 167: case 322: case 358: // unmount, mount, iopolicysys, setaudit_addr
     case 440: case 446: case 510: case 532: // memorystatus_control, proc_rlimit_control, coalition limits
         if (!P->first_process) break;
@@ -1855,6 +1882,11 @@ static void handle_syscall(ik_frame *f) {
         if (result) fail(f, errno); else done(f, 0);
         return;
     }
+    case 465: case 488: // renameat, renameatx_np(from folder, from, to folder, to, flags): full paths only
+        if (!P->first_process) break;
+        a = b;
+        b = f->x[3];
+        // fall through
     case 128: { // rename, inside /data only
         char from[512];
         strlcpy(from, guest_string(a), sizeof from);
@@ -1881,7 +1913,7 @@ static void handle_syscall(ik_frame *f) {
         f->x[1] = (uint64_t)ends[1];
         return;
     }
-    case 244: spawn(f, a, b, f->x[3]); return; // posix_spawn(pid, path, desc, argv, envp)
+    case 244: spawn(f, a, b, c, f->x[3]); return; // posix_spawn(pid, path, desc, argv, envp)
     case 90: // dup2: the guest's 0..2 are virtual, so the app's own are left alone
         if (!owns_fd(a) || b > 2) fail(f, EBADF); else done(f, b);
         return;
@@ -2042,7 +2074,45 @@ static void *child_main(void *context) {
 }
 
 // /programs/<name> is the file <name>.macho beside the parent program.
-static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv_at) {
+// The one boot task whose work we do. launchd shares a block of memory with it,
+// sized for iOS's list of services, and expects the list to be read into it.
+#define SERVICE_LIST "/System/Library/xpc/launchd.plist"
+static void load_service_list(uint64_t desc_at) {
+    // struct _posix_spawn_args_desc: size and address of the attributes, the
+    // file actions, then the port actions.
+    uint64_t ports[2] = { 0 };
+    struct { int32_t room, count; struct { uint32_t type, mask, port, behavior, flavor; } action[8]; } actions = { 0 };
+    if (!desc_at || !copy_in(ports, desc_at + 32, sizeof ports) || ports[0] < 8 ||
+        !copy_in(&actions, ports[1], ports[0] < sizeof actions ? (size_t)ports[0] : sizeof actions)) {
+        ik_log("  service list: no shared memory was offered\n");
+        return;
+    }
+    mach_port_t memory = MACH_PORT_NULL;
+    for (int i = 0; i < actions.count && i < 8; i++) {
+        ik_log("    port action type %u port 0x%x\n", actions.action[i].type, actions.action[i].port);
+        if (actions.action[i].type == 4 /* registered port */ && !memory) memory = actions.action[i].port;
+    }
+    struct stat st;
+    int fd = open(SERVICE_LIST, O_RDONLY);
+    if (fd < 0 || fstat(fd, &st) || !memory) {
+        ik_log("  service list: %s\n", fd < 0 ? strerror(errno) : "no port for the shared memory");
+        if (fd >= 0) close(fd);
+        return;
+    }
+    size_t page = (size_t)getpagesize(), size = ((size_t)st.st_size + page - 1) & ~(page - 1);
+    vm_address_t at = 0;
+    kern_return_t kr = vm_map(mach_task_self(), &at, size, 0, VM_FLAGS_ANYWHERE, memory, 0, FALSE,
+                              VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+    ssize_t got = -1;
+    if (kr == KERN_SUCCESS) {
+        got = pread(fd, (void *)at, (size_t)st.st_size, 0);
+        vm_deallocate(mach_task_self(), at, size);
+    }
+    close(fd);
+    ik_log("  service list: %lld of %lld bytes read in (map %d)\n", (long long)got, (long long)st.st_size, kr);
+}
+
+static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc_at, uint64_t argv_at) {
     const char *path = guest_string(path_at);
     ik_log("  spawn: %s\n", path);
     if (P->first_process) {
@@ -2052,6 +2122,14 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv
             ik_log("    argument %d: %s\n", i, guest_string(arg));
         }
         if (g_stand_ins == STAND_IN_MAX) { fail(f, EAGAIN); return; }
+        // launchd checks that a boot task is Apple's and carries the right name.
+        char *name = g_stand_in_names[g_stand_ins];
+        const char *program = guest_string(path_at), *base = strrchr(program, '/');
+        base = base ? base + 1 : program;
+        if (strcmp(base, "init_data_protection") == 0) strlcpy(name, "com.apple.seputil", 64);
+        else if (strcmp(base, "xpcroleaccountd") == 0) strlcpy(name, "com.apple.xpc.roleaccountd", 64);
+        else snprintf(name, 64, "com.apple.%s", base);
+        if (strcmp(base, "launchd_cache_loader") == 0) load_service_list(desc_at);
         int pid = STAND_IN_FIRST + g_stand_ins++;
         ik_log("  not run: stand-in %d reports success\n", pid);
         if (pid_out && !copy_out(pid_out, &pid, sizeof pid)) fail(f, EFAULT); else done(f, 0);
@@ -2188,7 +2266,8 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     mkdir(host_path("/data"), 0700);
     if (service.first_process) {
         static const char *const folders[] = { "/private", "/private/var", "/private/var/tmp", "/private/var/run",
-                                               "/private/var/db", "/private/var/mobile", "/private/var/mobile/tmp" };
+                                               "/private/var/db", "/private/var/log",
+                                               "/private/var/log/com.apple.xpc.launchd", "/private/var/mobile", "/private/var/mobile/tmp" };
         for (size_t i = 0; i < sizeof folders / sizeof folders[0]; i++) {
             char folder[64];
             snprintf(folder, sizeof folder, "/data%s", folders[i]);
