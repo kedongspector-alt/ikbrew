@@ -1397,6 +1397,16 @@ static void handle_syscall(ik_frame *f) {
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             uint64_t message = f->x[0];
             f->x[0] = ik_raw_trap(f->x, num);
+            if (P->first_process && (num == -47 || num == -31)) {
+                // task_info's audit token must agree with the pid and user we give.
+                struct { mach_msg_header_t head; uint32_t ndr[2], result, count, token[8]; } info;
+                if (copy_in(&info, message, sizeof info) && info.head.msgh_id == 3505 && info.count == 8 &&
+                    info.head.msgh_size == sizeof info && !info.result && info.token[5] == (uint32_t)getpid()) {
+                    info.token[1] = info.token[2] = info.token[3] = info.token[4] = 0; // user and group ids
+                    info.token[5] = 1;
+                    copy_out(message, &info, sizeof info);
+                }
+            }
             if (num == -47 || num == -31) {
                 // A MIG reply carries its own result after the header.
                 struct { mach_msg_header_t head; uint32_t words[4]; } reply;
