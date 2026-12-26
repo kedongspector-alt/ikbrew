@@ -79,6 +79,8 @@ static int readInput(int32_t point[2]) {
 }
 @end
 
+static BOOL running; // one guest run at a time; main thread only
+
 @interface ViewController : UIViewController
 @property (nonatomic, strong) UITextView *output;
 @end
@@ -178,6 +180,8 @@ static int readInput(int32_t point[2]) {
 - (void)runNotifydWithClient:(NSString *)client {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *program = [docs stringByAppendingPathComponent:@"notifyd"];
+    if (running) return;
+    running = YES;
     int seconds = client ? 30 : 10; // with a client it ends as soon as that does
     self.output.text = [NSString stringWithFormat:@"running notifyd for up to %d seconds...", seconds];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -185,7 +189,10 @@ static int readInput(int32_t point[2]) {
         ik_run_service("/usr/lib/dyld", program.fileSystemRepresentation, "/usr/sbin/notifyd",
                        client.fileSystemRepresentation, seconds, log, sizeof log);
         NSString *text = [NSString stringWithUTF8String:log] ?: @"log is not text, see trace.txt";
-        dispatch_async(dispatch_get_main_queue(), ^{ self.output.text = text; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.output.text = text;
+            running = NO;
+        });
     });
 }
 
@@ -211,7 +218,6 @@ static int readInput(int32_t point[2]) {
     if (![fm fileExistsAtPath:dyld]) dyld = @"/usr/lib/dyld";
 
     // Off the main thread: a guest waiting on a message must not freeze the app.
-    static BOOL running;
     if (running) return;
     running = YES;
     self.output.text = @"running dyld... (trace.txt fills as it goes)";

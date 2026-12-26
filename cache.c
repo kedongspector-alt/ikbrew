@@ -130,6 +130,11 @@ static bool scan(const char *dir, uint64_t *dynamic_at, uint64_t *dynamic_size) 
 }
 
 bool cache_open(void) {
+    // Opening twice would run out of file slots and miss the main file.
+    if (g_region_count) {
+        ik_log("an earlier program is still running: close and reopen Brew first\n");
+        return false;
+    }
     g_page = (size_t)getpagesize();
     g_dynamic_at = g_dynamic_size = 0;
     if (g_page > PAGE_MAX ||
@@ -150,6 +155,11 @@ bool cache_open(void) {
     g_dynamic_size = (g_dynamic_size + g_page - 1) & ~(uint64_t)(g_page - 1);
     if (g_dynamic_at && g_dynamic_at + g_dynamic_size > high) high = g_dynamic_at + g_dynamic_size;
     g_span = high - g_low;
+    if (!g_dynamic_at) {
+        ik_log("cache: %d files, but not the main one\n", g_fd_count);
+        cache_close();
+        return false;
+    }
     ik_log("cache: %d files, %d mappings, %llu MB per copy\n", g_fd_count, g_region_count,
            (unsigned long long)(g_span >> 20));
     return true;
@@ -257,8 +267,21 @@ static bool fill_locked(uint64_t address) {
     uint8_t *target = (uint8_t *)(COPY_BASE(i) + offset);
 
     if (g_dynamic_at && unslid >= g_dynamic_at && unslid - g_dynamic_at < g_dynamic_size) {
-        if (mmap(target, g_page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != target)
+        if (mmap(target, g_page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != target) {
+            int error = errno;
+            // What is in the way, if anything.
+            vm_address_t at = (vm_address_t)target;
+            vm_size_t size = 0;
+            vm_region_basic_info_data_64_t info = { 0 };
+            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t object = MACH_PORT_NULL;
+            kern_return_t kr = vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64,
+                                            (vm_region_info_t)&info, &count, &object);
+            ik_log("cache: no room for the config page at %p: %s; next region %d 0x%llx size 0x%llx prot %d/%d\n",
+                   (void *)target, strerror(error), kr, (unsigned long long)at, (unsigned long long)size,
+                   info.protection, info.max_protection);
             return false;
+        }
         if (unslid == g_dynamic_at) write_dynamic_data(target);
         c->state[offset / g_page] = 1;
         return true;
