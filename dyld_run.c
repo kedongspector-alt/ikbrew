@@ -1484,7 +1484,7 @@ static void look_up_reply(ik_frame *f, mach_port_t local, mach_port_t port) {
     task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&self, &words);
     reply.launches_value = self.val[7];
     memcpy(reply.pid, "req_pid", 8);
-    reply.pid_value = (uint64_t)getpid();
+    reply.pid_value = P->managed ? (uint64_t)P->pid : (uint64_t)getpid();
     memcpy(reply.name, "port", 5);
     reply.right = 0xD000; // mach send right
     fill_trailer(&reply.trailer);
@@ -1505,6 +1505,32 @@ static bool service_name(const uint8_t *bytes, size_t size, char *name, size_t r
         return true;
     }
     return false;
+}
+
+// Logging goes to the phone's own logd. Under launchd there is only a stand-in,
+// and a program waits for logd's answer before it goes on.
+extern kern_return_t bootstrap_look_up(mach_port_t, const char *, mach_port_t *);
+extern mach_port_t bootstrap_port;
+static bool lent_service(ik_frame *f) {
+    uint8_t request[512];
+    mach_msg_header_t header;
+    char name[64];
+    size_t size = (size_t)(f->x[2] >> 32);
+    if (size < sizeof header || size > sizeof request || !copy_in(request, f->x[0], size) ||
+        !service_name(request, size, name, sizeof name)) return false;
+    ik_log("  process %d (%d) looks for %s\n", P->number, P->pid, name);
+    if (strncmp(name, "com.apple.logd", 14) != 0 && strncmp(name, "com.apple.diagnosticd", 21) != 0) return false;
+    for (int i = 0; i < g_process_count; i++) // unless logd itself runs here
+        if (strstr(g_processes[i]->exec_path, "/logd")) return false;
+    mach_port_t port = MACH_PORT_NULL;
+    if (bootstrap_look_up(bootstrap_port, name, &port) != KERN_SUCCESS || !port) {
+        ik_log("  iOS does not offer it\n");
+        return false;
+    }
+    memcpy(&header, request, sizeof header);
+    ik_log("  lent by iOS, port 0x%x\n", port);
+    look_up_reply(f, (mach_port_t)(f->x[3] >> 32), port);
+    return true;
 }
 
 // Guest services never reach the real launchd: we give each its own port. A
@@ -1695,6 +1721,7 @@ static void handle_syscall(ik_frame *f) {
             if ((request_id == XPC_CHECK_IN || request_id == XPC_LOOK_UP || request_id == XPC_EVENT_LIST ||
                  request_id == XPC_EVENT_POLL) && !P->managed && launchd_answers(f, request_id))
                 return;
+            if (request_id == XPC_LOOK_UP && P->managed && !P->first_process && lent_service(f)) return;
             if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             uint64_t message = f->x[0];
