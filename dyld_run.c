@@ -753,30 +753,32 @@ static int change_workloop(event_queue *q, event_loop *l, guest_event *e, uint64
         state = __atomic_load_n((const uint64_t *)e->ext[1], __ATOMIC_ACQUIRE);
         if ((state & e->ext[2]) != (e->ext[3] & e->ext[2])) { e->ext[3] = state; error = ESTALE; }
     }
-    uint32_t command = e->fflags & WL_COMMANDS;
-    if (!error) {
-        if (e->fflags & WL_END_OWNER) l->owner = 0;
-        if (e->fflags & WL_FIND_OWNER) {
-            l->owner = (uint32_t)state & ~3u ? (uint32_t)state | 3u : 0;
-            if (l->served && l->owner == (l->server | 3u)) l->owner = 0;
-        }
-    } else if (e->fflags & WL_IGNORE_STALE) {
-        // Not a failure, but not a request either: a worker has already done
-        // the work. Asking for another would start it on an idle queue.
-        error = 0;
-        if (command == WL_REQUEST && !(e->flags & EVENT_DELETE)) return 0;
+    // An outdated request changes nothing. WL_IGNORE_STALE only hides the error.
+    if (error) return e->fflags & WL_IGNORE_STALE ? 0 : error;
+
+    if (e->fflags & WL_END_OWNER) l->owner = 0;
+    if (e->fflags & WL_FIND_OWNER) {
+        l->owner = (uint32_t)state & ~3u ? (uint32_t)state | 3u : 0;
+        if (l->served && l->owner == (l->server | 3u)) l->owner = 0;
     }
-    if (command == WL_SYNC_WAKE) {
-        if (q->woken_count < 32) q->woken[q->woken_count++] = e->ident;
-    } else if (error) {
-        return error;
-    } else if (command == WL_REQUEST) {
-        l->requested = !(e->flags & EVENT_DELETE);
-        if (l->requested) l->request = *e;
-    } else if (command == WL_SYNC_WAIT && !(e->flags & EVENT_DELETE)) {
-        *wait_for = e->ident;
+    bool removes = e->flags & EVENT_DELETE;
+    switch (e->fflags & WL_COMMANDS) {
+    case WL_REQUEST:
+        l->requested = !removes;
+        if (!removes) l->request = *e;
+        break;
+    case WL_SYNC_WAIT:
+    case WL_SYNC_WAKE:
+        // `ident` is the waiting thread. When it is done it removes its entry;
+        // a wake left behind would let its next wait through too early.
+        for (int i = q->woken_count - 1; i >= 0; i--)
+            if (removes && q->woken[i] == e->ident) q->woken[i] = q->woken[--q->woken_count];
+        if (removes) break;
+        if ((e->fflags & WL_COMMANDS) == WL_SYNC_WAIT) *wait_for = e->ident;
+        else if (q->woken_count < 32) q->woken[q->woken_count++] = e->ident;
+        break;
     }
-    return error;
+    return 0;
 }
 
 // Only things that belong to the guest may be watched.

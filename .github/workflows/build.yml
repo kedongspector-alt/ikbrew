@@ -37,9 +37,16 @@ jobs:
           ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho || { echo "--- dyld"; tail -700 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
       - name: Try this Mac's launchd
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: |
           cp /sbin/launchd mac/launchd
+          # Timing bugs do not show every time: two short runs, then the logged one.
+          for run in 1 2; do
+            rm -rf mac/data
+            ./test_host launchd mac/launchd > launchd.log 2>&1 && echo "launchd run $run: ok" || {
+              echo "launchd run $run: FAILED"; tail -150 launchd.log; }
+          done
+          rm -rf mac/data
           ./test_host launchd mac/launchd || { echo "--- trace"; tail -500 trace.txt; sleep 8; python3 tools/crash_report.py; exit 1; }
       - name: Compile
         run: |
