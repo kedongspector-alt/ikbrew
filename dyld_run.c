@@ -8,6 +8,7 @@
 #include "loader.h"
 #include "service.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -292,6 +293,27 @@ static void guest_name_to_mib(ik_frame *f, uint64_t namep, uint64_t namelen, uin
     give_sysctl(f, mib, n * sizeof mib[0], oldp, oldlenp);
 }
 
+// The name iOS files this device's memory limits under. Apps may not ask for it,
+// but the file itself, com.apple.jetsamproperties.<name>.plist, can be seen.
+static bool jetsam_product(char *name, size_t room) {
+    static const char stem[] = "com.apple.jetsamproperties.";
+    DIR *folder = opendir("/System/Library/LaunchDaemons");
+    struct dirent *entry;
+    bool found = false;
+    while (folder && (entry = readdir(folder))) {
+        const char *rest = entry->d_name + sizeof stem - 1, *end;
+        if (strncmp(entry->d_name, stem, sizeof stem - 1) != 0 || !(end = strstr(rest, ".plist"))) continue;
+        ik_log("  memory limits file: %s\n", entry->d_name);
+        // NonUI is for devices without a screen; .darwin for iOS without its apps.
+        if (found || strncmp(rest, "NonUI", 5) == 0 || strstr(rest, ".darwin") || (size_t)(end - rest) >= room) continue;
+        memcpy(name, rest, (size_t)(end - rest));
+        name[end - rest] = 0;
+        found = true;
+    }
+    if (folder) closedir(folder);
+    return found;
+}
+
 // Reads only, answered by the host kernel. Writes are refused.
 static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
                          uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
@@ -322,6 +344,14 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
         if (P->first_process && (name ? strcmp(name, "kern.minimalboot") == 0 : mib_is("kern.minimalboot", mib, count))) {
             const int no = 0;
             give_sysctl(f, &no, sizeof no, oldp, oldlenp);
+            return;
+        }
+        if (P->first_process && (name ? strcmp(name, "hw.jetsam_properties_product_type") == 0
+                                      : mib_is("hw.jetsam_properties_product_type", mib, count))) {
+            char product[64] = { 0 };
+            if (!jetsam_product(product, sizeof product)) { ik_log("  no memory limits file\n"); fail(f, error); return; }
+            ik_log("  this device: %s\n", product);
+            give_sysctl(f, product, strlen(product) + 1, oldp, oldlenp);
             return;
         }
         if (P->first_process && (name ? strcmp(name, "hw.osenvironment") == 0 : mib_is("hw.osenvironment", mib, count)))
@@ -2277,7 +2307,8 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     mkdir(host_path("/data"), 0700);
     if (service.first_process) {
         static const char *const folders[] = { "/private", "/private/var", "/private/var/tmp", "/private/var/run",
-                                               "/private/var/db", "/private/var/log",
+                                               "/private/var/db", "/private/var/db/launchd.db",
+                                               "/private/var/db/com.apple.xpc.launchd", "/private/var/log",
                                                "/private/var/log/com.apple.xpc.launchd", "/private/var/mobile", "/private/var/mobile/tmp" };
         for (size_t i = 0; i < sizeof folders / sizeof folders[0]; i++) {
             char folder[64];
