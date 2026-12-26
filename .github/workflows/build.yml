@@ -35,12 +35,6 @@ jobs:
             ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host
           cp /usr/sbin/notifyd mac/notifyd
           ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho || { echo "--- dyld"; tail -700 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
-      - name: Look at the lookup code
-        if: always()
-        timeout-minutes: 2
-        run: |
-          xcrun -sdk macosx clang -arch arm64 hello.c -o mac/plain
-          lldb -b -s tools/look.lldb mac/plain 2>&1 | head -4000
       - name: Compile
         run: |
           mkdir -p Payload/Brew.app

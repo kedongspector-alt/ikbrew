@@ -1,9 +1,0 @@
-settings set interpreter.stop-command-source-on-error false
-b main
-run
-image lookup -r -s authenticate libxpc.dylib
-disassemble -n _xpc_bootstrap_routine_authenticate
-disassemble -n _xpc_authenticate_reply
-disassemble -n _xpc_pipe_routine_authenticate
-disassemble -n _xpc_interface_routine_authenticate
-disassemble -n _xpc_interface_routine

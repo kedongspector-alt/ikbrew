@@ -480,12 +480,14 @@ static _Thread_local event_loop *t_loop;
 static _Thread_local guest_event t_errors[EVENT_LIST];
 static _Thread_local int t_error_count;
 
+// Exported by libsystem_kernel but not declared. (syscall() cannot stand in for
+// it: it passes seven arguments and this takes eight.)
+extern int kevent_qos(int fd, const guest_event *changes, int count, guest_event *events, int room,
+                      void *data, size_t *data_room, unsigned flags);
+
 static int host_kevent(int fd, const guest_event *change, guest_event *out, void *data, size_t *room,
                        unsigned flags) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return (int)syscall(374, fd, change, change ? 1 : 0, out, 1, data, room, flags);
-#pragma clang diagnostic pop
+    return kevent_qos(fd, change, change ? 1 : 0, out, 1, data, room, flags);
 }
 
 static uint32_t qos_index(int32_t priority) {
@@ -568,6 +570,7 @@ static void *pump_main(void *context) {
             free(item->data);
             free(item);
             if (n == 0 || errno == EINTR) continue;
+            if (!p->wq_stop) ik_log("process %d gets no more events: error %d\n", p->number, errno);
             return NULL; // the queue was closed
         }
         guest_event *e = &item->event;
