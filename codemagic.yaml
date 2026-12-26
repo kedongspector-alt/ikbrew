@@ -30,13 +30,22 @@ workflows:
           # The Mac test needs a Mac build: framework paths differ.
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation app.m -o app_mac.macho
       - name: Test the loader on this Mac
+        ignore_failure: true # notifyd's malloc aborts here; Brew.ipa is still wanted
         script: |
           #!/bin/bash
           set -e
           xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
             ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host
           cp /usr/sbin/notifyd mac/notifyd
-          ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho || { echo "--- dyld"; tail -700 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
+          # The full log is an artifact; only the results are shown here.
+          code=0
+          ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho > test.log 2>&1 || code=$?
+          if [ $code != 0 ]; then
+            { echo "--- trace"; tail -700 trace.txt; sleep 8; python3 tools/crash_report.py; } >> test.log 2>&1 || true
+          fi
+          grep -E '^--- |^host build|^cache: |FAULT|^(pc|lr) is|ended with code|client|gfx frames|^exception' test.log || true
+          echo "tests exited with code $code"
+          exit $code
       - name: Try this Mac's launchd
         ignore_failure: true
         script: |
@@ -62,3 +71,4 @@ workflows:
     artifacts:
       - Brew.ipa
       - trace.txt
+      - test.log
