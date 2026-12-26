@@ -82,7 +82,7 @@ typedef struct process {
     uint8_t *stack;
     void *tsd;
     int exit_code;
-    bool finished;
+    bool finished, exit_called;
 } process;
 
 static process *g_processes[MAX_PROCS];
@@ -523,6 +523,7 @@ static event_loop *ready_loop(process *p) {
 }
 
 typedef struct { process *owner; uint8_t *memory; } new_worker;
+static void process_ended(process *p, int code);
 static void *worker_main(void *context);
 
 // Starts enough threads for the waiting work, and wakes the idle ones.
@@ -783,8 +784,14 @@ static void *worker_main(void *context) {
         ik_guest_tsd = self + p->tsd_offset;
         const uint64_t regs[6] = { self, port, (uint64_t)memory, t_loop ? (uint64_t)given->events : 0, flags,
                                    (uint64_t)count };
-        ik_execute(dyld_syscall, (const void *)p->wq_start, (void *)(self & ~15ull), regs);
+        int code = ik_execute(dyld_syscall, (const void *)p->wq_start, (void *)(self & ~15ull), regs);
         reuse = WQ_REUSE;
+        if (code || p->exit_called) { // a fault, or exit(): the whole process is over
+            process_ended(p, code);
+            pthread_mutex_lock(&p->wq_lock);
+            p->wq_stop = true;
+            break;
+        }
         for (pending *next; held; held = next) {
             next = held->next;
             free(held->data);
@@ -838,8 +845,8 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         g_port_offset = offsets[2];
         // Features: dispatch function, fine priorities, bsdthread_ctl, set
         // self, maintenance, default QoS and kevent delivery (libdispatch
-        // refuses to start without it). No workloops.
-        done(f, 0x4000005F);
+        // refuses to start without it) and workloops, which it uses either way.
+        done(f, 0x400000DF);
         return true;
     }
     case 360: { // bsdthread_create(func, arg, stack, pthread, flags)
@@ -1084,22 +1091,6 @@ static bool launchd_answers(uint64_t message, size_t send_size) {
     return true;
 }
 
-// DUMP begin
-static void dump_message(const char *label, uint64_t at, size_t size) {
-    uint8_t bytes[512];
-    if (size > sizeof bytes) size = sizeof bytes;
-    if (!copy_in(bytes, at, size)) return;
-    ik_log("%s %zu bytes\n", label, size);
-    for (size_t i = 0; i < size; i += 16) {
-        char line[64];
-        size_t n = 0;
-        for (size_t j = i; j < i + 16 && j < size; j++)
-            n += (size_t)snprintf(line + n, sizeof line - n, "%02x%s", bytes[j], j % 4 == 3 ? " " : "");
-        ik_log("  %03zx: %s\n", i, line);
-    }
-}
-// DUMP end
-
 static void handle_syscall(ik_frame *f);
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv_at);
 
@@ -1189,10 +1180,7 @@ static void handle_syscall(ik_frame *f) {
             if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             uint64_t message = f->x[0];
-            bool dump = num == -47 && (f->x[1] & 1) && (f->x[4] >> 32) == XPC_LOOK_UP; // DUMP
-            if (dump) dump_message("sent", message, (size_t)(f->x[2] >> 32)); // DUMP
             f->x[0] = ik_raw_trap(f->x, num);
-            if (dump) dump_message("reply", message, 256); // DUMP
             if (num == -47 || num == -31) {
                 // A MIG reply carries its own result after the header.
                 struct { mach_msg_header_t head; uint32_t words[4]; } reply;
@@ -1208,6 +1196,7 @@ static void handle_syscall(ik_frame *f) {
 
     switch (num) {
     case 1:
+        P->exit_called = true;
         ik_exit_guest((int)a);
     case 4: case 397: {
         if (owns_fd(a) && (is_data(fd_path(a)) || is_pipe(a))) { // a real descriptor
@@ -1557,6 +1546,15 @@ static bool process_load(process *p, const char *dyld_path) {
     return true;
 }
 
+static void process_ended(process *p, int code) {
+    ik_log("process %d ended with code %d\n", p->number, code);
+    pthread_mutex_lock(&g_exit_lock);
+    p->exit_code = code;
+    p->finished = true;
+    pthread_cond_broadcast(&g_exit_wake);
+    pthread_mutex_unlock(&g_exit_lock);
+}
+
 // Runs `p` on the calling thread until its main thread exits or faults.
 static void process_run(process *p) {
     P = p;
@@ -1568,12 +1566,7 @@ static void process_run(process *p) {
         ik_log("process %d: main thread ended, worker threads carry on\n", p->number);
         return;
     }
-    ik_log("process %d ended with code %d\n", p->number, code);
-    pthread_mutex_lock(&g_exit_lock);
-    p->exit_code = code;
-    p->finished = true;
-    pthread_cond_broadcast(&g_exit_wake);
-    pthread_mutex_unlock(&g_exit_lock);
+    process_ended(p, code);
 }
 
 static char g_dyld_path[1024];
