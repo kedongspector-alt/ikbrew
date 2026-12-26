@@ -12,6 +12,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <mach/mach.h>
+#include <mach/exception_types.h>
+#include <mach/thread_status.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -395,17 +397,20 @@ static bool guest_owns(vm_address_t at, vm_size_t size) {
 // The task the guest sees is the whole app, so requests to end or freeze it, or
 // to replace its exception ports, are refused. launchd also replaces its own
 // bootstrap, registered and host special ports: it is told that worked.
+static bool host_exception_ports(uint64_t message, const mach_msg_header_t *header);
+
 static bool answered_locally(uint64_t message) {
     mach_msg_header_t header;
     if (!copy_in(&header, message, sizeof header)) return false;
     ik_log("  message id %d\n", header.msgh_id);
+    if (header.msgh_id == 415 && P->first_process) return host_exception_ports(message, &header);
     kern_return_t answer;
     switch (header.msgh_id) {
     case 8000: case 8001: answer = KERN_SUCCESS; break;
     case 3401: case 3407: case 3413: case 3415: // task_terminate, _suspend, _set/_swap_exception_ports
         answer = KERN_DENIED;
         break;
-    case 3403: case 3410: case 413: // mach_ports_register, task_ and host_set_special_port
+    case 3403: case 3410: case 413: case 414: // mach_ports_register, task_ and host_set_special_port, host_set_exception_ports
         if (!P->first_process) return false;
         answer = KERN_SUCCESS;
         break;
@@ -419,6 +424,39 @@ static bool answered_locally(uint64_t message) {
     reply.head.msgh_id = header.msgh_id + 100;
     reply.ndr[4] = 1; // little endian integers, as in NDR_record
     reply.result = answer;
+    return copy_out(message, &reply, sizeof reply);
+}
+
+// host_get_exception_ports: who handles crashes of the whole system. The reply
+// has room for 32 handlers; we say there is one entry and nobody in it.
+static bool host_exception_ports(uint64_t message, const mach_msg_header_t *header) {
+#pragma pack(push, 4)
+    struct {
+        mach_msg_header_t head;
+        mach_msg_body_t body;
+        mach_msg_port_descriptor_t handlers[32];
+        uint8_t ndr[8];
+        uint32_t count, mask, behavior, flavor;
+    } reply;
+#pragma pack(pop)
+    uint32_t mask = 0;
+    memset(&reply, 0, sizeof reply);
+    if (!copy_in(&mask, message + 32, sizeof mask)) return false; // after the header and NDR record
+    reply.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(0, MACH_MSG_TYPE_MOVE_SEND_ONCE);
+    reply.head.msgh_size = sizeof reply;
+    reply.head.msgh_local_port = header->msgh_local_port;
+    reply.head.msgh_id = header->msgh_id + 100;
+    reply.body.msgh_descriptor_count = 32;
+    for (int i = 0; i < 32; i++) {
+        reply.handlers[i].disposition = MACH_MSG_TYPE_MOVE_SEND;
+        reply.handlers[i].type = MACH_MSG_PORT_DESCRIPTOR;
+    }
+    reply.ndr[4] = 1;
+    reply.count = 1;
+    reply.mask = mask;
+    reply.behavior = EXCEPTION_DEFAULT;
+    reply.flavor = THREAD_STATE_NONE;
+    ik_log("  answered here: no handlers\n");
     return copy_out(message, &reply, sizeof reply);
 }
 
@@ -1608,6 +1646,11 @@ static void handle_syscall(ik_frame *f) {
         uint64_t size = f->x[3];
         if (P->first_process && (a == 1 || is_stand_in(a))) a = (uint64_t)getpid();
         bool reads = b == 0 || b == 5 || b == 7 || b == 11 || b == 14 || b == 16;
+        if (P->first_process && !reads) {
+            ik_log("  acknowledged\n");
+            done(f, 0);
+            return;
+        }
         if (a != (uint64_t)getpid() || !reads || size > sizeof blob || !copy_in(blob, c, (size_t)size)) {
             ik_log("  unimplemented\n");
             fail(f, ENOSYS);
