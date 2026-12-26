@@ -183,6 +183,17 @@ static const char *host_path(const char *guest) {
     // The console is a sink too; writes are logged whatever the descriptor.
     if (strcmp(guest, "/dev/null") == 0 || strcmp(guest, "/dev/console") == 0) return "/dev/null";
     if (strcmp(guest, P->exec_path) == 0) return g_main_path;
+    // Who the users are. Apps may not read iOS's list, so programs get a small one.
+    const char *etc = strncmp(guest, "/private/etc/", 13) == 0 ? guest + 13 : strncmp(guest, "/etc/", 5) == 0 ? guest + 5 : "";
+    if (P->managed && (strcmp(etc, "master.passwd") == 0 || strcmp(etc, "passwd") == 0 || strcmp(etc, "group") == 0)) {
+        static char users[1024];
+        strlcpy(users, g_main_path, sizeof users);
+        char *slash = strrchr(users, '/');
+        if (slash) *slash = 0; else strlcpy(users, ".", sizeof users);
+        strlcat(users, "/data/etc-", sizeof users);
+        strlcat(users, etc, sizeof users);
+        return users;
+    }
     // launchd reads its configuration, Metal its driver. These are iOS's own files,
     // opened only for reading and only as far as the app's sandbox allows.
     if (P->sees_system && !strstr(guest, "..") &&
@@ -522,7 +533,7 @@ static bool host_exception_ports(uint64_t message, const mach_msg_header_t *head
 // ---- Who sent a message. iOS stamps every message with the sender's process,
 // which is the same one for all guests. launchd and the services tell programs
 // apart by it, so we note each send and correct the stamp on arrival.
-#define NOTES 1024
+#define NOTES 4096
 static struct { bool used; uint32_t port, id, size, reply; int pid; } g_sent[NOTES];
 static struct { uint32_t name, port; } g_once[NOTES]; // a send-once right and the port behind it
 static int g_sent_next, g_once_next;
@@ -543,7 +554,10 @@ static int note_send(uint32_t bits, uint32_t to, uint32_t reply, uint32_t id, ui
     mach_port_type_t type = 0;
     pthread_mutex_lock(&g_sent_lock);
     uint32_t port = behind(to, true);
-    if (!port && mach_port_type(mach_task_self(), to, &type) == KERN_SUCCESS && (type & MACH_PORT_TYPE_RECEIVE))
+    // Any right counts, not only one whose receiver is known: a new connection's
+    // receiving end may itself still be on its way to the service in a message.
+    if (!port && mach_port_type(mach_task_self(), to, &type) == KERN_SUCCESS &&
+        (type & (MACH_PORT_TYPE_RECEIVE | MACH_PORT_TYPE_SEND)))
         port = to;
     int at = -1;
     if (port) {
@@ -1525,7 +1539,7 @@ static void *lookup_main(void *context) {
     return NULL;
 }
 
-static bool lent_service(ik_frame *f) {
+static bool lent_service(ik_frame *f, uint64_t into) { // `into`: where the answer goes, if not over the question
     uint8_t request[512];
     mach_msg_header_t header;
     char name[64];
@@ -1545,6 +1559,7 @@ static bool lent_service(ik_frame *f) {
         return false;
     }
     ik_log("  lent by iOS, port 0x%x\n", port);
+    if (into) f->x[0] = into;
     look_up_reply(f, (mach_port_t)(f->x[3] >> 32), port);
     return true;
 }
@@ -1737,7 +1752,16 @@ static void handle_syscall(ik_frame *f) {
             if ((request_id == XPC_CHECK_IN || request_id == XPC_LOOK_UP || request_id == XPC_EVENT_LIST ||
                  request_id == XPC_EVENT_POLL) && !P->managed && launchd_answers(f, request_id))
                 return;
-            if (request_id == XPC_LOOK_UP && P->managed && !P->first_process && lent_service(f)) return;
+            if (request_id == XPC_LOOK_UP && P->managed && !P->first_process) {
+                ik_frame plain = *f; // the call as it would be without a message vector
+                struct { uint64_t from, into; uint32_t size, room; } vector;
+                if ((f->x[1] & 0x100000000ull) && copy_in(&vector, f->x[0], sizeof vector)) {
+                    plain.x[0] = vector.from;
+                    plain.x[2] = (f->x[2] & 0xFFFFFFFFull) | (uint64_t)vector.size << 32;
+                    plain.x[6] = (f->x[6] & ~0xFFFFFFFFull) | vector.room;
+                } else vector.into = 0;
+                if (lent_service(&plain, vector.into)) { f->x[0] = plain.x[0]; return; }
+            }
             if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             uint64_t message = f->x[0];
@@ -2825,6 +2849,19 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     ik_fault_hook = on_guest_fault;
     mkdir(host_path("/data"), 0700);
     if (service.first_process) {
+        static const struct { const char *path, *text; } lists[] = {
+            { "/data/etc-master.passwd", "root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
+                                         "mobile:*:501:501::0:0:Mobile User:/var/mobile:/bin/sh\n" },
+            { "/data/etc-passwd", "root:*:0:0:System Administrator:/var/root:/bin/sh\n"
+                                  "mobile:*:501:501:Mobile User:/var/mobile:/bin/sh\n" },
+            { "/data/etc-group", "wheel:*:0:root\nmobile:*:501:\n" },
+        };
+        for (size_t i = 0; i < sizeof lists / sizeof lists[0]; i++) {
+            int fd = open(host_path(lists[i].path), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd < 0) continue;
+            write(fd, lists[i].text, strlen(lists[i].text));
+            close(fd);
+        }
         static const char *const folders[] = { "/private", "/private/var", "/private/var/tmp", "/private/var/run",
                                                "/private/var/db", "/private/var/db/launchd.db",
                                                "/private/var/db/com.apple.xpc.launchd", "/private/var/log",
