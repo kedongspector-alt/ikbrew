@@ -899,8 +899,29 @@ static bool may_watch(const guest_event *e) {
     switch (e->filter) {
     case FILTER_TIMER: case FILTER_MACHPORT: case FILTER_USER: case FILTER_MEMORY: return true;
     case FILTER_PROC: return e->ident == (uint64_t)getpid();
-    case FILTER_READ: case FILTER_WRITE: case FILTER_VNODE: return owns_fd(e->ident);
+    case FILTER_READ: case FILTER_WRITE: case FILTER_VNODE: // a pretend socket never has news
+        return owns_fd(e->ident) && strcmp(fd_path(e->ident), "socket") != 0;
     default: return false;
+    }
+}
+
+// Removes a registration, and what fired for it but has not been handed over:
+// the guest frees the memory `udata` points at once this returns.
+static void forget_note(event_queue *q, const guest_event *e) {
+    knote *note = find_note(q, e);
+    if (note) note->used = false;
+    for (int i = 0; i < MAX_LOOPS; i++) {
+        event_loop *l = &q->loops[i];
+        pending *before = NULL;
+        for (pending *at = l->first, *next; at; at = next) {
+            next = at->next;
+            if (at->event.ident == e->ident && at->event.filter == e->filter && at->event.udata == e->udata) {
+                if (before) before->next = next; else l->first = next;
+                if (l->last == at) l->last = before;
+                free(at->data);
+                free(at);
+            } else before = at;
+        }
     }
 }
 
@@ -941,7 +962,7 @@ static int change_note(event_queue *q, uint64_t loop, guest_event *e) {
     if (e->filter == FILTER_PROC && P->managed && (e->ident == 1 || is_stand_in(e->ident))) {
         // Our own numbers mean nothing to iOS, so these are kept here.
         knote *note = find_note(q, e);
-        if (e->flags & EVENT_DELETE) { if (note) note->used = false; return 0; }
+        if (e->flags & EVENT_DELETE) { forget_note(q, e); return 0; }
         if (!(e->flags & EVENT_ADD) || note) return 0;
         for (int i = 0; i < MAX_KNOTES && !note; i++)
             if (!q->notes[i].used) note = &q->notes[i];
@@ -954,7 +975,12 @@ static int change_note(event_queue *q, uint64_t loop, guest_event *e) {
             queue_proc_event(q, note, e, PROC_EXEC, 0);
         return 0;
     }
-    if (!may_watch(e)) { ik_log("  filter %d accepted, never fires\n", e->filter); return 0; }
+    if (!may_watch(e)) {
+        // Also reached for a descriptor closed before its source was removed.
+        if (e->flags & EVENT_DELETE) forget_note(q, e);
+        else ik_log("  filter %d accepted, never fires\n", e->filter);
+        return 0;
+    }
     knote *note = find_note(q, e);
     if ((e->flags & EVENT_ADD) && !(e->flags & EVENT_DELETE)) {
         for (int i = 0; i < MAX_KNOTES && !note; i++)
@@ -966,22 +992,7 @@ static int change_note(event_queue *q, uint64_t loop, guest_event *e) {
     int n = host_kevent(q->fd, e, &out, NULL, NULL, KEVENT_IMMEDIATE | KEVENT_ERRORS);
     int error = n < 0 ? errno : n == 1 && (out.flags & EVENT_ERROR) ? (int)out.data : 0;
     // EINPROGRESS: the event is out with a worker, and goes when it is done.
-    if ((e->flags & EVENT_DELETE) && note && error != EINPROGRESS) {
-        note->used = false;
-        for (int i = 0; i < MAX_LOOPS; i++) { // drop what has not been handed over
-            event_loop *l = &q->loops[i];
-            pending *before = NULL;
-            for (pending *at = l->first, *next; at; at = next) {
-                next = at->next;
-                if (at->event.ident == e->ident && at->event.filter == e->filter && at->event.udata == e->udata) {
-                    if (before) before->next = next; else l->first = next;
-                    if (l->last == at) l->last = before;
-                    free(at->data);
-                    free(at);
-                } else before = at;
-            }
-        }
-    }
+    if ((e->flags & EVENT_DELETE) && error != EINPROGRESS) forget_note(q, e);
     return error;
 }
 
