@@ -994,6 +994,8 @@ static bool service_syscall(ik_frame *f, int64_t num) {
     return true;
 }
 
+static void dump_message(const char *label, uint64_t at, size_t size); // DUMP
+
 // ---- The part of launchd we implement: bootstrap check-in and look-up.
 //
 // libxpc sends an XPC dictionary in a Mach message with id 0x400000ce; launchd
@@ -1001,6 +1003,8 @@ static bool service_syscall(ik_frame *f, int64_t num) {
 // layouts below were captured from a successful check-in on macOS 2026.
 #define XPC_CHECK_IN 0x400000ceu
 #define XPC_LOOK_UP  0x400000cfu
+#define XPC_EVENT_LIST 0x40000193u // an event publisher's first request
+#define XPC_EVENT_POLL 0x10000196u // sent without waiting; answered on news
 #define XPC_REPLY    0x20000000u
 #define XPC_MAGIC    0x40585043u // "CPX@"
 
@@ -1015,6 +1019,39 @@ typedef struct {
     // audit token and only believes a reply that comes from pid 1.
     mach_msg_audit_trailer_t trailer;
 } check_in_reply;
+
+// A reply that did not fit the caller's buffer. The kernel then reports the size
+// and the caller receives again with a larger one, so we do the same.
+static _Thread_local struct { mach_port_t port; size_t size; uint8_t bytes[256]; } t_reply;
+
+// `size` includes the trailer. Finishes the mach_msg2 call in `f`.
+static void launchd_reply(ik_frame *f, mach_port_t local, void *reply, size_t size) {
+    size_t room = (uint32_t)f->x[6];
+    if (room >= size) {
+        f->x[0] = copy_out(f->x[0], reply, size) ? 0 : 0x10004008 /* MACH_RCV_INVALID_DATA */;
+        return;
+    }
+    t_reply.port = local;
+    t_reply.size = size;
+    memcpy(t_reply.bytes, reply, size);
+    copy_out(f->x[0], reply, room < sizeof(mach_msg_header_t) ? room : sizeof(mach_msg_header_t));
+    f->x[0] = 0x10004004; // MACH_RCV_TOO_LARGE
+}
+
+// The second receive of a reply kept back above.
+static bool kept_reply(ik_frame *f) {
+    if (!t_reply.port || (f->x[1] & 1) || (f->x[5] >> 32) != t_reply.port) return false;
+    mach_port_t port = t_reply.port;
+    t_reply.port = 0;
+    launchd_reply(f, port, t_reply.bytes, t_reply.size);
+    return true;
+}
+
+static void fill_trailer(mach_msg_audit_trailer_t *trailer) {
+    trailer->msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
+    trailer->msgh_trailer_size = sizeof *trailer;
+    trailer->msgh_audit.val[5] = 1; // pid; user and group ids are 0
+}
 
 // Reads the string stored under "name" in the request.
 static bool service_name(const uint8_t *bytes, size_t size, char *name, size_t room) {
@@ -1035,13 +1072,40 @@ static bool service_name(const uint8_t *bytes, size_t size, char *name, size_t r
 // Guest services never reach the real launchd: we give each its own port. A
 // look-up of a name no guest offers is left to the real one, which applies the
 // app's own sandbox to it.
-static bool launchd_answers(uint64_t message, size_t send_size) {
+static bool launchd_answers(ik_frame *f, uint32_t id) {
+    uint64_t message = f->x[0];
+    size_t send_size = (size_t)(f->x[2] >> 32);
     uint8_t request[512];
     mach_msg_header_t header;
     char name[64];
     if (send_size < sizeof header || send_size > sizeof request || !copy_in(request, message, send_size))
         return false;
     memcpy(&header, request, sizeof header);
+    if (id >= XPC_EVENT_LIST || id == XPC_EVENT_POLL) dump_message("publisher sent", message, send_size); // DUMP
+    if (id == XPC_EVENT_POLL) { // "tell me about new subscribers": there are none
+        ik_log("launchd: process %d waits for event subscribers\n", P->number);
+        f->x[0] = 0;
+        return true;
+    }
+    if (id == XPC_EVENT_LIST) { // the subscribers so far: an empty dictionary
+        struct {
+            mach_msg_header_t head;
+            uint32_t magic, version, type, length, count;
+            mach_msg_audit_trailer_t trailer;
+        } none = { 0 };
+        none.head.msgh_bits = MACH_MSGH_BITS(0, MACH_MSG_TYPE_MOVE_SEND_ONCE);
+        none.head.msgh_size = offsetof(typeof(none), trailer);
+        none.head.msgh_local_port = header.msgh_local_port;
+        none.head.msgh_id = XPC_REPLY;
+        none.magic = XPC_MAGIC;
+        none.version = 5;
+        none.type = 0xF000;
+        none.length = 4;
+        fill_trailer(&none.trailer);
+        ik_log("launchd: process %d publishes events, no subscribers\n", P->number);
+        launchd_reply(f, header.msgh_local_port, &none, sizeof none);
+        return true;
+    }
     if (!service_name(request, send_size, name, sizeof name)) return false;
     bool look_up = (uint32_t)header.msgh_id == XPC_LOOK_UP;
 
@@ -1083,10 +1147,8 @@ static bool launchd_answers(uint64_t message, size_t send_size) {
     reply.count = 1;
     memcpy(reply.key, "port", 5);
     reply.value_type = look_up ? 0xD000 : 0x15000; // mach send right, receive right
-    reply.trailer.msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
-    reply.trailer.msgh_trailer_size = sizeof reply.trailer;
-    reply.trailer.msgh_audit.val[5] = 1; // pid; user and group ids are 0
-    if (!copy_out(message, &reply, sizeof reply)) return false;
+    fill_trailer(&reply.trailer);
+    launchd_reply(f, header.msgh_local_port, &reply, sizeof reply);
     if (!look_up) ik_log("launchd: process %d checked in %s\n", P->number, name);
     return true;
 }
@@ -1190,12 +1252,11 @@ static void handle_syscall(ik_frame *f) {
             // The kernel cannot fault a lazy cache page in; do it first.
             for (int i = 0; i < 8; i++) cache_ensure(f->x[i], i ? 256 : 4096);
             // For mach_msg2 the send size is the upper half of the third argument.
-            if (num == -47 && (f->x[1] & 1) &&
-                ((f->x[4] >> 32) == XPC_CHECK_IN || (f->x[4] >> 32) == XPC_LOOK_UP) &&
-                launchd_answers(f->x[0], (size_t)(f->x[2] >> 32))) {
-                f->x[0] = 0;
+            if (num == -47 && kept_reply(f)) return;
+            uint32_t request_id = num == -47 && (f->x[1] & 1) ? (uint32_t)(f->x[4] >> 32) : 0;
+            if ((request_id == XPC_CHECK_IN || request_id == XPC_LOOK_UP || request_id == XPC_EVENT_LIST ||
+                 request_id == XPC_EVENT_POLL) && launchd_answers(f, request_id))
                 return;
-            }
             if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             uint64_t message = f->x[0];
@@ -1203,6 +1264,7 @@ static void handle_syscall(ik_frame *f) {
             bool dump = P->number == 1 && (xpc_id & 0xFFFFF000u) && num == -47; // DUMP
             static bool more; // DUMP
             if (dump) dump_message("sent", message, (size_t)(f->x[2] >> 32)); // DUMP
+            if (dump) ik_log("id 0x%x rcv size %u\n", xpc_id, (uint32_t)f->x[6]); // DUMP
             f->x[0] = ik_raw_trap(f->x, num);
             if (dump || more) dump_message("reply", message, 192); // DUMP
             more = f->x[0] == 0x10004004; // DUMP
