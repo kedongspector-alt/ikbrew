@@ -21,6 +21,7 @@ static int scripted_input(int32_t point[2]) {
 
 int main(int argc, char **argv) {
     static char log[8192];
+    setvbuf(stdout, NULL, _IOLBF, 0); // the guest may take us down
     // Informational: this Mac's dyld is not the phone's, so only print it.
     if (argc == 6) {
         static char big[1 << 20];

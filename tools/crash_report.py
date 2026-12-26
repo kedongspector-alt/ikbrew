@@ -31,7 +31,7 @@ libc = ctypes.CDLL(None)
 libc._dyld_get_shared_cache_range.restype = ctypes.c_void_p
 length = ctypes.c_size_t()
 host = libc._dyld_get_shared_cache_range(ctypes.byref(length))
-header = re.search(r"cache: .* at (0x[0-9a-f]+)", pathlib.Path("trace.txt").read_text(errors="replace"))
+header = re.search(r"cache at (0x[0-9a-f]+)", pathlib.Path("trace.txt").read_text(errors="replace"))
 guest = int(header.group(1), 16) if header else 0
 print("guest cache at", hex(guest))
 addresses = [state.get("pc", {}).get("value", 0), state.get("lr", {}).get("value", 0)]

@@ -1091,6 +1091,25 @@ static bool launchd_answers(uint64_t message, size_t send_size) {
     return true;
 }
 
+// DUMP begin
+static void dump_message(const char *label, uint64_t at, size_t size) {
+    uint8_t bytes[1024];
+    if (size > sizeof bytes) size = sizeof bytes;
+    if (!copy_in(bytes, at, size)) return;
+    ik_log("%s %zu bytes\n", label, size);
+    for (size_t i = 0; i < size; i += 16) {
+        char line[80];
+        size_t n = 0;
+        for (size_t j = i; j < i + 16 && j < size; j++)
+            n += (size_t)snprintf(line + n, sizeof line - n, "%02x%s", bytes[j], j % 4 == 3 ? " " : "");
+        n += (size_t)snprintf(line + n, sizeof line - n, "|");
+        for (size_t j = i; j < i + 16 && j < size; j++)
+            n += (size_t)snprintf(line + n, sizeof line - n, "%c", bytes[j] > 32 && bytes[j] < 127 ? bytes[j] : '.');
+        ik_log("  %03zx: %s\n", i, line);
+    }
+}
+// DUMP end
+
 static void handle_syscall(ik_frame *f);
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv_at);
 
@@ -1180,7 +1199,13 @@ static void handle_syscall(ik_frame *f) {
             if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             uint64_t message = f->x[0];
+            uint32_t xpc_id = num == -47 && (f->x[1] & 1) ? (uint32_t)(f->x[4] >> 32) : 0; // DUMP
+            bool dump = P->number == 1 && (xpc_id & 0xFFFFF000u) && num == -47; // DUMP
+            static bool more; // DUMP
+            if (dump) dump_message("sent", message, (size_t)(f->x[2] >> 32)); // DUMP
             f->x[0] = ik_raw_trap(f->x, num);
+            if (dump || more) dump_message("reply", message, 192); // DUMP
+            more = f->x[0] == 0x10004004; // DUMP
             if (num == -47 || num == -31) {
                 // A MIG reply carries its own result after the header.
                 struct { mach_msg_header_t head; uint32_t words[4]; } reply;
@@ -1541,6 +1566,7 @@ static bool process_load(process *p, const char *dyld_path) {
     p->stack_top = (uint64_t)p->stack + STACK_BYTES;
     ik_note_image("dyld", p->dyld.rx, p->dyld.size);
     ik_note_image("main", p->main.rx, p->main.size);
+    ik_log("main at %p\n", (void *)p->main.rx);
     ik_note_image("cache", cache_base(p->copy), cache_span());
     ik_log("process %d: %s, cache at %p\n", p->number, p->args[0], cache_base(p->copy));
     return true;
