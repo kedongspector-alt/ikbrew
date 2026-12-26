@@ -1666,6 +1666,15 @@ static void handle_syscall(ik_frame *f) {
     case 54: // ioctl: nothing here is a terminal, and launchd's sockets are pretend
         if (fd_path(a) && strcmp(fd_path(a), "socket") == 0) done(f, 0); else fail(f, ENOTTY);
         return;
+    case 428: { // audit_session_self: the port of the root login session (macOS)
+        mach_port_t port = MACH_PORT_NULL;
+        if (!P->first_process) break;
+        if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS ||
+            mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS)
+            fail(f, ENOMEM);
+        else done(f, port);
+        return;
+    }
     case 97: { // socket: launchd sets up the loopback network and listens for services
         if (!P->first_process) break;
         int fd = g_fd_count < MAX_FDS ? open("/dev/null", O_RDWR) : -1;
