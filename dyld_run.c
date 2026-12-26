@@ -20,6 +20,8 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/param.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -1396,7 +1398,26 @@ static void handle_syscall(ik_frame *f) {
             if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             uint64_t message = f->x[0];
+            uint64_t port_args[4] = { f->x[0], f->x[1], f->x[2], f->x[3] };
             f->x[0] = ik_raw_trap(f->x, num);
+            if (num == -24 && f->x[0] && P->first_process) {
+                // mach_port_construct(task, options, context, *name). Only the
+                // real launchd may make "service" ports; an ordinary one does.
+                uint8_t options[24], plain[24]; // flags, queue limit, details of the service
+                uint32_t flags;
+                if (copy_in(options, port_args[1], sizeof options)) {
+                    memcpy(&flags, options, sizeof flags);
+                    memcpy(plain, options, sizeof plain);
+                    uint32_t kept = flags & 0xBF; // guard, limits, rights: not filtering, service or reply kinds
+                    memcpy(plain, &kept, sizeof kept);
+                    memset(plain + 8, 0, sizeof plain - 8);
+                    copy_out(port_args[1], plain, sizeof plain);
+                    uint64_t args[8] = { port_args[0], port_args[1], port_args[2], port_args[3] };
+                    ik_log("  refused (0x%llx) with flags 0x%x, trying 0x%x\n", (unsigned long long)f->x[0], flags, kept);
+                    f->x[0] = ik_raw_trap(args, num);
+                    copy_out(port_args[1], options, sizeof options);
+                }
+            }
             if (P->first_process && (num == -47 || num == -31)) {
                 // task_info's audit token must agree with the pid and user we give.
                 struct { mach_msg_header_t head; uint32_t ndr[2], result, count, token[8]; } info;
@@ -1700,6 +1721,20 @@ static void handle_syscall(ik_frame *f) {
             done(f, 0);
         } else if (a == 2) done(f, 0);
         else fail(f, ESRCH); // look-ups: there are none
+        return;
+    }
+    case 345: case 346: { // statfs64(path, out), fstatfs64(fd, out)
+        struct statfs st;
+        const char *path = num == 345 ? guest_string(a) : fd_path(a), *real = NULL;
+        if (!P->first_process) break;
+        if (path) {
+            ik_log("  path: %s\n", path);
+            real = strcmp(path, "/") == 0 ? "/" : host_path(path);
+        }
+        if (!real) fail(f, num == 345 ? ENOENT : EBADF);
+        else if (statfs(real, &st)) fail(f, errno);
+        else if (!copy_out(b, &st, sizeof st)) fail(f, EFAULT);
+        else done(f, 0);
         return;
     }
     case 89: if (!P->first_process) break; done(f, MAX_FDS); return; // getdtablesize
