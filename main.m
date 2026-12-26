@@ -197,7 +197,14 @@ static BOOL running; // one guest run at a time; main thread only
     if (running) return;
     running = YES;
     int seconds = client ? 30 : strcmp(path, "/sbin/launchd") == 0 ? 20 : 10; // with a client it ends as soon as that does
-    self.output.text = [NSString stringWithFormat:@"running %@ for up to %d seconds...", name, seconds];
+    NSDate *start = [NSDate date];
+    int limit = seconds + (client ? 40 : 0); // a client waits for the service first
+    self.output.text = [NSString stringWithFormat:@"running %@...", name];
+    [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {
+        if (!running) { [timer invalidate]; return; }
+        self.output.text = [NSString stringWithFormat:@"running %@: %.0f s (up to about %d s)\nThe log appears here when it ends.",
+            name, -start.timeIntervalSinceNow, limit];
+    }];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         static char log[1 << 20];
         ik_run_service("/usr/lib/dyld", program.fileSystemRepresentation, path,

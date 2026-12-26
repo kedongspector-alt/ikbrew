@@ -461,7 +461,10 @@ static bool answered_locally(uint64_t message) {
             uint32_t port = 0, slot = 0;
             if (copy_in(&port, message + 28, sizeof port) && copy_in(&slot, message + 48, sizeof slot))
                 ik_log("  host special port %u: 0x%x\n", slot, port);
-            if (slot == 16 && !g_launchd_port) g_launchd_port = port; // HOST_LAUNCHCTL_PORT
+            if (slot == 22 && !g_launchd_port) { // the slot of launchd's system domain
+                g_launchd_port = port;
+                ik_log("  kept: launchd takes requests on 0x%x\n", port);
+            }
         }
         break;
     default: return false;
@@ -2442,7 +2445,7 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
         if (!bootstrap) bootstrap = g_launchd_port;
         p->bootstrap = bootstrap;
         p->number = g_process_count + 1;
-        if (!bootstrap) ik_log("  no bootstrap port was given\n");
+        if (!bootstrap) ik_log("  launchd has offered no port yet\n");
         else mach_port_mod_refs(mach_task_self(), bootstrap, MACH_PORT_RIGHT_SEND, 1);
         if (!process_load(p, g_dyld_path)) { free(p); return false; }
         g_processes[g_process_count++] = p;
