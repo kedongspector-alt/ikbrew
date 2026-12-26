@@ -1806,7 +1806,7 @@ static void handle_syscall(ik_frame *f) {
         const char *real = host_path(path);
         struct stat st;
         if (!real) fail(f, ENOENT);
-        else if (num == 33 && P->first_process) { if (access(real, (int)b & (R_OK | W_OK))) fail(f, errno); else done(f, 0); }
+        else if (num == 33 && P->sees_system) { if (access(real, (int)b & (R_OK | W_OK))) fail(f, errno); else done(f, 0); }
         else if (num == 33) done(f, 0);
         else guest_stat(f, stat(real, &st), &st, b);
         return;
@@ -2569,6 +2569,37 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc
     done(f, 0);
 }
 
+// Puts the program in an app folder of its own. Apple's frameworks ask which app
+// they run in, and some crash when there is none. Needs P and the data folder.
+#define APP_FOLDER "/data/Metal.app"
+static void make_app(process *p) {
+    static const char info[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "<key>CFBundleIdentifier</key><string>cafe.prism.metal</string>\n"
+        "<key>CFBundleExecutable</key><string>Metal</string>\n"
+        "<key>CFBundleName</key><string>Metal</string>\n"
+        "<key>CFBundlePackageType</key><string>APPL</string>\n"
+        "<key>CFBundleVersion</key><string>1</string>\n"
+        "</dict></plist>\n";
+    mkdir(host_path(APP_FOLDER), 0700);
+    int out = open(host_path(APP_FOLDER "/Info.plist"), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    bool ok = out >= 0 && write(out, info, sizeof info - 1) == (ssize_t)(sizeof info - 1);
+    if (out >= 0) close(out);
+    int in = open(p->main_path, O_RDONLY);
+    out = open(host_path(APP_FOLDER "/Metal"), O_WRONLY | O_CREAT | O_TRUNC, 0700);
+    static char part[1u << 16];
+    ssize_t n = 0;
+    while (in >= 0 && out >= 0 && (n = read(in, part, sizeof part)) > 0)
+        if (write(out, part, (size_t)n) != n) { n = -1; break; }
+    ok = ok && in >= 0 && out >= 0 && n == 0;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    if (ok) strlcpy(p->exec_path, APP_FOLDER "/Metal", sizeof p->exec_path);
+    ik_log("app folder: %s\n", ok ? p->exec_path : strerror(errno));
+}
+
 bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t log_size) {
     ik_begin_log(log, log_size);
     if (!ik_jit_ready()) {
@@ -2601,6 +2632,7 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     if (!process_load(&first, dyld_path)) { cache_close(); return false; }
     ik_fault_hook = on_guest_fault;
     mkdir(host_path("/data"), 0700);
+    if (first.sees_system) make_app(&first);
     process_run(&first);
 
     // Give children a moment to finish before their memory goes away.
