@@ -22,6 +22,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 
@@ -50,7 +51,7 @@ static void done(ik_frame *f, uint64_t value) { f->x[0] = value; f->nzcv &= ~IK_
 static void fail(ik_frame *f, int err)       { f->x[0] = (uint64_t)err; f->nzcv |= IK_CARRY; }
 
 #define GUEST_EXEC "/private/var/containers/hello"
-#define MAX_FDS    32
+#define MAX_FDS    256
 #define MAX_PROCS CACHE_COPIES
 #define MAX_ARGS  8
 
@@ -234,7 +235,7 @@ static const char *guest_string(uint64_t at) {
 static const char *name_of(int64_t num) {
     static const struct { int num; const char *name; } names[] = {
         { 1, "exit" }, { 7, "wait4" }, { 15, "chmod" }, { 16, "chown" }, { 30, "accept" }, { 37, "kill" },
-        { 38, "crossarch_trap" }, { 46, "sigaction" }, { 54, "ioctl" }, { 55, "reboot" }, { 97, "socket" },
+        { 38, "crossarch_trap" }, { 46, "sigaction" }, { 54, "ioctl" }, { 55, "reboot" }, { 97, "socket" }, { 12, "chdir" }, { 50, "setlogin" }, { 147, "setsid" }, { 322, "iopolicysys" },
         { 98, "connect" }, { 104, "bind" }, { 106, "listen" }, { 136, "mkdir" }, { 167, "mount" }, { 195, "setrlimit" },
         { 244, "posix_spawn" }, { 344, "getdirentries64" }, { 345, "statfs64" }, { 347, "getfsstat64" },
         { 440, "memorystatus_control" }, { 441, "guarded_open_np" }, { 446, "proc_rlimit_control" },
@@ -1443,7 +1444,21 @@ static void handle_syscall(ik_frame *f) {
         return;
     }
     case 6: case 399: case 442:
-        // Descriptors are closed when the run ends, so numbers are not reused.
+        // Small programs keep theirs until the run ends, so numbers are not
+        // reused. launchd opens far too many for that.
+        if (P->first_process && owns_fd(a)) {
+            for (int i = 0; i < g_fd_count; i++) {
+                if ((uint64_t)g_fds[i] != a) continue;
+                if (!P->fd_inherited[i]) close(g_fds[i]);
+                g_fd_count--;
+                g_fds[i] = g_fds[g_fd_count];
+                P->fd_inherited[i] = P->fd_inherited[g_fd_count];
+                memcpy(g_fd_paths[i], g_fd_paths[g_fd_count], sizeof g_fd_paths[0]);
+                break;
+            }
+            done(f, 0);
+            return;
+        }
         if (!owns_fd(a) && a > 2) fail(f, EBADF); else done(f, 0);
         return;
     case 3:   guest_read(f, a, b, c, -1); return;
@@ -1508,6 +1523,11 @@ static void handle_syscall(ik_frame *f) {
         static uint8_t info[4096];
         uint64_t size = f->x[5];
         if (P->first_process && (b == 1 || is_stand_in(b))) b = (uint64_t)getpid();
+        if (P->first_process && a != 2 && a != 0xF) { // limits and usage of a process
+            ik_log("  acknowledged\n");
+            done(f, 0);
+            return;
+        }
         if (a != 2 /* PIDINFO */ || b != (uint64_t)getpid() || size > sizeof info) {
             ik_log("  unimplemented\n");
             fail(f, ENOSYS);
@@ -1549,6 +1569,9 @@ static void handle_syscall(ik_frame *f) {
         if (result < 0) fail(f, errno); else done(f, (uint64_t)result);
         return;
     }
+    case 170: // csops_audittoken, with one more argument
+        if (!P->first_process) break;
+        // fall through
     case 169: { // csops(pid, operation, buffer, size): reading about ourselves
         static uint8_t blob[16384];
         uint64_t size = f->x[3];
@@ -1566,7 +1589,22 @@ static void handle_syscall(ik_frame *f) {
         else done(f, 0);
         return;
     }
-    case 54: fail(f, ENOTTY); return; // ioctl: nothing here is a terminal
+    case 54: // ioctl: nothing here is a terminal, and launchd's sockets are pretend
+        if (fd_path(a) && strcmp(fd_path(a), "socket") == 0) done(f, 0); else fail(f, ENOTTY);
+        return;
+    case 97: { // socket: launchd sets up the loopback network and listens for services
+        if (!P->first_process) break;
+        int fd = g_fd_count < MAX_FDS ? open("/dev/null", O_RDWR) : -1;
+        if (fd < 0) { fail(f, EMFILE); return; }
+        ik_log("  pretend socket %d\n", fd);
+        P->fd_inherited[g_fd_count] = false;
+        strlcpy(g_fd_paths[g_fd_count], "socket", sizeof g_fd_paths[0]);
+        g_fds[g_fd_count++] = fd;
+        done(f, (uint64_t)fd);
+        return;
+    }
+    case 98: if (!P->first_process) break; fail(f, ECONNREFUSED); return; // connect
+    case 147: if (!P->first_process) break; done(f, 1); return; // setsid: its session is its own number
     case 195: done(f, 0); return; // setrlimit: the limits are the app's
     case 199: { // lseek
         off_t at = owns_fd(a) ? lseek((int)a, (off_t)b, (int)c) : -1;
@@ -1606,7 +1644,11 @@ static void handle_syscall(ik_frame *f) {
     // What only process 1 asks for. There is one app underneath, so its memory
     // limits, coalitions (groups of processes) and personas (user identities)
     // are bookkeeping that Brew agrees to and does nothing with.
-    case 15: case 16: case 123: case 124: case 467: case 468: // chmod, chown and relatives
+    case 15: case 16: case 34: case 123: case 124: case 467: case 468: // chmod, chown, chflags and relatives
+    case 12: case 36: case 82: case 96: // chdir (paths are absolute), sync, setpgid, setpriority
+    case 50: case 80: case 23: case 181: case 182: case 183: // setlogin, setgroups, setuid, setgid, setegid, seteuid
+    case 104: case 105: case 106: // bind, setsockopt, listen
+    case 159: case 167: case 322: case 358: // unmount, mount, iopolicysys, setaudit_addr
     case 440: case 446: case 510: case 532: // memorystatus_control, proc_rlimit_control, coalition limits
         if (!P->first_process) break;
         ik_log("  acknowledged\n");
@@ -1648,6 +1690,18 @@ static void handle_syscall(ik_frame *f) {
             done(f, 0);
         } else if (a == 2) done(f, 0);
         else fail(f, ESRCH); // look-ups: there are none
+        return;
+    }
+    case 89: if (!P->first_process) break; done(f, MAX_FDS); return; // getdtablesize
+    case 116: { // gettimeofday(time, zone, *mach_time)
+        struct timeval now;
+        gettimeofday(&now, NULL);
+        if (a && !copy_out(a, &now, sizeof now)) fail(f, EFAULT); else done(f, 0);
+        return;
+    }
+    case 117: { // getrusage
+        static const struct rusage none;
+        if (b && !copy_out(b, &none, sizeof none)) fail(f, EFAULT); else done(f, 0);
         return;
     }
     case 194: { // getrlimit(resource, out)
