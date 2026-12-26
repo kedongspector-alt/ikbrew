@@ -30,13 +30,15 @@ jobs:
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation app.m -o app_mac.macho
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O1 -Wall \
             -framework Foundation -framework Metal metal.m -o metal.macho
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall \
+            -framework CoreFoundation prefs.m -o prefs.macho
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation -framework Metal \
             metal.m -o mac/metal.macho
       - name: Test the loader on this Mac
         timeout-minutes: 3
         run: |
           xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
-            ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host
+            ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -framework CoreFoundation -o test_host
           cp /usr/sbin/notifyd mac/notifyd
           ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho || { echo "--- dyld"; tail -700 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
       - name: Try this Mac's launchd
@@ -85,7 +87,7 @@ jobs:
         run: |
           mkdir -p Payload/Brew.app
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
-            -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics \
+            -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreFoundation \
             main.m ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
           cp Info.plist Payload/Brew.app/
           codesign -f -s - --entitlements Brew.entitlements Payload/Brew.app

@@ -31,6 +31,8 @@ workflows:
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation app.m -o app_mac.macho
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O1 -Wall \
             -framework Foundation -framework Metal metal.m -o metal.macho
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall \
+            -framework CoreFoundation prefs.m -o prefs.macho
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation -framework Metal \
             metal.m -o mac/metal.macho
       - name: Test the loader on this Mac
@@ -39,7 +41,7 @@ workflows:
           #!/bin/bash
           set -e
           xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
-            ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -o test_host
+            ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -framework CoreFoundation -o test_host
           cp /usr/sbin/notifyd mac/notifyd
           # The full log is an artifact; only the results are shown here.
           code=0
@@ -76,7 +78,7 @@ workflows:
           set -e
           mkdir -p Payload/Brew.app
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
-            -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics \
+            -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreFoundation \
             main.m ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
           cp Info.plist Payload/Brew.app/
           codesign -f -s - --entitlements Brew.entitlements Payload/Brew.app

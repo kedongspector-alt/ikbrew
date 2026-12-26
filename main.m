@@ -10,6 +10,7 @@ extern const uint8_t gfx_blob[], gfx_blob_end[];
 extern const uint8_t parent_blob[], parent_blob_end[], child_blob[], child_blob_end[];
 extern const uint8_t notify_blob[], notify_blob_end[];
 extern const uint8_t metal_blob[], metal_blob_end[];
+extern const uint8_t prefs_blob[], prefs_blob_end[];
 
 // Shared between the UI thread and the guest's thread.
 static UIImageView *gScreen;
@@ -146,7 +147,11 @@ static BOOL running; // one guest run at a time; main thread only
     [metal setTitle:@"Run Metal" forState:UIControlStateNormal];
     [metal addTarget:self action:@selector(runMetal) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, two, apple, notify, first, both, self.output]];
+    UIButton *settings = [UIButton buttonWithType:UIButtonTypeSystem];
+    [settings setTitle:@"Settings through cfprefsd" forState:UIControlStateNormal];
+    [settings addTarget:self action:@selector(runSettings) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, two, apple, notify, first, both, settings, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -195,6 +200,13 @@ static BOOL running; // one guest run at a time; main thread only
 
 - (void)runNotifyThroughLaunchd { [self runNotifyWith:@"launchd" at:"/sbin/launchd"]; }
 - (void)runNotify { [self runNotifyWith:@"notifyd" at:"/usr/sbin/notifyd"]; }
+
+- (void)runSettings {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *client = [docs stringByAppendingPathComponent:@"prefs.macho"];
+    [[NSData dataWithBytes:prefs_blob length:(NSUInteger)(prefs_blob_end - prefs_blob)] writeToFile:client atomically:YES];
+    [self runService:@"launchd" at:"/sbin/launchd" client:client];
+}
 
 - (void)runNotifyWith:(NSString *)service at:(const char *)path {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;

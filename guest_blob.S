@@ -56,3 +56,10 @@ _notify_blob_end:
 _metal_blob:
     .incbin "metal.macho"
 _metal_blob_end:
+
+.globl _prefs_blob
+.globl _prefs_blob_end
+.p2align 3
+_prefs_blob:
+    .incbin "prefs.macho"
+_prefs_blob_end:

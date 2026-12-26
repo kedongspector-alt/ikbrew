@@ -8,6 +8,7 @@
 #include "loader.h"
 #include "service.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -85,6 +86,7 @@ typedef struct process {
     // Set up by whoever launches the process.
     int number, argc;
     char args[MAX_ARGS][128];
+    char env[2][160];
     uint8_t *stack;
     void *tsd;
     int exit_code;
@@ -147,8 +149,8 @@ static pthread_cond_t g_exit_wake = PTHREAD_COND_INITIALIZER;
 // The only files the guest can reach, and the descriptors we opened for it.
 
 // /data is the one folder the guest may change. It is a real folder of ours.
-static bool is_var(const char *guest) { // launchd's /var, kept in /data/private
-    return P->first_process && !strstr(guest, "..") &&
+static bool is_var(const char *guest) { // the /var of launchd and its programs, kept in /data/private
+    return P->managed && !strstr(guest, "..") &&
            (strncmp(guest, "/var/", 5) == 0 || strncmp(guest, "/private/var/", 13) == 0 ||
             strncmp(guest, "/private//var/", 14) == 0); // as launchd writes one of them
 }
@@ -1819,7 +1821,7 @@ static void handle_syscall(ik_frame *f) {
     case 6: case 399: case 442:
         // Small programs keep theirs until the run ends, so numbers are not
         // reused. launchd opens far too many for that.
-        if (P->first_process && owns_fd(a)) {
+        if (P->managed && owns_fd(a)) {
             for (int i = 0; i < g_fd_count; i++) {
                 if ((uint64_t)g_fds[i] != a) continue;
                 if (!P->fd_inherited[i]) close(g_fds[i]);
@@ -1911,15 +1913,22 @@ static void handle_syscall(ik_frame *f) {
         // libdispatch's logging buffer setup crashes without PROC_PIDUNIQIDENTIFIERINFO.
         static uint8_t info[4096];
         uint64_t size = f->x[5];
-        if (P->first_process && is_stand_in(b) && a == 2 && c == 25) { // why it ended: nothing special
+        if (P->managed && is_stand_in(b) && a == 2 && c == 25) { // why it ended: nothing special
             static const uint8_t none[24];
             if (size < sizeof none || !copy_out(f->x[4], none, sizeof none)) fail(f, EFAULT);
             else done(f, sizeof none);
             return;
         }
         uint64_t asked = b;
+        if (P->managed && a == 2 && c == 11 && (b == 1 || is_stand_in(b))) { // where its program is
+            process *other = process_with(b);
+            const char *where = other ? other->exec_path : "/usr/libexec/xpcproxy";
+            size_t length = strlen(where);
+            if (size <= length || !copy_out(f->x[4], where, length + 1)) fail(f, EFAULT); else done(f, length);
+            return;
+        }
         if (P->managed && (b == 1 || is_stand_in(b))) b = (uint64_t)getpid();
-        if (P->first_process && a != 2 && a != 0xF) { // limits and usage of a process
+        if (P->managed && a != 2 && a != 0xF) { // limits and usage of a process
             ik_log("  acknowledged\n");
             done(f, 0);
             return;
@@ -2001,7 +2010,7 @@ static void handle_syscall(ik_frame *f) {
         }
         if (P->managed && (a == 1 || is_stand_in(a))) a = (uint64_t)getpid();
         bool reads = b == 0 || b == 5 || b == 7 || b == 11 || b == 14 || b == 16;
-        if (P->first_process && !reads) {
+        if (P->managed && !reads) {
             ik_log("  acknowledged\n");
             done(f, 0);
             return;
@@ -2023,7 +2032,7 @@ static void handle_syscall(ik_frame *f) {
         return;
     case 428: { // audit_session_self: the port of the root login session (macOS)
         mach_port_t port = MACH_PORT_NULL;
-        if (!P->first_process) break;
+        if (!P->managed) break;
         if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS ||
             mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS)
             fail(f, ENOMEM);
@@ -2031,7 +2040,7 @@ static void handle_syscall(ik_frame *f) {
         return;
     }
     case 97: { // socket: launchd sets up the loopback network and listens for services
-        if (!P->first_process) break;
+        if (!P->managed) break;
         int fd = g_fd_count < MAX_FDS ? open("/dev/null", O_RDWR) : -1;
         if (fd < 0) { fail(f, EMFILE); return; }
         ik_log("  pretend socket %d\n", fd);
@@ -2041,8 +2050,8 @@ static void handle_syscall(ik_frame *f) {
         done(f, (uint64_t)fd);
         return;
     }
-    case 98: if (!P->first_process) break; fail(f, ECONNREFUSED); return; // connect
-    case 147: if (!P->first_process) break; done(f, 1); return; // setsid: its session is its own number
+    case 98: if (!P->managed) break; fail(f, ECONNREFUSED); return; // connect
+    case 147: if (!P->managed) break; done(f, 1); return; // setsid: its session is its own number
     case 195: done(f, 0); return; // setrlimit: the limits are the app's
     case 199: { // lseek
         off_t at = owns_fd(a) ? lseek((int)a, (off_t)b, (int)c) : -1;
@@ -2089,22 +2098,22 @@ static void handle_syscall(ik_frame *f) {
     case 552: // record_system_event
     case 159: case 167: case 322: case 358: // unmount, mount, iopolicysys, setaudit_addr
     case 440: case 446: case 510: case 532: // memorystatus_control, proc_rlimit_control, coalition limits
-        if (!P->first_process) break;
+        if (!P->managed) break;
         ik_log("  acknowledged\n");
         done(f, 0);
         return;
     case 37: // kill: only stand-ins, which have ended
-        if (!P->first_process) break;
+        if (!P->managed) break;
         ik_log("  signal %llu for %lld ignored\n", (unsigned long long)b, (long long)(int)a);
         if (is_stand_in(a) && g_stand_in_state[a - STAND_IN_FIRST] == RUNNING && (b == 9 || b == 15))
             tell_launchd((int)a, (int)b); // ended by that signal
         if (is_stand_in(a)) done(f, 0); else fail(f, ESRCH);
         return;
-    case 60: if (!P->first_process) break; done(f, 022); return; // umask
-    case 39: if (!P->first_process) break; done(f, 0); return;   // getppid
+    case 60: if (!P->managed) break; done(f, 022); return; // umask
+    case 39: if (!P->managed) break; done(f, P->first_process ? 0 : 1); return;   // getppid
     case 458: { // coalition(operation, *id, flags): 1 creates
         static uint64_t next = 100;
-        if (!P->first_process) break;
+        if (!P->managed) break;
         ik_log("  coalition operation %llu\n", (unsigned long long)a);
         if (a == 1) { next++; if (!copy_out(b, &next, sizeof next)) { fail(f, EFAULT); return; } }
         done(f, 0);
@@ -2113,7 +2122,7 @@ static void handle_syscall(ik_frame *f) {
     case 459: { // coalition_info(flavor, *id, buffer, *size): 1 is resource usage
         uint64_t size = 0;
         static const uint8_t zero[2048];
-        if (!P->first_process) break;
+        if (!P->managed) break;
         ik_log("  coalition info %llu\n", (unsigned long long)a);
         if (a == 1 && copy_in(&size, f->x[3], sizeof size) && size <= sizeof zero) copy_out(c, zero, (size_t)size);
         done(f, 0);
@@ -2121,7 +2130,7 @@ static void handle_syscall(ik_frame *f) {
     }
     case 494: { // persona(operation, flags, info, *id, *count, path)
         static uint32_t next = 1000;
-        if (!P->first_process) break;
+        if (!P->managed) break;
         uint32_t info[4] = { 0 }; // version, id, type, group
         copy_in(info, c, sizeof info);
         ik_log("  persona operation %llu, id %u type %u\n", (unsigned long long)a, info[1], info[2]);
@@ -2168,7 +2177,7 @@ static void handle_syscall(ik_frame *f) {
         else done(f, 0);
         return;
     }
-    case 89: if (!P->first_process) break; done(f, MAX_FDS); return; // getdtablesize
+    case 89: if (!P->managed) break; done(f, MAX_FDS); return; // getdtablesize
     case 116: { // gettimeofday(time, zone, *mach_time)
         struct timeval now;
         gettimeofday(&now, NULL);
@@ -2235,7 +2244,7 @@ static void handle_syscall(ik_frame *f) {
         return;
     }
     case 465: case 488: // renameat, renameatx_np(from folder, from, to folder, to, flags): full paths only
-        if (!P->first_process) break;
+        if (!P->managed) break;
         a = b;
         b = f->x[3];
         // fall through
@@ -2371,7 +2380,12 @@ static uint8_t *dyld_stack(uint8_t *stack) {
         at += strlcpy(at, P->args[i], (size_t)(end - at)) + 1;
     }
     sp[n++] = 0;
-    sp[n++] = 0; // empty envp
+    for (int i = 0; i < 2; i++) {
+        if (!P->env[i][0]) continue;
+        sp[n++] = (uint64_t)at;
+        at += strlcpy(at, P->env[i], (size_t)(end - at)) + 1;
+    }
+    sp[n++] = 0;
     for (int i = 0; i < 7; i++) {
         sp[n++] = (uint64_t)at;
         at += strlcpy(at, text[i], (size_t)(end - at)) + 1;
@@ -2486,47 +2500,77 @@ static void load_service_list(uint64_t desc_at) {
     ik_log("  service list: %lld of %lld bytes read in (map %d)\n", (long long)got, (long long)st.st_size, kr);
 }
 
-// Services that really run: their file is in Brew's folder under this name.
-static const struct { const char *label, *path, *file; } k_services[] = {
-    { "com.apple.notifyd", "/usr/sbin/notifyd", "notifyd" },
-};
+static void copy_text(CFTypeRef value, char *to, size_t room) {
+    if (!value || CFGetTypeID(value) != CFStringGetTypeID() ||
+        !CFStringGetCString(value, to, (CFIndex)room, kCFStringEncodingUTF8)) to[0] = 0;
+}
+
+// Fills in the program and arguments of a service from iOS's own description of
+// it, the file launchd's list was made from.
+static bool describe_service(const char *label, process *p) {
+    char path[256];
+    snprintf(path, sizeof path, "/System/Library/LaunchDaemons/%s.plist", label);
+    static uint8_t bytes[1u << 16];
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, bytes, sizeof bytes);
+    if (fd >= 0) close(fd);
+    if (n <= 0 || n == (ssize_t)sizeof bytes) return false;
+    CFDataRef data = CFDataCreate(NULL, bytes, n);
+    CFPropertyListRef plist = data ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
+    if (plist && CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
+        CFArrayRef list = CFDictionaryGetValue(plist, CFSTR("ProgramArguments"));
+        copy_text(CFDictionaryGetValue(plist, CFSTR("Program")), p->exec_path, sizeof p->exec_path);
+        if (list && CFGetTypeID(list) == CFArrayGetTypeID())
+            for (CFIndex i = 0; i < CFArrayGetCount(list) && p->argc < MAX_ARGS; i++)
+                copy_text(CFArrayGetValueAtIndex(list, i), p->args[p->argc++], sizeof p->args[0]);
+        if (!p->exec_path[0]) strlcpy(p->exec_path, p->args[0], sizeof p->exec_path);
+        if (!p->argc) strlcpy(p->args[p->argc++], p->exec_path, sizeof p->args[0]);
+    }
+    if (plist) CFRelease(plist);
+    if (data) CFRelease(data);
+    return p->exec_path[0] == '/';
+}
+
+// The same for the two we know, should iOS not let the app read those files.
+static bool known_service(const char *label, process *p) {
+    bool settings = strncmp(label, "com.apple.cfprefsd.", 19) == 0;
+    if (!settings && strcmp(label, "com.apple.notifyd") != 0) return false;
+    strlcpy(p->exec_path, settings ? "/usr/sbin/cfprefsd" : "/usr/sbin/notifyd", sizeof p->exec_path);
+    strlcpy(p->args[0], p->exec_path, sizeof p->args[0]);
+    if (settings) strlcpy(p->args[1], strstr(label, "agent") ? "agent" : "daemon", sizeof p->args[1]);
+    p->argc = settings ? 2 : 1;
+    return true;
+}
 
 // launchd starts every service through xpcproxy, which becomes the service.
-// Brew does xpcproxy's part and starts it directly. False if it cannot.
+// Brew does xpcproxy's part and starts it directly, if its file is in Brew's
+// folder. False if it is not there or does not start.
 static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
-    for (size_t i = 0; i < sizeof k_services / sizeof k_services[0]; i++) {
-        if (strcmp(label, k_services[i].label) != 0 || g_process_count == MAX_PROCS) continue;
-        process *p = calloc(1, sizeof *p);
-        if (!p) return false;
-        strlcpy(p->main_path, g_main_path, sizeof p->main_path);
-        char *slash = strrchr(p->main_path, '/');
-        size_t stem = slash ? (size_t)(slash + 1 - p->main_path) : 0;
-        strlcpy(p->main_path + stem, k_services[i].file, sizeof p->main_path - stem);
-        if (access(p->main_path, R_OK) != 0) {
-            ik_log("  %s is not in Brew's folder\n", k_services[i].file);
-            free(p);
-            return false;
-        }
-        strlcpy(p->exec_path, k_services[i].path, sizeof p->exec_path);
-        strlcpy(p->args[0], k_services[i].path, sizeof p->args[0]);
-        p->argc = 1;
-        p->managed = true;
-        p->pid = pid;
-        // xpcproxy would ask launchd for this port; launchd offers it to the system.
-        if (!bootstrap) bootstrap = g_launchd_port;
-        p->bootstrap = bootstrap;
-        p->number = g_process_count + 1;
-        if (!bootstrap) ik_log("  launchd has offered no port yet\n");
-        else mach_port_mod_refs(mach_task_self(), bootstrap, MACH_PORT_RIGHT_SEND, 1);
-        if (!process_load(p, g_dyld_path)) { free(p); return false; }
-        g_processes[g_process_count++] = p;
-        pthread_t host;
-        if (pthread_create(&host, NULL, child_main, p)) return false;
-        pthread_detach(host);
-        ik_log("  started for real: %s as %d\n", k_services[i].path, pid);
-        return true;
-    }
-    return false;
+    if (g_process_count == MAX_PROCS) return false;
+    process *p = calloc(1, sizeof *p);
+    if (!p) return false;
+    strlcpy(p->main_path, g_main_path, sizeof p->main_path);
+    char *slash = strrchr(p->main_path, '/');
+    size_t stem = slash ? (size_t)(slash + 1 - p->main_path) : 0;
+    const char *base = describe_service(label, p) || known_service(label, p) ? strrchr(p->exec_path, '/') + 1 : NULL;
+    if (base) strlcpy(p->main_path + stem, base, sizeof p->main_path - stem);
+    if (!base || access(p->main_path, R_OK) != 0) { free(p); return false; }
+    snprintf(p->env[0], sizeof p->env[0], "XPC_SERVICE_NAME=%s", label);
+    p->managed = p->sees_system = true;
+    p->pid = pid;
+    // xpcproxy would ask launchd for this port; launchd offers it to the system.
+    if (!bootstrap) bootstrap = g_launchd_port;
+    p->bootstrap = bootstrap;
+    p->number = g_process_count + 1;
+    if (!bootstrap) ik_log("  launchd has offered no port yet\n");
+    else mach_port_mod_refs(mach_task_self(), bootstrap, MACH_PORT_RIGHT_SEND, 1);
+    if (!process_load(p, g_dyld_path)) { free(p); return false; }
+    g_processes[g_process_count++] = p;
+    pthread_t host;
+    if (pthread_create(&host, NULL, child_main, p)) return false;
+    pthread_detach(host);
+    ik_log("  started for real: %s as %d\n", p->exec_path, pid);
+    return true;
 }
 
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc_at, uint64_t argv_at) {
@@ -2559,11 +2603,8 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc
             uint64_t arg = 0;
             if (copy_in(&arg, argv_at + 8, sizeof arg) && arg) strlcpy(label, guest_string(arg), sizeof label);
             strlcpy(name, label, 64);
-            bool wanted = false;
-            for (size_t i = 0; i < sizeof k_services / sizeof k_services[0]; i++)
-                wanted |= strcmp(label, k_services[i].label) == 0;
             g_stand_in_state[slot] = REAL;
-            if (!wanted || !start_service(label, pid, spawn_port(desc_at, PORT_SPECIAL, TASK_BOOTSTRAP_PORT))) {
+            if (!start_service(label, pid, spawn_port(desc_at, PORT_SPECIAL, TASK_BOOTSTRAP_PORT))) {
                 g_stand_in_state[slot] = RUNNING;
                 ik_log("  not run: stand-in %d counts as running\n", pid);
             }
@@ -2743,7 +2784,11 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
         static const char *const folders[] = { "/private", "/private/var", "/private/var/tmp", "/private/var/run",
                                                "/private/var/db", "/private/var/db/launchd.db",
                                                "/private/var/db/com.apple.xpc.launchd", "/private/var/log",
-                                               "/private/var/log/com.apple.xpc.launchd", "/private/var/mobile", "/private/var/mobile/tmp" };
+                                               "/private/var/log/com.apple.xpc.launchd", "/private/var/mobile", "/private/var/mobile/tmp",
+                                               "/private/var/mobile/Library", "/private/var/mobile/Library/Preferences",
+                                               "/private/var/root", "/private/var/root/Library",
+                                               "/private/var/root/Library/Preferences", "/private/var/preferences",
+                                               "/private/var/Managed Preferences", "/private/var/Managed Preferences/mobile" };
         for (size_t i = 0; i < sizeof folders / sizeof folders[0]; i++) {
             char folder[64];
             snprintf(folder, sizeof folder, "/data%s", folders[i]);
@@ -2757,47 +2802,61 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     if (pthread_create(&host, &attr, child_main, &service)) return false;
     pthread_detach(host);
 
-    static process client;
+    // The settings test is two programs: one stores, the next one reads.
+    const char *client_name = client_path ? strrchr(client_path, '/') : NULL;
+    int rounds = client_name && strcmp(client_name, "/prefs.macho") == 0 ? 2 : 1;
+    static process clients[2];
+    process *client = &clients[0];
+    bool started = false;
     if (client_path) {
         // The real launchd has a whole start-up to get through first.
         for (int i = 0; i < (service.managed ? 400 : 100) && !g_service_count && !g_checked_in && !service.finished; i++)
             usleep(100000);
-        if (!g_service_count && !g_checked_in) ik_log("the service never checked in; its client was not started\n");
-        else {
-            if (service.managed) { // one more program under launchd, though launchd did not start it
-                process *neighbour = g_processes[g_process_count - 1];
-                pthread_mutex_lock(&g_syscall_lock);
-                strlcpy(g_stand_in_names[g_stand_ins], "cafe.prism.notify", 64);
-                g_stand_in_state[g_stand_ins] = REAL;
-                client.pid = STAND_IN_FIRST + g_stand_ins++;
-                pthread_mutex_unlock(&g_syscall_lock);
-                client.managed = true;
-                client.bootstrap = neighbour->bootstrap;
-            }
-            client.number = g_process_count + 1;
-            client.argc = 1;
-            strlcpy(client.args[0], GUEST_EXEC, sizeof client.args[0]);
-            strlcpy(client.exec_path, GUEST_EXEC, sizeof client.exec_path);
-            strlcpy(client.main_path, client_path, sizeof client.main_path);
+        started = g_service_count || g_checked_in;
+        if (!started) ik_log("the service never checked in; its client was not started\n");
+    }
+    for (int round = 0; started && round < rounds; round++) {
+        if (round && (!client->finished || client->exit_code)) break;
+        client = &clients[round];
+        if (service.managed) { // one more program under launchd, though launchd did not start it
             pthread_mutex_lock(&g_syscall_lock);
-            bool loaded = process_load(&client, dyld_path);
-            if (loaded) g_processes[g_process_count++] = &client;
+            strlcpy(g_stand_in_names[g_stand_ins], "cafe.prism.client", 64);
+            g_stand_in_state[g_stand_ins] = REAL;
+            client->pid = STAND_IN_FIRST + g_stand_ins++;
             pthread_mutex_unlock(&g_syscall_lock);
-            if (!loaded || pthread_create(&host, &attr, child_main, &client)) return false;
-            pthread_detach(host);
+            client->managed = client->sees_system = true;
+            client->bootstrap = g_launchd_port;
         }
+        strlcpy(client->args[client->argc++], GUEST_EXEC, sizeof client->args[0]);
+        if (round) strlcpy(client->args[client->argc++], "read", sizeof client->args[0]);
+        strlcpy(client->exec_path, GUEST_EXEC, sizeof client->exec_path);
+        strlcpy(client->main_path, client_path, sizeof client->main_path);
+        pthread_mutex_lock(&g_syscall_lock);
+        client->number = g_process_count + 1;
+        bool loaded = g_process_count < MAX_PROCS && process_load(client, dyld_path);
+        if (loaded) g_processes[g_process_count++] = client;
+        pthread_mutex_unlock(&g_syscall_lock);
+        if (!loaded || pthread_create(&host, &attr, child_main, client)) return false;
+        pthread_detach(host);
+        for (int i = 0; i < seconds * 10 && !service.finished && !client->finished; i++) usleep(100000);
     }
     pthread_attr_destroy(&attr);
-    for (int i = 0; i < seconds * 10 && !service.finished && !client.finished; i++) usleep(100000);
+    if (!client_path) for (int i = 0; i < seconds * 10 && !service.finished; i++) usleep(100000);
     if (service.finished) ik_log("%s exited with code %d", exec_path, service.exit_code);
     else ik_log("%s is still running after %d s", exec_path, seconds);
     ik_log(", %d calls (+%d routine)\n", g_calls, g_quiet);
     cache_report(service.copy);
     if (client_path) {
-        if (client.finished) ik_log("client exited with code %d: %s\n", client.exit_code,
-                                    client.exit_code ? "FAIL" : "PASS");
+        bool passed = client == &clients[rounds - 1] && client->finished && client->exit_code == 0;
+        if (rounds == 2) { // without the service, the frameworks quietly read and write files themselves
+            bool served = false;
+            for (int i = 0; i < g_process_count; i++) served |= strstr(g_processes[i]->exec_path, "/cfprefsd") != NULL;
+            ik_log("cfprefsd ran: %s\n", served ? "yes" : "no");
+            passed = passed && served;
+        }
+        if (client->finished) ik_log("client exited with code %d: %s\n", client->exit_code, passed ? "PASS" : "FAIL");
         else ik_log("client did not finish: FAIL\n");
-        return client.finished && client.exit_code == 0;
+        return passed;
     }
     return !service.finished || service.exit_code == 0;
 }
