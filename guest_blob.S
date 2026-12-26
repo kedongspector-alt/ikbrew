@@ -49,3 +49,10 @@ _child_blob_end:
 _notify_blob:
     .incbin "notify.macho"
 _notify_blob_end:
+
+.globl _metal_blob
+.globl _metal_blob_end
+.p2align 3
+_metal_blob:
+    .incbin "metal.macho"
+_metal_blob_end:

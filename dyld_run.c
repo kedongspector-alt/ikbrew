@@ -91,6 +91,7 @@ typedef struct process {
     bool finished, exit_called;
     bool first_process; // launchd: process 1, running as root
     bool managed;       // lives under the real launchd (which is itself included)
+    bool sees_system;   // may read iOS's own files, as far as the app's sandbox does
     int pid;            // its number there
     mach_port_t bootstrap; // the port it finds launchd by
 } process;
@@ -180,9 +181,9 @@ static const char *host_path(const char *guest) {
     // The console is a sink too; writes are logged whatever the descriptor.
     if (strcmp(guest, "/dev/null") == 0 || strcmp(guest, "/dev/console") == 0) return "/dev/null";
     if (strcmp(guest, P->exec_path) == 0) return g_main_path;
-    // launchd reads its configuration. These are iOS's own files, opened only
-    // for reading and only as far as the app's sandbox allows.
-    if (P->first_process && !strstr(guest, "..") &&
+    // launchd reads its configuration, Metal its driver. These are iOS's own files,
+    // opened only for reading and only as far as the app's sandbox allows.
+    if (P->sees_system && !strstr(guest, "..") &&
         (strncmp(guest, "/System/Library/", 16) == 0 || strncmp(guest, "/etc/", 5) == 0 ||
          strncmp(guest, "/private/etc/", 13) == 0 || strncmp(guest, "/usr/share/", 11) == 0))
         return guest;
@@ -389,7 +390,8 @@ static bool routine(ik_frame *f) {
         const char *path = guest_string(f->x[0]);
         if ((strncmp(path, "/System/", 8) != 0 && strncmp(path, "/usr/", 5) != 0) ||
             strcmp(path, P->exec_path) == 0 ||
-            (P->first_process && !strstr(path, ".dylib") && !strstr(path, ".framework")))
+            (P->first_process && !strstr(path, ".dylib") && !strstr(path, ".framework")) ||
+            (P->sees_system && !P->first_process && !ik_in_dyld(f->lr)))
             return false;
         fail(f, ENOENT);
     } else {
@@ -410,6 +412,7 @@ static bool passes_to_kernel(int64_t num) {
     switch (num) {
     case -16: case -18: case -19: case -20: case -21: case -22: case -23: case -24: case -25:
     case -26: case -27: case -28: case -29: case -31: case -33: case -34: case -35: case -36:
+    case -100: // iokit_user_client_trap: how the GPU driver talks to its hardware half
     case -37: case -38: case -40: case -41: case -42: case -43: case -47: case -50: case -59: case -60:
     case -61: case -70: case -72: case -76: case -77: case -89: case -90: case -91: case -92: case -93: case -94:
         return true;
@@ -1292,7 +1295,9 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
 static ik_display g_display;
 static uint32_t g_screen[IK_SCREEN_W * IK_SCREEN_H];
 
-void ik_set_display(const ik_display *display) { g_display = *display; }
+static bool g_display_fresh;
+
+void ik_set_display(const ik_display *display) { g_display = *display; g_display_fresh = true; }
 
 // Frequent and self contained, so they bypass the log, the lock and the limit.
 static bool display_syscall(ik_frame *f, int64_t num) {
@@ -1302,6 +1307,9 @@ static bool display_syscall(ik_frame *f, int64_t num) {
         const int32_t size[2] = { IK_SCREEN_W, IK_SCREEN_H };
         done(f, copy_out(f->x[0], size, sizeof size) ? (uint64_t)g_screen : 0);
     } else if (num == IK_CALL_PRESENT) {
+        static int frames;
+        if (g_display_fresh) { frames = 0; g_display_fresh = false; }
+        if (++frames == 5) { ik_log("drawing goes on; not logged from here\n"); ik_mute_log(true); }
         g_display.present(g_screen, IK_SCREEN_W, IK_SCREEN_H);
         usleep(16000);
         done(f, 0);
@@ -1579,7 +1587,7 @@ static void dyld_syscall(ik_frame *f) {
 
 static void handle_syscall(ik_frame *f) {
     if (routine(f)) return;
-    if (++g_calls > MAX_CALLS) {
+    if (++g_calls > (P->sees_system && !P->first_process ? 100 * MAX_CALLS : MAX_CALLS)) {
         ik_log("stopping: %d calls made\n", MAX_CALLS);
         ik_exit_guest(-2);
     }
@@ -2089,10 +2097,31 @@ static void handle_syscall(ik_frame *f) {
         else fail(f, ESRCH); // look-ups: there are none
         return;
     }
+    case 220: case 228: case 461: { // getattrlist(path, ...), fgetattrlist(fd, ...), getattrlistbulk(fd, ...)
+        // (what, list, buffer, size, options): details of files, for those that may see them
+        static uint8_t details[32768];
+        uint8_t list[24]; // struct attrlist
+        size_t size = f->x[3] < sizeof details ? (size_t)f->x[3] : sizeof details;
+        if (!P->sees_system) break;
+        if (!copy_in(list, b, sizeof list)) { fail(f, EFAULT); return; }
+        const char *path = num == 220 ? guest_string(a) : fd_path(a), *real = NULL;
+        ik_log("  path: %s\n", path ? path : "?");
+        if (num == 220 && !(real = host_path(path))) { fail(f, ENOENT); return; }
+        if (num != 220 && !owns_fd(a)) { fail(f, EBADF); return; }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        int result = num == 220 ? (int)syscall(220, real, list, details, size, f->x[4])
+                                : (int)syscall((int)num, (int)a, list, details, size, f->x[4]);
+#pragma clang diagnostic pop
+        if (result < 0) fail(f, errno);
+        else if (size && !copy_out(c, details, size)) fail(f, EFAULT);
+        else done(f, (uint64_t)result);
+        return;
+    }
     case 345: case 346: { // statfs64(path, out), fstatfs64(fd, out)
         struct statfs st;
         const char *path = num == 345 ? guest_string(a) : fd_path(a), *real = NULL;
-        if (!P->first_process) break;
+        if (!P->sees_system) break;
         if (path) {
             ik_log("  path: %s\n", path);
             real = strcmp(path, "/") == 0 ? "/" : host_path(path);
@@ -2331,6 +2360,7 @@ static bool process_load(process *p, const char *dyld_path) {
 }
 
 static void process_ended(process *p, int code) {
+    ik_mute_log(false);
     ik_log("process %d ended with code %d\n", p->number, code);
     pthread_mutex_lock(&g_exit_lock);
     p->exit_code = code;
@@ -2558,6 +2588,8 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     strlcpy(first.args[0], GUEST_EXEC, sizeof first.args[0]);
     strlcpy(first.exec_path, GUEST_EXEC, sizeof first.exec_path);
     strlcpy(first.main_path, main_path, sizeof first.main_path);
+    const char *program = strrchr(main_path, '/');
+    first.sees_system = program && strcmp(program, "/metal.macho") == 0;
     strlcpy(g_dyld_path, dyld_path, sizeof g_dyld_path);
     g_processes[0] = &first;
     g_process_count = 1;
@@ -2622,6 +2654,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     strlcpy(service.args[0], exec_path, sizeof service.args[0]);
     strlcpy(service.exec_path, exec_path, sizeof service.exec_path);
     service.first_process = service.managed = strcmp(exec_path, "/sbin/launchd") == 0;
+    service.sees_system = service.first_process;
     service.pid = 1;
     strlcpy(service.main_path, main_path, sizeof service.main_path);
     strlcpy(g_dyld_path, dyld_path, sizeof g_dyld_path);

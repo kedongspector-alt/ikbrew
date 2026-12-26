@@ -9,6 +9,7 @@ extern const uint8_t app_blob[], app_blob_end[];
 extern const uint8_t gfx_blob[], gfx_blob_end[];
 extern const uint8_t parent_blob[], parent_blob_end[], child_blob[], child_blob_end[];
 extern const uint8_t notify_blob[], notify_blob_end[];
+extern const uint8_t metal_blob[], metal_blob_end[];
 
 // Shared between the UI thread and the guest's thread.
 static UIImageView *gScreen;
@@ -141,7 +142,11 @@ static BOOL running; // one guest run at a time; main thread only
     [both setTitle:@"Notify through launchd" forState:UIControlStateNormal];
     [both addTarget:self action:@selector(runNotifyThroughLaunchd) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, two, apple, notify, first, both, self.output]];
+    UIButton *metal = [UIButton buttonWithType:UIButtonTypeSystem];
+    [metal setTitle:@"Run Metal" forState:UIControlStateNormal];
+    [metal addTarget:self action:@selector(runMetal) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, two, apple, notify, first, both, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -161,6 +166,15 @@ static BOOL running; // one guest run at a time; main thread only
 }
 
 - (void)runGraphics {
+    [self draw:gfx_blob length:(NSUInteger)(gfx_blob_end - gfx_blob) name:@"gfx.macho"];
+}
+
+- (void)runMetal {
+    [self draw:metal_blob length:(NSUInteger)(metal_blob_end - metal_blob) name:@"metal.macho"];
+}
+
+- (void)draw:(const uint8_t *)blob length:(NSUInteger)length name:(NSString *)name {
+    if (running) return;
     if (!ik_jit_ready()) {
         self.output.text = @"JIT: off (enable with StikDebug)";
         return;
@@ -172,7 +186,7 @@ static BOOL running; // one guest run at a time; main thread only
     ScreenController *screen = [ScreenController new];
     screen.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:screen animated:YES completion:^{
-        [self runProgram:gfx_blob length:(NSUInteger)(gfx_blob_end - gfx_blob) name:@"gfx.macho"];
+        [self runProgram:blob length:length name:name];
     }];
 }
 
@@ -248,6 +262,9 @@ static BOOL running; // one guest run at a time; main thread only
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         static char log[1 << 20];
         ik_run_dyld(dyld.fileSystemRepresentation, program.fileSystemRepresentation, log, sizeof log);
+        dispatch_async(dispatch_get_main_queue(), ^{ // nothing left to watch
+            if (self.presentedViewController) [self dismissViewControllerAnimated:YES completion:nil];
+        });
         NSString *text = [NSString stringWithUTF8String:log] ?: @"log is not text, see trace.txt";
         dispatch_async(dispatch_get_main_queue(), ^{
             self.output.text = text;

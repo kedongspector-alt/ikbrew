@@ -28,6 +28,10 @@ jobs:
           done
           # The Mac test needs a Mac build: framework paths differ.
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation app.m -o app_mac.macho
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O1 -Wall \
+            -framework Foundation -framework Metal metal.m -o metal.macho
+          xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation -framework Metal \
+            metal.m -o mac/metal.macho
       - name: Test the loader on this Mac
         timeout-minutes: 3
         run: |
@@ -62,6 +66,20 @@ jobs:
         with:
           name: through-launchd
           path: through.txt
+          if-no-files-found: ignore
+      - name: Draw with this Mac's GPU
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          rm -f trace.txt
+          ./test_host metal mac/metal.macho > metal.log 2>&1 && echo "metal: PASS" || { echo "metal: FAILED"; sleep 6; python3 tools/crash_report.py || true; }
+          grep -E 'metal: |frames|FAULT|is cache|from cache|ended with' trace.txt metal.log | sort -u | head -60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metal
+          path: trace.txt
           if-no-files-found: ignore
       - name: Compile
         run: |

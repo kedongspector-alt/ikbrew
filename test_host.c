@@ -23,6 +23,16 @@ static int scripted_input(int32_t point[2]) {
 
 int main(int argc, char **argv) {
     static char log[8192];
+    if (argc == 3 && strcmp(argv[1], "metal") == 0) {
+        static char big[1 << 20];
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        ik_set_display(&(ik_display){ count_frame, scripted_input });
+        ik_set_trace_path("trace.txt");
+        bool drew = ik_run_dyld("/usr/lib/dyld", argv[2], big, sizeof big);
+        printf("--- metal\n%s\nmetal frames %d, drawn pixels %d\n", big, g_frames, g_lit);
+        fflush(stdout);
+        _exit(drew ? 0 : 1);
+    }
     if (argc >= 3 && strcmp(argv[1], "launchd") == 0) { // on its own: it cannot be torn down
         static char big[1 << 20];
         setvbuf(stdout, NULL, _IOLBF, 0);

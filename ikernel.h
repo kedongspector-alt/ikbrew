@@ -12,6 +12,9 @@ bool ik_large_addresses(void);
 // Every log line is also appended to this file, so it survives a crash.
 void ik_set_trace_path(const char *path);
 
+// While muted, ik_log does nothing: a program drawing frames would fill the disk.
+void ik_mute_log(bool muted);
+
 // Appends to the current run's log.
 void ik_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 

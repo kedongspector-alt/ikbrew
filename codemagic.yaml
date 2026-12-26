@@ -29,6 +29,10 @@ workflows:
           done
           # The Mac test needs a Mac build: framework paths differ.
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation app.m -o app_mac.macho
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O1 -Wall \
+            -framework Foundation -framework Metal metal.m -o metal.macho
+          xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation -framework Metal \
+            metal.m -o mac/metal.macho
       - name: Test the loader on this Mac
         ignore_failure: true # notifyd's malloc aborts here; Brew.ipa is still wanted
         script: |

@@ -61,8 +61,12 @@ void ik_set_trace_path(const char *path) {
     snprintf(g_trace_path, sizeof g_trace_path, "%s", path);
 }
 
+static volatile bool g_muted;
+void ik_mute_log(bool muted) { g_muted = muted; }
+
 void ik_log(const char *fmt, ...) {
     char line[1024];
+    if (g_muted) return;
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(line, sizeof line, fmt, ap);
@@ -148,6 +152,7 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
     uint64_t lr = uc->uc_mcontext->__ss.__lr;
+    g_muted = false;
     ik_log("FAULT sig %d addr %p pc 0x%llx lr 0x%llx\n", sig, info->si_addr,
            (unsigned long long)pc, (unsigned long long)lr);
     log_address("pc is", pc);
@@ -270,6 +275,7 @@ void ik_begin_log(char *log, size_t log_size) {
     g_log = log;
     g_log_size = log_size;
     g_log_used = 0;
+    g_muted = false;
     if (log_size) log[0] = 0;
 
     if (g_trace_fd >= 0) close(g_trace_fd);
