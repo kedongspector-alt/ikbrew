@@ -87,6 +87,15 @@ typedef struct process {
 } process;
 
 static process *g_processes[MAX_PROCS];
+
+// Programs launchd must start but Brew has no use for, such as the disk check:
+// each gets a number, never runs, and counts as having ended with success.
+#define STAND_IN_FIRST 1000
+#define STAND_IN_MAX   2000
+static int g_stand_ins;
+static bool is_stand_in(uint64_t pid) {
+    return pid >= STAND_IN_FIRST && pid < STAND_IN_FIRST + (uint64_t)g_stand_ins;
+}
 static int g_process_count;
 static _Thread_local process *P;
 static pthread_mutex_t g_exit_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -600,6 +609,11 @@ static void provide_workers(process *p) {
     }
 }
 
+static void queue_event(event_loop *l, pending *item) {
+    if (l->last) l->last->next = item; else l->first = item;
+    l->last = item;
+}
+
 static knote *find_note(event_queue *q, const guest_event *e) {
     for (int i = 0; i < MAX_KNOTES; i++) {
         knote *n = &q->notes[i];
@@ -636,8 +650,7 @@ static void *pump_main(void *context) {
                l ? (unsigned long long)l->id : 0, note ? "" : " (unknown)");
         if (l) {
             e->qos = qos;
-            if (l->last) l->last->next = item; else l->first = item;
-            l->last = item;
+            queue_event(l, item);
             provide_workers(p);
         }
         pthread_mutex_unlock(&p->wq_lock);
@@ -700,6 +713,19 @@ static bool may_watch(const guest_event *e) {
 }
 
 static int change_note(event_queue *q, uint64_t loop, guest_event *e) {
+    if (e->filter == FILTER_PROC && P->first_process && is_stand_in(e->ident)) {
+        event_loop *l = find_loop(q, loop);
+        pending *item = (e->flags & EVENT_DELETE) || !(e->flags & EVENT_ADD) || !l ? NULL : calloc(1, sizeof *item);
+        if (item) { // it has already ended
+            item->event = *e;
+            item->event.flags |= 0x8000 | 0x10;      // EV_EOF, EV_ONESHOT
+            item->event.fflags &= 0x80000000u | 0x04000000u; // NOTE_EXIT, NOTE_EXITSTATUS
+            item->event.data = 0;
+            if (!loop && ((uint32_t)e->qos & PRIORITY_MANAGER)) l = &q->loops[1];
+            queue_event(l, item);
+        }
+        return 0;
+    }
     if (!may_watch(e)) { ik_log("  filter %d accepted, never fires\n", e->filter); return 0; }
     knote *note = find_note(q, e);
     if ((e->flags & EVENT_ADD) && !(e->flags & EVENT_DELETE)) {
@@ -940,6 +966,11 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         return true;
     }
     case 7: case 400: { // wait4(pid, status, options, rusage)
+        if (P->first_process && is_stand_in(a)) {
+            const int success = 0;
+            if (b && !copy_out(b, &success, sizeof success)) fail(f, EFAULT); else done(f, a);
+            return true;
+        }
         process *child = NULL;
         for (int i = 0; i < g_process_count; i++)
             if (g_processes[i] != P && ((int)a == -1 || (int)a == 100 + g_processes[i]->number)) child = g_processes[i];
@@ -1476,7 +1507,7 @@ static void handle_syscall(ik_frame *f) {
         // libdispatch's logging buffer setup crashes without PROC_PIDUNIQIDENTIFIERINFO.
         static uint8_t info[4096];
         uint64_t size = f->x[5];
-        if (P->first_process && b == 1) b = (uint64_t)getpid();
+        if (P->first_process && (b == 1 || is_stand_in(b))) b = (uint64_t)getpid();
         if (a != 2 /* PIDINFO */ || b != (uint64_t)getpid() || size > sizeof info) {
             ik_log("  unimplemented\n");
             fail(f, ENOSYS);
@@ -1521,7 +1552,7 @@ static void handle_syscall(ik_frame *f) {
     case 169: { // csops(pid, operation, buffer, size): reading about ourselves
         static uint8_t blob[16384];
         uint64_t size = f->x[3];
-        if (P->first_process && a == 1) a = (uint64_t)getpid();
+        if (P->first_process && (a == 1 || is_stand_in(a))) a = (uint64_t)getpid();
         bool reads = b == 0 || b == 5 || b == 7 || b == 11 || b == 14 || b == 16;
         if (a != (uint64_t)getpid() || !reads || size > sizeof blob || !copy_in(blob, c, (size_t)size)) {
             ik_log("  unimplemented\n");
@@ -1580,6 +1611,11 @@ static void handle_syscall(ik_frame *f) {
         if (!P->first_process) break;
         ik_log("  acknowledged\n");
         done(f, 0);
+        return;
+    case 37: // kill: only stand-ins, which have ended
+        if (!P->first_process) break;
+        ik_log("  signal %llu for %lld ignored\n", (unsigned long long)b, (long long)(int)a);
+        if (is_stand_in(a)) done(f, 0); else fail(f, ESRCH);
         return;
     case 60: if (!P->first_process) break; done(f, 022); return; // umask
     case 39: if (!P->first_process) break; done(f, 0); return;   // getppid
@@ -1858,6 +1894,18 @@ static void *child_main(void *context) {
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv_at) {
     const char *path = guest_string(path_at);
     ik_log("  spawn: %s\n", path);
+    if (P->first_process) {
+        for (int i = 0; i < 6; i++) {
+            uint64_t arg = 0;
+            if (!argv_at || !copy_in(&arg, argv_at + (uint64_t)i * 8, sizeof arg) || !arg) break;
+            ik_log("    argument %d: %s\n", i, guest_string(arg));
+        }
+        if (g_stand_ins == STAND_IN_MAX) { fail(f, EAGAIN); return; }
+        int pid = STAND_IN_FIRST + g_stand_ins++;
+        ik_log("  not run: stand-in %d reports success\n", pid);
+        if (pid_out && !copy_out(pid_out, &pid, sizeof pid)) fail(f, EFAULT); else done(f, 0);
+        return;
+    }
     if (strncmp(path, "/programs/", 10) != 0 || strchr(path + 10, '/') || g_process_count == MAX_PROCS) {
         fail(f, ENOENT);
         return;
