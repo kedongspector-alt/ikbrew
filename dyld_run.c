@@ -927,11 +927,13 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         case 0x10: case 0x80: case 0x200: case 0x400: done(f, 0); return true;
         default: fail(f, ENOTSUP); return true;
         }
-    case 515: case 516: { // ulock_wait, ulock_wake: on the guest's own memory
+    case 515: case 516: case 544: { // ulock_wait, ulock_wake, ulock_wait2: on the guest's own memory
         cache_ensure(b, 8);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        int result = (int)syscall((int)num, (uint32_t)a, (void *)b, c, (uint32_t)f->x[3]);
+        // ulock_wait2 takes nanoseconds (64 bits) and one more value.
+        int result = num == 544 ? (int)syscall(544, (uint32_t)a, (void *)b, c, f->x[3], f->x[4])
+                                : (int)syscall((int)num, (uint32_t)a, (void *)b, c, (uint32_t)f->x[3]);
 #pragma clang diagnostic pop
         ik_log("ulock %lld(0x%x, 0x%llx, 0x%llx) -> %d\n", (long long)num, (uint32_t)a,
                (unsigned long long)b, (unsigned long long)c, result);

@@ -1,4 +1,4 @@
-settings set stop-command-source-on-error false
+settings set interpreter.stop-command-source-on-error false
 b main
 run
 image lookup -r -s look_up libxpc.dylib
