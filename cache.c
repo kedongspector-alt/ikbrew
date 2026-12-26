@@ -51,9 +51,13 @@ typedef struct {
     uint8_t *state;  // one byte per page, 1 = filled; NULL = copy not in use
     uint8_t *wanted; // protection the guest asked for, plus 1; 0 = none
     uint64_t filled, code_filled;
+    uint64_t base;   // where it goes, chosen when the copy is made
 } copy_t;
 static copy_t g_copies[CACHE_COPIES];
-#define COPY_BASE(i) (0x400000000ull + (uint64_t)(i) * 0x200000000ull)
+#define COPY_BASE(i) (g_copies[i].base)
+#define SEARCH_FROM  0x400000000ull
+#define SEARCH_TO    0x1000000000ull
+#define SEARCH_STEP  0x20000000ull
 static size_t g_page;
 static pthread_mutex_t g_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static char g_main_file[1024];
@@ -165,8 +169,40 @@ bool cache_open(void) {
     return true;
 }
 
+// The first span of addresses with nothing in it. It cannot be reserved (the
+// phone's limit on mapped memory is little more than one span), and the app's
+// own memory lands somewhere else on every launch, so look each time.
+static uint64_t free_span(void) {
+    uint64_t base = SEARCH_FROM;
+    while (base + g_span <= SEARCH_TO) {
+        uint64_t end = 0;
+        for (int i = 0; i < CACHE_COPIES; i++) // other copies are mostly unmapped
+            if (g_copies[i].state && base < COPY_BASE(i) + g_span && COPY_BASE(i) < base + g_span)
+                end = COPY_BASE(i) + g_span;
+        if (!end) {
+            vm_address_t at = (vm_address_t)base;
+            vm_size_t size = 0;
+            vm_region_basic_info_data_64_t info;
+            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t object = MACH_PORT_NULL;
+            // Finds the region holding `at`, or the next one above it.
+            if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                             &count, &object) != KERN_SUCCESS || (uint64_t)at >= base + g_span)
+                return base;
+            end = (uint64_t)at + size;
+            ik_log("cache: 0x%llx is taken (0x%llx, size 0x%llx, prot %d/%d)\n", (unsigned long long)base,
+                   (unsigned long long)at, (unsigned long long)size, info.protection, info.max_protection);
+        }
+        uint64_t next = (end + SEARCH_STEP - 1) & ~(SEARCH_STEP - 1);
+        base = next > base ? next : base + SEARCH_STEP;
+    }
+    ik_log("cache: no free span of %llu MB\n", (unsigned long long)(g_span >> 20));
+    return 0;
+}
+
 static bool copy_start(int i) {
     copy_t *c = &g_copies[i];
+    if (!(c->base = free_span())) return false;
     c->filled = c->code_filled = 0;
     c->state = calloc((size_t)(g_span / g_page) + 1, 1);
     c->wanted = calloc((size_t)(g_span / g_page) + 1, 1);
