@@ -1027,6 +1027,7 @@ static _Thread_local struct { mach_port_t port; size_t size; uint8_t bytes[256];
 // `size` includes the trailer. Finishes the mach_msg2 call in `f`.
 static void launchd_reply(ik_frame *f, mach_port_t local, void *reply, size_t size) {
     size_t room = (uint32_t)f->x[6];
+    ik_log("reply room %zu size %zu options 0x%llx\n", room, size, (unsigned long long)f->x[1]); // DUMP
     if (room >= size) {
         f->x[0] = copy_out(f->x[0], reply, size) ? 0 : 0x10004008 /* MACH_RCV_INVALID_DATA */;
         return;
@@ -1054,7 +1055,7 @@ static void fill_trailer(mach_msg_audit_trailer_t *trailer) {
 }
 
 // {"rec_execcnt": 1, "req_pid": <caller>, "port": <send right>}, as launchd
-// answers a look-up. libxpc turns down a reply without the caller's pid.
+// answers a look-up.
 static void look_up_reply(ik_frame *f, mach_port_t local, mach_port_t port) {
 #pragma pack(push, 4)
     struct {

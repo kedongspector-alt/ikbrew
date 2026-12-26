@@ -1,0 +1,16 @@
+settings set stop-command-source-on-error false
+b main
+run
+image lookup -r -s look_up libxpc.dylib
+image lookup -r -s notify_lib|notify_server_port|_init libsystem_notify.dylib
+disassemble -n bootstrap_look_up2
+disassemble -n bootstrap_look_up3
+disassemble -n _xpc_look_up_endpoint
+disassemble -n _bootstrap_look_up3
+disassemble -n _xpc_domain_routine
+disassemble -n _xpc_interface_routine
+disassemble -n _xpc_pipe_routine
+disassemble -n _notify_lib_init
+disassemble -n _notify_lib_init_locked
+disassemble -n _notify_lib_check_controlled_access
+disassemble -n notify_register_check

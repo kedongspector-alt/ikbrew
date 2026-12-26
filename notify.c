@@ -1,6 +1,7 @@
 // Milestone 15: use one of iOS's own services. Finds notifyd by name, keeps a
 // value in it, then posts a notification and waits for it to come back.
 #include <dispatch/dispatch.h>
+#include <mach/mach.h>
 #include <notify.h>
 #include <stdio.h>
 #include <string.h>
@@ -15,7 +16,14 @@ static int check(const char *step, uint32_t status) {
     return status != NOTIFY_STATUS_OK;
 }
 
+extern kern_return_t bootstrap_look_up(mach_port_t, const char *, mach_port_t *); // DUMP
+extern kern_return_t bootstrap_look_up2(mach_port_t, const char *, mach_port_t *, pid_t, uint64_t); // DUMP
+extern mach_port_t bootstrap_port; // DUMP
 int main(void) {
+    mach_port_t p1 = 0, p2 = 0; // DUMP
+    int k1 = bootstrap_look_up(bootstrap_port, "com.apple.system.notification_center", &p1); // DUMP
+    int k2 = bootstrap_look_up2(bootstrap_port, "com.apple.system.notification_center", &p2, 0, 8); // DUMP
+    char dump[99]; snprintf(dump, sizeof dump, "client: direct %d 0x%x, privileged %d 0x%x\n", k1, p1, k2, p2); say(dump); // DUMP
     int state_token = 0, token = 0;
     uint64_t state = 0;
     if (check("register", notify_register_check("cafe.prism.brew.state", &state_token))) return 1;
