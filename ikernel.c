@@ -63,6 +63,7 @@ void ik_set_trace_path(const char *path) {
 
 static volatile bool g_muted;
 void ik_mute_log(bool muted) { g_muted = muted; }
+bool ik_log_muted(void) { return g_muted; }
 
 void ik_log(const char *fmt, ...) {
     char line[1024];

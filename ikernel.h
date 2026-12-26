@@ -14,6 +14,7 @@ void ik_set_trace_path(const char *path);
 
 // While muted, ik_log does nothing: a program drawing frames would fill the disk.
 void ik_mute_log(bool muted);
+bool ik_log_muted(void);
 
 // Appends to the current run's log.
 void ik_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

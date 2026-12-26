@@ -414,6 +414,7 @@ static bool passes_to_kernel(int64_t num) {
     case -26: case -27: case -28: case -29: case -31: case -33: case -34: case -35: case -36:
     case -100: // iokit_user_client_trap: how the GPU driver talks to its hardware half
     case -37: case -38: case -40: case -41: case -42: case -43: case -47: case -50: case -59: case -60:
+    case -46: // pid_for_task
     case -61: case -70: case -72: case -76: case -77: case -89: case -90: case -91: case -92: case -93: case -94:
         return true;
     default:
@@ -1161,6 +1162,27 @@ static bool stop_workers(process *p) {
     return threads;
 }
 
+// A system call with all eight arguments, which syscall() cannot pass. Host code
+// is never patched, so this one reaches iOS.
+static uint64_t raw_syscall(long number, const uint64_t args[8], bool *failed) {
+    register uint64_t x0 __asm__("x0") = args[0];
+    register uint64_t x1 __asm__("x1") = args[1];
+    register uint64_t x2 __asm__("x2") = args[2];
+    register uint64_t x3 __asm__("x3") = args[3];
+    register uint64_t x4 __asm__("x4") = args[4];
+    register uint64_t x5 __asm__("x5") = args[5];
+    register uint64_t x6 __asm__("x6") = args[6];
+    register uint64_t x7 __asm__("x7") = args[7];
+    register long x16 __asm__("x16") = number;
+    uint64_t carry;
+    __asm__ volatile("svc #0x80\n cset %[carry], cs"
+                     : "+r"(x0), "+r"(x1), [carry] "=&r"(carry)
+                     : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x7), "r"(x16)
+                     : "x17", "memory", "cc");
+    *failed = carry != 0;
+    return x0;
+}
+
 // The thread calls: register, create, terminate, and the address wait/wake pair
 // that joins and locks use. None of them may hold the syscall lock.
 static bool thread_syscall(ik_frame *f, int64_t num) {
@@ -1274,6 +1296,19 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         case 0x10: case 0x80: case 0x200: case 0x400: done(f, 0); return true;
         default: fail(f, ENOTSUP); return true;
         }
+    case 297: case 298: case 299: case 300: case 301: case 302: case 303: case 304: case 305:
+    case 306: case 307: case 308: case 309: case 312: { // psynch_*: pthread's mutexes, conditions, read-write locks
+        // They work on addresses in this process, so iOS can do it. Many wait.
+        bool failed;
+        uint64_t args[8];
+        memcpy(args, f->x, sizeof args);
+        cache_ensure(args[0], 64); // the lock, and for a condition its mutex too
+        if (num == 303 || num == 304) cache_ensure(args[4], 64);
+        if (num == 305) cache_ensure(args[3], 64);
+        uint64_t result = raw_syscall((long)num, args, &failed);
+        if (failed) fail(f, (int)result); else done(f, result);
+        return true;
+    }
     case 515: case 516: case 544: { // ulock_wait, ulock_wake, ulock_wait2: on the guest's own memory
         cache_ensure(b, 8);
 #pragma clang diagnostic push
@@ -1587,7 +1622,8 @@ static void dyld_syscall(ik_frame *f) {
 
 static void handle_syscall(ik_frame *f) {
     if (routine(f)) return;
-    if (++g_calls > (P->sees_system && !P->first_process ? 100 * MAX_CALLS : MAX_CALLS)) {
+    // A program that draws runs until it is stopped, and is no longer logged.
+    if (!ik_log_muted() && ++g_calls > MAX_CALLS) {
         ik_log("stopping: %d calls made\n", MAX_CALLS);
         ik_exit_guest(-2);
     }
@@ -2246,7 +2282,12 @@ static void handle_syscall(ik_frame *f) {
         ik_log("  asked to reboot (flags 0x%llx): stopping it instead\n", (unsigned long long)a);
         ik_exit_guest(-5);
     case 327: done(f, 0); return;
-    case 372: done(f, 1); return;
+    case 372: { // thread_selfid: iOS checks it against who holds a lock
+        uint64_t id = 1;
+        pthread_threadid_np(NULL, &id);
+        done(f, id);
+        return;
+    }
     case 500: { // getentropy(buffer, length <= 256)
         uint8_t random[256];
         if (b > sizeof random) { fail(f, EINVAL); return; }
