@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
@@ -74,6 +75,7 @@ typedef struct process {
     pthread_cond_t wq_wake;
     int wq_wanted, wq_threads, wq_idle;
     bool wq_stop;
+    struct event_queue *events; // guarded by wq_lock
     // Set up by whoever launches the process.
     int number, argc;
     char args[MAX_ARGS][128];
@@ -392,60 +394,433 @@ static void *thread_main(void *context) {
 #define WQ_TSD_SET    0x00200000u
 
 
+// ---- Kernel events. libdispatch registers its sources (ports, timers) with the
+// kernel, which starts a worker carrying whatever fired. The registrations go to
+// a host kqueue of ours; one pump thread per process waits on it and hands each
+// event to a worker.
+//
+// An event belongs to a loop: 0 is the process-wide one, any other id is a
+// "workloop" (one dispatch queue), which only one worker may serve at a time.
+typedef struct { // struct kevent_qos_s, which the SDK does not publish
+    uint64_t ident;
+    int16_t filter;
+    uint16_t flags;
+    int32_t qos;
+    uint64_t udata;
+    uint32_t fflags, xflags;
+    int64_t data;
+    uint64_t ext[4];
+} guest_event;
+_Static_assert(sizeof(guest_event) == 72, "kevent_qos_s layout");
+
+#define EVENT_ADD        0x0001
+#define EVENT_DELETE     0x0002
+#define EVENT_RECEIPT    0x0040
+#define EVENT_ERROR      0x4000
+#define FILTER_READ      (-1)
+#define FILTER_WRITE     (-2)
+#define FILTER_VNODE     (-4)
+#define FILTER_PROC      (-5)
+#define FILTER_TIMER     (-7)
+#define FILTER_MACHPORT  (-8)
+#define FILTER_USER      (-10)
+#define FILTER_MEMORY    (-14)
+#define FILTER_WORKLOOP  (-17)
+#define KEVENT_IMMEDIATE 0x1
+#define KEVENT_ERRORS    0x2
+// EVFILT_WORKLOOP commands and modifiers (sys/event_private.h).
+#define WL_COMMANDS      0x8000000fu
+#define WL_REQUEST       0x00000001u
+#define WL_SYNC_WAIT     0x00000004u
+#define WL_SYNC_WAKE     0x00000008u
+#define WL_END_OWNER     0x00000020u
+#define WL_FIND_OWNER    0x00000080u
+#define WL_IGNORE_STALE  0x00000100u
+#define PRIORITY_MANAGER    0x02000000u
+#define PRIORITY_OVERCOMMIT 0x80000000u
+
+#define WQ_OVERCOMMIT 0x00010000u
+#define WQ_KEVENT     0x00080000u
+#define WQ_MANAGER    0x00100000u
+#define WQ_WORKLOOP   0x00400000u
+
+#define MAX_LOOPS  128
+#define MAX_KNOTES 512
+#define EVENT_LIST 16         // what the kernel gives a worker room for
+#define EVENT_DATA (64u << 10) // received messages
+
+typedef struct pending {
+    struct pending *next;
+    guest_event event;
+    void *data; // the message the event points at
+} pending;
+
+typedef struct {
+    bool used, manager, served;
+    uint64_t id;
+    uint32_t server;     // thread port of the worker serving it
+    uint32_t owner;      // thread that holds the queue without being its worker
+    bool requested;      // the queue has work and wants a worker
+    guest_event request;
+    pending *first, *last;
+} event_loop;
+
+typedef struct { bool used; int16_t filter; uint64_t ident, udata, loop; int32_t qos; } knote;
+
+typedef struct event_queue {
+    int fd;
+    event_loop loops[MAX_LOOPS]; // [0] process-wide, [1] its manager
+    knote notes[MAX_KNOTES];
+    uint64_t woken[32];
+    int woken_count;
+} event_queue;
+
+// What the current worker is serving, and errors to hand it on its next entry.
+static _Thread_local event_loop *t_loop;
+static _Thread_local guest_event t_errors[EVENT_LIST];
+static _Thread_local int t_error_count;
+
+static int host_kevent(int fd, const guest_event *change, guest_event *out, void *data, size_t *room,
+                       unsigned flags) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return (int)syscall(374, fd, change, change ? 1 : 0, out, 1, data, room, flags);
+#pragma clang diagnostic pop
+}
+
+static uint32_t qos_index(int32_t priority) {
+    uint32_t bits = ((uint32_t)priority >> 8) & 0x3F;
+    return bits ? (uint32_t)__builtin_ctz(bits) + 1 : 0;
+}
+
+// The functions below up to guest_kevent need the process's wq_lock.
+
+static event_loop *find_loop(event_queue *q, uint64_t id) {
+    if (!id) return &q->loops[0];
+    event_loop *spare = NULL;
+    for (int i = 2; i < MAX_LOOPS; i++) {
+        event_loop *l = &q->loops[i];
+        if (l->used && l->id == id) return l;
+        if (!spare && (!l->used || (!l->served && !l->requested && !l->owner && !l->first))) spare = l;
+    }
+    if (!spare) { ik_log("no room for another workloop\n"); return NULL; }
+    memset(spare, 0, sizeof *spare);
+    spare->used = true;
+    spare->id = id;
+    return spare;
+}
+
+static bool loop_ready(const event_loop *l) {
+    if (!l->id && !l->manager) return l->first != NULL;
+    return !l->served && (l->first || (l->requested && !l->owner));
+}
+
+static event_loop *ready_loop(process *p) {
+    if (!p->events) return NULL;
+    for (int i = 0; i < MAX_LOOPS; i++)
+        if (p->events->loops[i].used && loop_ready(&p->events->loops[i])) return &p->events->loops[i];
+    return NULL;
+}
+
+typedef struct { process *owner; uint8_t *memory; } new_worker;
+static void *worker_main(void *context);
+
+// Starts enough threads for the waiting work, and wakes the idle ones.
+static void provide_workers(process *p) {
+    int needed = p->wq_wanted;
+    if (p->events)
+        for (int i = 0; i < MAX_LOOPS; i++)
+            needed += p->events->loops[i].used && loop_ready(&p->events->loops[i]);
+    if (!needed || !p->wq_start || p->wq_stop) return;
+    pthread_cond_broadcast(&p->wq_wake);
+    for (int missing = needed - p->wq_idle; missing > 0 && p->wq_threads < WQ_MAX; missing--) {
+        // Room for the stack, alignment and libpthread's thread structure.
+        size_t size = WQ_STACK + (size_t)p->pthread_size + 2 * (size_t)getpagesize();
+        void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        pthread_t host;
+        new_worker *w = malloc(sizeof *w);
+        if (memory == MAP_FAILED || !w) { free(w); return; }
+        *w = (new_worker){ p, memory };
+        if (pthread_create(&host, NULL, worker_main, w)) { munmap(memory, size); free(w); return; }
+        pthread_detach(host);
+        p->wq_threads++;
+    }
+}
+
+static knote *find_note(event_queue *q, const guest_event *e) {
+    for (int i = 0; i < MAX_KNOTES; i++) {
+        knote *n = &q->notes[i];
+        if (n->used && n->ident == e->ident && n->filter == e->filter && n->udata == e->udata) return n;
+    }
+    return NULL;
+}
+
+static void *pump_main(void *context) {
+    process *p = P = context;
+    event_queue *q = p->events;
+    for (;;) {
+        pending *item = calloc(1, sizeof *item);
+        size_t room = EVENT_DATA;
+        if (!item || !(item->data = malloc(EVENT_DATA))) return NULL;
+        int n = host_kevent(q->fd, NULL, &item->event, item->data, &room, 0);
+        if (n != 1) {
+            free(item->data);
+            free(item);
+            if (n == 0 || errno == EINTR) continue;
+            return NULL; // the queue was closed
+        }
+        guest_event *e = &item->event;
+        if (room == EVENT_DATA) { free(item->data); item->data = NULL; }
+        pthread_mutex_lock(&p->wq_lock);
+        if (p->wq_stop) { pthread_mutex_unlock(&p->wq_lock); return NULL; }
+        knote *note = find_note(q, e);
+        int32_t qos = note ? note->qos : e->qos;
+        event_loop *l = note && note->loop ? find_loop(q, note->loop)
+                                           : &q->loops[(uint32_t)qos & PRIORITY_MANAGER ? 1 : 0];
+        ik_log("event for process %d: filter %d ident 0x%llx flags 0x%x fflags 0x%x data %lld loop 0x%llx%s\n",
+               p->number, e->filter, (unsigned long long)e->ident, e->flags, e->fflags, (long long)e->data,
+               l ? (unsigned long long)l->id : 0, note ? "" : " (unknown)");
+        if (l) {
+            e->qos = qos;
+            if (l->last) l->last->next = item; else l->first = item;
+            l->last = item;
+            provide_workers(p);
+        }
+        pthread_mutex_unlock(&p->wq_lock);
+    }
+}
+
+static event_queue *event_queue_of(process *p) {
+    if (p->events) return p->events;
+    event_queue *q = calloc(1, sizeof *q);
+    pthread_t host;
+    if (!q || (q->fd = kqueue()) < 0) { free(q); return NULL; }
+    q->loops[0].used = q->loops[1].used = q->loops[1].manager = true;
+    p->events = q;
+    if (pthread_create(&host, NULL, pump_main, p)) ik_log("no thread for events\n");
+    else pthread_detach(host);
+    return q;
+}
+
+// A workloop's own requests. libdispatch keeps the queue's state in one word and
+// sends the value it acted on; if the word has moved on, the request is stale.
+static int change_workloop(event_queue *q, event_loop *l, guest_event *e, uint64_t *wait_for) {
+    uint64_t state = 0;
+    int error = 0;
+    if (e->ext[1]) {
+        if (!copy_in(&state, e->ext[1], sizeof state)) return EFAULT;
+        state = __atomic_load_n((const uint64_t *)e->ext[1], __ATOMIC_ACQUIRE);
+        if ((state & e->ext[2]) != (e->ext[3] & e->ext[2])) { e->ext[3] = state; error = ESTALE; }
+    }
+    uint32_t command = e->fflags & WL_COMMANDS;
+    if (!error) {
+        if (e->fflags & WL_END_OWNER) l->owner = 0;
+        if (e->fflags & WL_FIND_OWNER) {
+            l->owner = (uint32_t)state & ~3u ? (uint32_t)state | 3u : 0;
+            if (l->served && l->owner == (l->server | 3u)) l->owner = 0;
+        }
+    } else if (e->fflags & WL_IGNORE_STALE) {
+        error = 0;
+    }
+    if (command == WL_SYNC_WAKE) {
+        if (q->woken_count < 32) q->woken[q->woken_count++] = e->ident;
+    } else if (error) {
+        return error;
+    } else if (command == WL_REQUEST) {
+        l->requested = !(e->flags & EVENT_DELETE);
+        if (l->requested) l->request = *e;
+    } else if (command == WL_SYNC_WAIT && !(e->flags & EVENT_DELETE)) {
+        *wait_for = e->ident;
+    }
+    return error;
+}
+
+// Only things that belong to the guest may be watched.
+static bool may_watch(const guest_event *e) {
+    switch (e->filter) {
+    case FILTER_TIMER: case FILTER_MACHPORT: case FILTER_USER: case FILTER_MEMORY: return true;
+    case FILTER_PROC: return e->ident == (uint64_t)getpid();
+    case FILTER_READ: case FILTER_WRITE: case FILTER_VNODE: return owns_fd(e->ident);
+    default: return false;
+    }
+}
+
+static int change_note(event_queue *q, uint64_t loop, guest_event *e) {
+    if (!may_watch(e)) { ik_log("  filter %d accepted, never fires\n", e->filter); return 0; }
+    knote *note = find_note(q, e);
+    if ((e->flags & EVENT_ADD) && !(e->flags & EVENT_DELETE)) {
+        for (int i = 0; i < MAX_KNOTES && !note; i++)
+            if (!q->notes[i].used) note = &q->notes[i];
+        if (!note) return ENOMEM;
+        *note = (knote){ true, e->filter, e->ident, e->udata, loop, e->qos };
+    }
+    guest_event out;
+    int n = host_kevent(q->fd, e, &out, NULL, NULL, KEVENT_IMMEDIATE | KEVENT_ERRORS);
+    int error = n < 0 ? errno : n == 1 && (out.flags & EVENT_ERROR) ? (int)out.data : 0;
+    // EINPROGRESS: the event is out with a worker, and goes when it is done.
+    if ((e->flags & EVENT_DELETE) && note && error != EINPROGRESS) {
+        note->used = false;
+        for (int i = 0; i < MAX_LOOPS; i++) { // drop what has not been handed over
+            event_loop *l = &q->loops[i];
+            pending *before = NULL;
+            for (pending *at = l->first, *next; at; at = next) {
+                next = at->next;
+                if (at->event.ident == e->ident && at->event.filter == e->filter && at->event.udata == e->udata) {
+                    if (before) before->next = next; else l->first = next;
+                    if (l->last == at) l->last = before;
+                    free(at->data);
+                    free(at);
+                } else before = at;
+            }
+        }
+    }
+    return error;
+}
+
+// Applies a list of changes. Failed ones are written to `errors`, as the kernel does.
+static int apply_changes(process *p, uint64_t loop, uint64_t list, int count, guest_event *errors, int room) {
+    int failed = 0;
+    uint64_t wait_for = 0;
+    if (count <= 0) return 0;
+    pthread_mutex_lock(&p->wq_lock);
+    event_queue *q = event_queue_of(p);
+    for (int i = 0; q && i < count && i < 64; i++) {
+        guest_event e;
+        if (!copy_in(&e, list + (uint64_t)i * sizeof e, sizeof e)) break;
+        event_loop *l = find_loop(q, loop);
+        int error = e.filter != FILTER_WORKLOOP ? change_note(q, loop, &e)
+                  : l && loop ? change_workloop(q, l, &e, &wait_for) : EINVAL;
+        ik_log("kevent loop 0x%llx: filter %d ident 0x%llx flags 0x%x fflags 0x%x qos 0x%x -> %d\n",
+               (unsigned long long)loop, e.filter, (unsigned long long)e.ident, e.flags, e.fflags, e.qos, error);
+        if ((error || (e.flags & EVENT_RECEIPT)) && failed < room) {
+            e.flags |= EVENT_ERROR;
+            e.data = error;
+            errors[failed++] = e;
+        }
+    }
+    provide_workers(p);
+    if (q && q->woken_count) pthread_cond_broadcast(&p->wq_wake);
+    while (q && wait_for && !failed && !p->wq_stop) { // until the queue is handed to this thread
+        int at = -1;
+        for (int i = 0; i < q->woken_count; i++) if (q->woken[i] == wait_for) at = i;
+        if (at >= 0) { q->woken[at] = q->woken[--q->woken_count]; break; }
+        pthread_cond_wait(&p->wq_wake, &p->wq_lock);
+    }
+    pthread_mutex_unlock(&p->wq_lock);
+    return failed;
+}
+
+// (kqueue or loop, changes, count, events, room, data, data room, flags). Events
+// that fired are never returned from here: a worker brings them.
+static void guest_kevent(ik_frame *f, uint64_t loop) {
+    guest_event errors[EVENT_LIST];
+    int room = (int)f->x[4] < EVENT_LIST ? (int)f->x[4] : EVENT_LIST;
+    int n = apply_changes(P, loop, f->x[1], (int)f->x[2], errors, room);
+    if (n && !copy_out(f->x[3], errors, (size_t)n * sizeof errors[0])) fail(f, EFAULT);
+    else done(f, (uint64_t)n);
+}
+
+// A worker is done with its events and may leave more changes on its way out.
+static void worker_return(uint64_t list, int count) {
+    t_error_count = apply_changes(P, t_loop ? t_loop->id : 0, list, count, t_errors, EVENT_LIST);
+}
+
 // A worker parks by leaving the guest; its next job enters start_wqthread again
 // on the same stack, flagged as reused.
-typedef struct { process *owner; uint8_t *memory; } new_worker;
-
 static void *worker_main(void *context) {
     new_worker w = *(new_worker *)context;
     free(context);
-    P = w.owner;
+    process *p = P = w.owner;
     uint8_t *memory = w.memory; // stack below, pthread structure above
     size_t page = (size_t)getpagesize();
     uint64_t self = ((uint64_t)memory + WQ_STACK + page - 1) & ~(uint64_t)(page - 1);
     mach_port_t port = pthread_mach_thread_np(pthread_self());
     uint32_t reuse = 0;
-    pthread_mutex_lock(&g_wq_lock);
-    while (!g_wq_stop) {
-        if (!g_wq_wanted) {
-            g_wq_idle++;
-            pthread_cond_wait(&g_wq_wake, &g_wq_lock);
-            g_wq_idle--;
+    // libpthread finds the loop's id in the word before the events.
+    struct { uint64_t pad, id; guest_event events[EVENT_LIST]; } *given = calloc(1, sizeof *given);
+    pthread_mutex_lock(&p->wq_lock);
+    while (!p->wq_stop && given) {
+        pending *held = NULL;
+        int count = 0;
+        uint32_t flags = WQ_TSD_SET | WQ_NEWSPI | reuse, qos = 0;
+        if (t_error_count) { // still serving t_loop
+            count = t_error_count;
+            memcpy(given->events, t_errors, (size_t)count * sizeof t_errors[0]);
+            t_error_count = 0;
+        } else if ((t_loop = ready_loop(p))) {
+            event_loop *l = t_loop;
+            l->served = true;
+            l->server = port;
+            if (l->requested && !l->owner) {
+                given->events[count++] = l->request;
+                qos = qos_index(l->request.qos);
+            }
+            while (l->first && count < EVENT_LIST) {
+                pending *item = l->first;
+                l->first = item->next;
+                if (!l->first) l->last = NULL;
+                item->next = held;
+                held = item;
+                uint32_t wants = qos_index(item->event.qos);
+                if (wants > qos) qos = wants;
+                if ((uint32_t)item->event.qos & PRIORITY_OVERCOMMIT) flags |= WQ_OVERCOMMIT;
+                given->events[count++] = item->event;
+                if (!l->id && !l->manager) break; // unrelated events can run side by side
+            }
+        } else if (p->wq_wanted) {
+            p->wq_wanted--;
+        } else {
+            p->wq_idle++;
+            pthread_cond_wait(&p->wq_wake, &p->wq_lock);
+            p->wq_idle--;
             continue;
         }
-        g_wq_wanted--;
-        uint32_t flags = WQ_TSD_SET | WQ_NEWSPI | WQ_PRIO_QOS | g_wq_qos | reuse;
-        pthread_mutex_unlock(&g_wq_lock);
-        ik_guest_tsd = self + g_tsd_offset;
-        const uint64_t regs[6] = { self, port, (uint64_t)memory, 0, flags, 0 };
-        ik_execute(dyld_syscall, (const void *)g_wq_start, (void *)(self & ~15ull), regs);
+        if (t_loop) flags |= WQ_KEVENT | (t_loop->id ? WQ_WORKLOOP : 0) | (t_loop->manager ? WQ_MANAGER : 0);
+        if (!t_loop || !t_loop->manager) flags |= WQ_PRIO_QOS | (qos ? qos : p->wq_qos);
+        given->id = t_loop ? t_loop->id : 0;
+        pthread_mutex_unlock(&p->wq_lock);
+
+        ik_guest_tsd = self + p->tsd_offset;
+        const uint64_t regs[6] = { self, port, (uint64_t)memory, t_loop ? (uint64_t)given->events : 0, flags,
+                                   (uint64_t)count };
+        ik_execute(dyld_syscall, (const void *)p->wq_start, (void *)(self & ~15ull), regs);
         reuse = WQ_REUSE;
-        pthread_mutex_lock(&g_wq_lock);
+        for (pending *next; held; held = next) {
+            next = held->next;
+            free(held->data);
+            free(held);
+        }
+        pthread_mutex_lock(&p->wq_lock);
+        if (t_loop && !t_error_count) {
+            t_loop->served = false;
+            t_loop->server = 0;
+            t_loop = NULL;
+        }
     }
-    pthread_mutex_unlock(&g_wq_lock);
+    pthread_mutex_unlock(&p->wq_lock);
+    free(given);
     return NULL;
 }
 
 static void request_workers(int count, uint64_t priority) {
-    uint32_t qos_bits = (uint32_t)(priority >> 8) & 0x3F;
     pthread_mutex_lock(&g_wq_lock);
-    if (qos_bits) g_wq_qos = (uint32_t)__builtin_ctz(qos_bits) + 1;
+    uint32_t qos = qos_index((int32_t)priority);
+    if (qos) g_wq_qos = qos;
     g_wq_wanted += count;
-    pthread_cond_broadcast(&g_wq_wake);
-    while (g_wq_threads < WQ_MAX && g_wq_idle < g_wq_wanted && g_wq_threads < g_wq_wanted + 4) {
-        // Room for the stack, alignment and libpthread's thread structure.
-        size_t size = WQ_STACK + (size_t)g_pthread_size + 2 * (size_t)getpagesize();
-        void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        pthread_t host;
-        new_worker *w = malloc(sizeof *w);
-        if (memory == MAP_FAILED || !w) break;
-        *w = (new_worker){ P, memory };
-        if (pthread_create(&host, NULL, worker_main, w)) break;
-        pthread_detach(host);
-        g_wq_threads++;
-        if (g_wq_threads >= count) break;
-    }
+    provide_workers(P);
     pthread_mutex_unlock(&g_wq_lock);
+}
+
+// Before a process's memory goes away. True if it had threads of its own.
+static bool stop_workers(process *p) {
+    pthread_mutex_lock(&p->wq_lock);
+    bool threads = p->wq_threads || p->events;
+    p->wq_stop = true;
+    if (p->events) close(p->events->fd); // ends the pump; the queue itself is left
+    pthread_cond_broadcast(&p->wq_wake);
+    pthread_mutex_unlock(&p->wq_lock);
+    if (threads) usleep(50000);
+    return threads;
 }
 
 // The thread calls: register, create, terminate, and the address wait/wake pair
@@ -523,12 +898,10 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         ik_log("sigsuspend: thread sleeps\n");
         for (;;) sleep(3600);
     case 367: done(f, 0); return true; // workq_open
-    case 374: case 375:
-        // kevent_qos / kevent_id: registrations are accepted and no event is
-        // ever delivered, so dispatch sources (timers, notifications) stay quiet.
-        ik_log("kevent %lld: %llu changes accepted\n", (long long)num, (unsigned long long)c);
-        done(f, 0);
+    case 374: case 375: // kevent_qos(fd, ...), kevent_id(workloop, ...)
+        guest_kevent(f, num == 375 ? a : 0);
         return true;
+    case 530: done(f, 0); return true; // kqueue_workloop_ctl: loops are made on first use
     case 478: done(f, 0); return true; // bsdthread_ctl: QoS hints
     case 331: done(f, 0); return true; // disable_threadsignal
     case 368: // workq_kernreturn(operation, item, count, priority)
@@ -541,6 +914,9 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
             done(f, 0);
             return true;
         case 0x04: ik_exit_guest(0); // the worker parks
+        case 0x40: case 0x100: // it parks, handing back changes to its events
+            worker_return(b, (int)c);
+            ik_exit_guest(0);
         case 0x10: case 0x80: case 0x200: case 0x400: done(f, 0); return true;
         default: fail(f, ENOTSUP); return true;
         }
@@ -611,12 +987,13 @@ static bool service_syscall(ik_frame *f, int64_t num) {
     return true;
 }
 
-// ---- The part of launchd we implement: bootstrap check-in.
+// ---- The part of launchd we implement: bootstrap check-in and look-up.
 //
 // libxpc sends an XPC dictionary in a Mach message with id 0x400000ce; launchd
 // answers with id 0x20000000 and a dictionary {"port": <receive right>}. The
 // layouts below were captured from a successful check-in on macOS 2026.
 #define XPC_CHECK_IN 0x400000ceu
+#define XPC_LOOK_UP  0x400000cfu
 #define XPC_REPLY    0x20000000u
 #define XPC_MAGIC    0x40585043u // "CPX@"
 
@@ -648,27 +1025,40 @@ static bool service_name(const uint8_t *bytes, size_t size, char *name, size_t r
     return false;
 }
 
-// Guest services never reach the real launchd: we give each its own port.
-static bool check_in(uint64_t message, size_t send_size) {
+// Guest services never reach the real launchd: we give each its own port. A
+// look-up of a name no guest offers is left to the real one, which applies the
+// app's own sandbox to it.
+static bool launchd_answers(uint64_t message, size_t send_size) {
     uint8_t request[512];
     mach_msg_header_t header;
     char name[64];
     if (send_size < sizeof header || send_size > sizeof request || !copy_in(request, message, send_size))
         return false;
     memcpy(&header, request, sizeof header);
-    if ((uint32_t)header.msgh_id != XPC_CHECK_IN || !service_name(request, send_size, name, sizeof name))
-        return false;
+    if (!service_name(request, send_size, name, sizeof name)) return false;
+    bool look_up = (uint32_t)header.msgh_id == XPC_LOOK_UP;
 
     mach_port_t port = MACH_PORT_NULL;
-    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS ||
-        mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS)
-        return false;
-    pthread_mutex_lock(&g_service_lock);
-    if (g_service_count < 16) {
-        strlcpy(g_services[g_service_count].name, name, sizeof g_services[0].name);
-        g_services[g_service_count++].port = port;
+    if (look_up) {
+        pthread_mutex_lock(&g_service_lock);
+        for (int i = 0; i < g_service_count; i++)
+            if (strcmp(g_services[i].name, name) == 0) port = g_services[i].port;
+        pthread_mutex_unlock(&g_service_lock);
+        ik_log("launchd: process %d looked up %s: %s\n", P->number, name, port ? "ours" : "not ours, asking iOS");
+        // Every guest shares one port space, so a right is one more reference.
+        if (!port || mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1) != KERN_SUCCESS)
+            return false;
+    } else {
+        if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS ||
+            mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS)
+            return false;
+        pthread_mutex_lock(&g_service_lock);
+        if (g_service_count < 16) {
+            strlcpy(g_services[g_service_count].name, name, sizeof g_services[0].name);
+            g_services[g_service_count++].port = port;
+        }
+        pthread_mutex_unlock(&g_service_lock);
     }
-    pthread_mutex_unlock(&g_service_lock);
 
     check_in_reply reply = { 0 };
     reply.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(0, MACH_MSG_TYPE_MOVE_SEND_ONCE);
@@ -677,7 +1067,7 @@ static bool check_in(uint64_t message, size_t send_size) {
     reply.head.msgh_id = XPC_REPLY;
     reply.body.msgh_descriptor_count = 1;
     reply.port.name = port;
-    reply.port.disposition = MACH_MSG_TYPE_MOVE_RECEIVE;
+    reply.port.disposition = look_up ? MACH_MSG_TYPE_MOVE_SEND : MACH_MSG_TYPE_MOVE_RECEIVE;
     reply.port.type = MACH_MSG_PORT_DESCRIPTOR;
     reply.magic = XPC_MAGIC;
     reply.version = 5;
@@ -685,14 +1075,30 @@ static bool check_in(uint64_t message, size_t send_size) {
     reply.length = 16;   // bytes following this field
     reply.count = 1;
     memcpy(reply.key, "port", 5);
-    reply.value_type = 0x15000; // mach receive right
+    reply.value_type = look_up ? 0xD000 : 0x15000; // mach send right, receive right
     reply.trailer.msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
     reply.trailer.msgh_trailer_size = sizeof reply.trailer;
     reply.trailer.msgh_audit.val[5] = 1; // pid; user and group ids are 0
     if (!copy_out(message, &reply, sizeof reply)) return false;
-    ik_log("launchd: process %d checked in %s\n", P->number, name);
+    if (!look_up) ik_log("launchd: process %d checked in %s\n", P->number, name);
     return true;
 }
+
+// DUMP begin
+static void dump_message(const char *label, uint64_t at, size_t size) {
+    uint8_t bytes[512];
+    if (size > sizeof bytes) size = sizeof bytes;
+    if (!copy_in(bytes, at, size)) return;
+    ik_log("%s %zu bytes\n", label, size);
+    for (size_t i = 0; i < size; i += 16) {
+        char line[64];
+        size_t n = 0;
+        for (size_t j = i; j < i + 16 && j < size; j++)
+            n += (size_t)snprintf(line + n, sizeof line - n, "%02x%s", bytes[j], j % 4 == 3 ? " " : "");
+        ik_log("  %03zx: %s\n", i, line);
+    }
+}
+// DUMP end
 
 static void handle_syscall(ik_frame *f);
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv_at);
@@ -774,15 +1180,19 @@ static void handle_syscall(ik_frame *f) {
             // The kernel cannot fault a lazy cache page in; do it first.
             for (int i = 0; i < 8; i++) cache_ensure(f->x[i], i ? 256 : 4096);
             // For mach_msg2 the send size is the upper half of the third argument.
-            if (num == -47 && (f->x[1] & 1) && (f->x[4] >> 32) == XPC_CHECK_IN &&
-                check_in(f->x[0], (size_t)(f->x[2] >> 32))) {
+            if (num == -47 && (f->x[1] & 1) &&
+                ((f->x[4] >> 32) == XPC_CHECK_IN || (f->x[4] >> 32) == XPC_LOOK_UP) &&
+                launchd_answers(f->x[0], (size_t)(f->x[2] >> 32))) {
                 f->x[0] = 0;
                 return;
             }
             if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             uint64_t message = f->x[0];
+            bool dump = num == -47 && (f->x[1] & 1) && (f->x[4] >> 32) == XPC_LOOK_UP; // DUMP
+            if (dump) dump_message("sent", message, (size_t)(f->x[2] >> 32)); // DUMP
             f->x[0] = ik_raw_trap(f->x, num);
+            if (dump) dump_message("reply", message, 256); // DUMP
             if (num == -47 || num == -31) {
                 // A MIG reply carries its own result after the header.
                 struct { mach_msg_header_t head; uint32_t words[4]; } reply;
@@ -1259,6 +1669,7 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
         for (int i = 0; i < g_process_count; i++) {
             process *p = g_processes[i];
             P = p;
+            bool threads = stop_workers(p);
             cache_report(p->copy);
             close_fds();
             // Guest allocations are left in place until the app closes.
@@ -1266,7 +1677,7 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
             free(p->tsd);
             ik_unload(&p->main);
             ik_unload(&p->dyld);
-            if (i) free(p);
+            if (i && !threads) free(p); // its threads may still be on their way out
         }
         cache_close();
     }
@@ -1277,8 +1688,10 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
 // A system service is expected to keep running. It gets its own thread, and we
 // report what it did after `seconds`. A service that is still alive then cannot
 // be torn down, so only one such run is possible per launch of the app.
-bool ik_run_service(const char *dyld_path, const char *main_path, const char *exec_path, int seconds,
-                    char *log, size_t log_size) {
+// With a client, that program is started once the service has checked in, and
+// its success is the result.
+bool ik_run_service(const char *dyld_path, const char *main_path, const char *exec_path,
+                    const char *client_path, int seconds, char *log, size_t log_size) {
     static bool used;
     ik_begin_log(log, log_size);
     if (used) { ik_log("close and reopen Brew before running another service\n"); return false; }
@@ -1307,12 +1720,37 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     pthread_attr_init(&attr);
     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
     if (pthread_create(&host, &attr, child_main, &service)) return false;
-    pthread_attr_destroy(&attr);
     pthread_detach(host);
-    for (int i = 0; i < seconds * 10 && !service.finished; i++) usleep(100000);
+
+    static process client;
+    if (client_path) {
+        for (int i = 0; i < 100 && !g_service_count && !service.finished; i++) usleep(100000);
+        if (!g_service_count) ik_log("the service never checked in; its client was not started\n");
+        else {
+            client.number = 2;
+            client.argc = 1;
+            strlcpy(client.args[0], GUEST_EXEC, sizeof client.args[0]);
+            strlcpy(client.exec_path, GUEST_EXEC, sizeof client.exec_path);
+            strlcpy(client.main_path, client_path, sizeof client.main_path);
+            pthread_mutex_lock(&g_syscall_lock);
+            bool loaded = process_load(&client, dyld_path);
+            if (loaded) g_processes[g_process_count++] = &client;
+            pthread_mutex_unlock(&g_syscall_lock);
+            if (!loaded || pthread_create(&host, &attr, child_main, &client)) return false;
+            pthread_detach(host);
+        }
+    }
+    pthread_attr_destroy(&attr);
+    for (int i = 0; i < seconds * 10 && !service.finished && !client.finished; i++) usleep(100000);
     if (service.finished) ik_log("%s exited with code %d", exec_path, service.exit_code);
     else ik_log("%s is still running after %d s", exec_path, seconds);
     ik_log(", %d calls (+%d routine)\n", g_calls, g_quiet);
     cache_report(service.copy);
+    if (client_path) {
+        if (client.finished) ik_log("client exited with code %d: %s\n", client.exit_code,
+                                    client.exit_code ? "FAIL" : "PASS");
+        else ik_log("client did not finish: FAIL\n");
+        return client.finished && client.exit_code == 0;
+    }
     return !service.finished || service.exit_code == 0;
 }

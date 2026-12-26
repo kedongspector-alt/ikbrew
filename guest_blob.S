@@ -42,3 +42,10 @@ _parent_blob_end:
 _child_blob:
     .incbin "child.macho"
 _child_blob_end:
+
+.globl _notify_blob
+.globl _notify_blob_end
+.p2align 3
+_notify_blob:
+    .incbin "notify.macho"
+_notify_blob_end:

@@ -8,6 +8,7 @@ extern const uint8_t hello_blob[], hello_blob_end[];
 extern const uint8_t app_blob[], app_blob_end[];
 extern const uint8_t gfx_blob[], gfx_blob_end[];
 extern const uint8_t parent_blob[], parent_blob_end[], child_blob[], child_blob_end[];
+extern const uint8_t notify_blob[], notify_blob_end[];
 
 // Shared between the UI thread and the guest's thread.
 static UIImageView *gScreen;
@@ -125,7 +126,11 @@ static int readInput(int32_t point[2]) {
     [apple setTitle:@"Run notifyd (Apple)" forState:UIControlStateNormal];
     [apple addTarget:self action:@selector(runNotifyd) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, two, apple, self.output]];
+    UIButton *notify = [UIButton buttonWithType:UIButtonTypeSystem];
+    [notify setTitle:@"Notify through notifyd" forState:UIControlStateNormal];
+    [notify addTarget:self action:@selector(runNotify) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, two, apple, notify, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -160,14 +165,25 @@ static int readInput(int32_t point[2]) {
     }];
 }
 
-- (void)runNotifyd {
+- (void)runNotifyd { [self runNotifydWithClient:nil]; }
+
+- (void)runNotify {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *client = [docs stringByAppendingPathComponent:@"notify.macho"];
+    [[NSData dataWithBytes:notify_blob length:(NSUInteger)(notify_blob_end - notify_blob)]
+        writeToFile:client atomically:YES];
+    [self runNotifydWithClient:client];
+}
+
+- (void)runNotifydWithClient:(NSString *)client {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *program = [docs stringByAppendingPathComponent:@"notifyd"];
-    self.output.text = @"running notifyd for 10 seconds...";
+    int seconds = client ? 30 : 10; // with a client it ends as soon as that does
+    self.output.text = [NSString stringWithFormat:@"running notifyd for up to %d seconds...", seconds];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         static char log[1 << 20];
-        ik_run_service("/usr/lib/dyld", program.fileSystemRepresentation, "/usr/sbin/notifyd", 10,
-                       log, sizeof log);
+        ik_run_service("/usr/lib/dyld", program.fileSystemRepresentation, "/usr/sbin/notifyd",
+                       client.fileSystemRepresentation, seconds, log, sizeof log);
         NSString *text = [NSString stringWithUTF8String:log] ?: @"log is not text, see trace.txt";
         dispatch_async(dispatch_get_main_queue(), ^{ self.output.text = text; });
     });

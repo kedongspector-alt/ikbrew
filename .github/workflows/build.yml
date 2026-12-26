@@ -22,7 +22,7 @@ jobs:
             -framework CoreGraphics gfx.c -o gfx.macho
           xcrun -sdk macosx clang -arch arm64 -O1 -Wall -framework CoreGraphics gfx.c -o gfx_mac.macho
           mkdir -p mac
-          for p in parent child; do
+          for p in parent child notify; do
             xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall $p.c -o $p.macho
             xcrun -sdk macosx clang -arch arm64 -O1 -Wall $p.c -o mac/$p.macho
           done

@@ -41,9 +41,15 @@ int main(int argc, char **argv) {
         ik_run_dyld("/usr/lib/dyld", argv[5], big, sizeof big);
         ik_set_trace_path("");
         printf("--- two\n%s", big);
-        // Informational: this Mac's own notifyd, as a stand-in for the phone's.
+        ik_set_trace_path("trace.txt"); // DUMP
+        ik_run_dyld("/usr/lib/dyld", "mac/notify.macho", big, sizeof big); // DUMP
+        ik_set_trace_path(""); // DUMP
+        printf("--- control\n%s", big); // DUMP
+        // This Mac's own notifyd, as a stand-in for the phone's, and a program
+        // that gets a notification through it.
         ik_set_trace_path("trace.txt");
-        ik_run_service("/usr/lib/dyld", "mac/notifyd", "/usr/sbin/notifyd", 5, big, sizeof big);
+        ik_run_service("/usr/lib/dyld", "mac/notifyd", "/usr/sbin/notifyd", "mac/notify.macho", 20,
+                       big, sizeof big);
         ik_set_trace_path("");
         printf("--- service\n%s", big);
         fflush(stdout);
