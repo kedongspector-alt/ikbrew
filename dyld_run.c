@@ -137,7 +137,8 @@ static pthread_cond_t g_exit_wake = PTHREAD_COND_INITIALIZER;
 // /data is the one folder the guest may change. It is a real folder of ours.
 static bool is_var(const char *guest) { // launchd's /var, kept in /data/private
     return P->first_process && !strstr(guest, "..") &&
-           (strncmp(guest, "/var/", 5) == 0 || strncmp(guest, "/private/var/", 13) == 0);
+           (strncmp(guest, "/var/", 5) == 0 || strncmp(guest, "/private/var/", 13) == 0 ||
+            strncmp(guest, "/private//var/", 14) == 0); // as launchd writes one of them
 }
 
 static bool is_data(const char *guest) {
@@ -760,7 +761,10 @@ static int change_workloop(event_queue *q, event_loop *l, guest_event *e, uint64
             if (l->served && l->owner == (l->server | 3u)) l->owner = 0;
         }
     } else if (e->fflags & WL_IGNORE_STALE) {
+        // Not a failure, but not a request either: a worker has already done
+        // the work. Asking for another would start it on an idle queue.
         error = 0;
+        if (command == WL_REQUEST && !(e->flags & EVENT_DELETE)) return 0;
     }
     if (command == WL_SYNC_WAKE) {
         if (q->woken_count < 32) q->woken[q->woken_count++] = e->ident;
@@ -1586,7 +1590,7 @@ static void handle_syscall(ik_frame *f) {
         else guest_stat(f, fstat((int)a, &st), &st, b);
         return;
     }
-    case 92: // fcntl: only F_GETPATH needs a real answer
+    case 92: case 406: // fcntl: only F_GETPATH needs a real answer
         if (!owns_fd(a)) fail(f, EBADF);
         else if (b == 50 && !copy_out(c, fd_path(a), strlen(fd_path(a)) + 1)) fail(f, EFAULT);
         else done(f, 0);
