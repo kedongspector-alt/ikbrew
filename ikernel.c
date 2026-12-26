@@ -71,6 +71,15 @@ void ik_log(const char *fmt, ...) {
     size_t len = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
     pthread_mutex_lock(&g_log_lock);
     if (g_trace_fd >= 0) write(g_trace_fd, line, len);
+    // When full, drop the middle: the start and the end say the most.
+    if (g_log_used + len >= g_log_size && g_log_size >= 65536 && len < g_log_size / 4) {
+        static const char gap[] = "\n... part of the log left out ...\n";
+        size_t keep = g_log_size / 4, tail = g_log_size / 4;
+        memcpy(g_log + keep, gap, sizeof gap - 1);
+        memmove(g_log + keep + sizeof gap - 1, g_log + g_log_used - tail, tail);
+        g_log_used = keep + sizeof gap - 1 + tail;
+        g_log[g_log_used] = 0;
+    }
     if (g_log_used + len < g_log_size) {
         memcpy(g_log + g_log_used, line, len);
         g_log_used += len;
