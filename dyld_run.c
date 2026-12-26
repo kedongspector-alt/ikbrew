@@ -576,6 +576,10 @@ static int find_sender(const mach_msg_header_t *head) {
         if (g_sent[i].used && g_sent[i].port == head->msgh_local_port &&
             g_sent[i].id == (uint32_t)head->msgh_id && g_sent[i].size == head->msgh_size) found = i;
     }
+    for (int n = 0; n < NOTES && found < 0; n++) { // iOS may have changed the size on the way
+        int i = (g_sent_next + n) % NOTES;
+        if (g_sent[i].used && g_sent[i].port == head->msgh_local_port && g_sent[i].id == (uint32_t)head->msgh_id) found = i;
+    }
     if (found >= 0) {
         pid = g_sent[found].pid;
         g_sent[found].used = false;
@@ -1511,6 +1515,16 @@ static bool service_name(const uint8_t *bytes, size_t size, char *name, size_t r
 // and a program waits for logd's answer before it goes on.
 extern kern_return_t bootstrap_look_up(mach_port_t, const char *, mach_port_t *);
 extern mach_port_t bootstrap_port;
+
+// On a thread of its own: asking replaces the calling thread's private reply
+// port, and the guest's libraries have already noted that port down.
+typedef struct { const char *name; mach_port_t port; } lookup;
+static void *lookup_main(void *context) {
+    lookup *l = context;
+    if (bootstrap_look_up(bootstrap_port, l->name, &l->port) != KERN_SUCCESS) l->port = MACH_PORT_NULL;
+    return NULL;
+}
+
 static bool lent_service(ik_frame *f) {
     uint8_t request[512];
     mach_msg_header_t header;
@@ -1522,12 +1536,14 @@ static bool lent_service(ik_frame *f) {
     if (strncmp(name, "com.apple.logd", 14) != 0 && strncmp(name, "com.apple.diagnosticd", 21) != 0) return false;
     for (int i = 0; i < g_process_count; i++) // unless logd itself runs here
         if (strstr(g_processes[i]->exec_path, "/logd")) return false;
-    mach_port_t port = MACH_PORT_NULL;
-    if (bootstrap_look_up(bootstrap_port, name, &port) != KERN_SUCCESS || !port) {
+    lookup asked = { name, MACH_PORT_NULL };
+    pthread_t helper;
+    if (pthread_create(&helper, NULL, lookup_main, &asked) == 0) pthread_join(helper, NULL);
+    mach_port_t port = asked.port;
+    if (!port) {
         ik_log("  iOS does not offer it\n");
         return false;
     }
-    memcpy(&header, request, sizeof header);
     ik_log("  lent by iOS, port 0x%x\n", port);
     look_up_reply(f, (mach_port_t)(f->x[3] >> 32), port);
     return true;
@@ -1731,15 +1747,16 @@ static void handle_syscall(ik_frame *f) {
             uint64_t receives_at = 0;
             if (num == -47 && P->managed) {
                 bool kernel = f->x[1] & 0x200000000ull; // to iOS's kernel, not to a program
+                // MACH64_MSG_VECTOR: the message is described by an entry of
+                // its own, {send from, receive into, send size, receive room}.
+                struct { uint64_t from, into; uint32_t size, room; } vector = { message, 0, (uint32_t)(f->x[2] >> 32), 0 };
+                bool vectored = (f->x[1] & 0x100000000ull) && copy_in(&vector, message, sizeof vector);
                 if ((f->x[1] & 1) && !kernel)
                     note = note_send((uint32_t)f->x[2], (uint32_t)f->x[3], (uint32_t)(f->x[3] >> 32),
-                                     (uint32_t)(f->x[4] >> 32), (uint32_t)(f->x[2] >> 32));
+                                     (uint32_t)(f->x[4] >> 32), vector.size);
                 if ((f->x[1] & 1) && request_id == 3409) copy_in(&which, message + 32, sizeof which);
                 if ((f->x[1] & 2) && !kernel) {
-                    receives_at = message;
-                    uint64_t vector[2]; // MACH64_MSG_VECTOR: addresses to send from and receive into
-                    if ((f->x[1] & 0x100000000ull) && copy_in(vector, message, sizeof vector))
-                        receives_at = vector[1] ? vector[1] : vector[0];
+                    receives_at = !vectored ? message : vector.into ? vector.into : vector.from;
                 }
                 if (request_id >= XPC_CHECK_IN && request_id <= XPC_LOOK_UP && !P->first_process)
                     ik_log("  process %d (%d) asks launchd: %s\n", P->number, P->pid,
