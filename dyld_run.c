@@ -2358,12 +2358,18 @@ static mach_port_t spawn_port(uint64_t desc_at, uint32_t type, uint32_t which) {
     uint64_t ports[2] = { 0 };
     int32_t head[2] = { 0 }; // room, count
     if (!desc_at || !copy_in(ports, desc_at + 32, sizeof ports) || ports[0] < sizeof head ||
-        !copy_in(head, ports[1], sizeof head) || head[0] <= 0) return MACH_PORT_NULL;
-    size_t stride = (size_t)(ports[0] - sizeof head) / (size_t)head[0];
+        !copy_in(head, ports[1], sizeof head) || head[1] <= 0) return MACH_PORT_NULL;
+    // The size covers the entries in use, not the room for more.
+    size_t stride = (size_t)(ports[0] - sizeof head) / (size_t)head[1];
+    if (stride < 20 || stride > 64) {
+        ik_log("    port actions of an unexpected size: %llu bytes, %d of %d\n", (unsigned long long)ports[0],
+               head[1], head[0]);
+        stride = 24;
+    }
     mach_port_t found = MACH_PORT_NULL;
     for (int i = 0; i < head[1] && i < 16; i++) {
         uint32_t action[6] = { 0 };
-        if (stride < 20 || !copy_in(action, ports[1] + sizeof head + (uint64_t)i * stride, stride < 24 ? stride : 24)) break;
+        if (!copy_in(action, ports[1] + sizeof head + (uint64_t)i * stride, stride < 24 ? stride : 24)) break;
         ik_log("    port action type %u mask %u port 0x%x which %u\n", action[0], action[1], action[2], action[5]);
         if (action[0] == type && !found && (type != PORT_SPECIAL || action[5] == which || action[1] == which))
             found = action[2];
