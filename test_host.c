@@ -2,6 +2,7 @@
 // rejected rather than run.
 #include "display.h"
 #include "ikernel.h"
+#include <stdbool.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -45,12 +46,12 @@ int main(int argc, char **argv) {
         // This Mac's own notifyd, as a stand-in for the phone's, and a program
         // that gets a notification through it.
         ik_set_trace_path("trace.txt");
-        ik_run_service("/usr/lib/dyld", "mac/notifyd", "/usr/sbin/notifyd", "mac/notify.macho", 20,
+        bool notified = ik_run_service("/usr/lib/dyld", "mac/notifyd", "/usr/sbin/notifyd", "mac/notify.macho", 20,
                        big, sizeof big);
         ik_set_trace_path("");
         printf("--- service\n%s", big);
         fflush(stdout);
-        _exit(0); // its threads are still running
+        _exit(notified ? 0 : 1); // its threads are still running
     }
     if (argc < 2) return 2;
     bool probed = ik_probe(log, sizeof log);

@@ -320,7 +320,7 @@ static bool passes_to_kernel(int64_t num) {
     case -16: case -18: case -19: case -20: case -21: case -22: case -23: case -24: case -25:
     case -26: case -27: case -28: case -29: case -31: case -33: case -34: case -35: case -36:
     case -37: case -38: case -40: case -41: case -42: case -43: case -47: case -50: case -59: case -60:
-    case -61: case -70: case -89: case -90: case -91: case -92: case -93: case -94:
+    case -61: case -70: case -72: case -76: case -77: case -89: case -90: case -91: case -92: case -93: case -94:
         return true;
     default:
         return false;
@@ -999,7 +999,6 @@ static bool service_syscall(ik_frame *f, int64_t num) {
     return true;
 }
 
-static void dump_message(const char *label, uint64_t at, size_t size); // DUMP
 
 // ---- The part of launchd we implement: bootstrap check-in and look-up.
 //
@@ -1032,7 +1031,6 @@ static _Thread_local struct { mach_port_t port; size_t size; uint8_t bytes[256];
 // `size` includes the trailer. Finishes the mach_msg2 call in `f`.
 static void launchd_reply(ik_frame *f, mach_port_t local, void *reply, size_t size) {
     size_t room = (uint32_t)f->x[6];
-    ik_log("reply room %zu size %zu options 0x%llx\n", room, size, (unsigned long long)f->x[1]); // DUMP
     if (room >= size) {
         f->x[0] = copy_out(f->x[0], reply, size) ? 0 : 0x10004008 /* MACH_RCV_INVALID_DATA */;
         return;
@@ -1135,7 +1133,6 @@ static bool launchd_answers(ik_frame *f, uint32_t id) {
     if (send_size < sizeof header || send_size > sizeof request || !copy_in(request, message, send_size))
         return false;
     memcpy(&header, request, sizeof header);
-    if (id >= XPC_EVENT_LIST || id == XPC_EVENT_POLL) dump_message("publisher sent", message, send_size); // DUMP
     if (id == XPC_EVENT_POLL) { // "tell me about new subscribers": there are none
         ik_log("launchd: process %d waits for event subscribers\n", P->number);
         f->x[0] = 0;
@@ -1220,25 +1217,6 @@ static bool launchd_answers(ik_frame *f, uint32_t id) {
     ik_log("launchd: process %d checked in %s\n", P->number, name);
     return true;
 }
-
-// DUMP begin
-static void dump_message(const char *label, uint64_t at, size_t size) {
-    uint8_t bytes[1024];
-    if (size > sizeof bytes) size = sizeof bytes;
-    if (!copy_in(bytes, at, size)) return;
-    ik_log("%s %zu bytes\n", label, size);
-    for (size_t i = 0; i < size; i += 16) {
-        char line[80];
-        size_t n = 0;
-        for (size_t j = i; j < i + 16 && j < size; j++)
-            n += (size_t)snprintf(line + n, sizeof line - n, "%02x%s", bytes[j], j % 4 == 3 ? " " : "");
-        n += (size_t)snprintf(line + n, sizeof line - n, "|");
-        for (size_t j = i; j < i + 16 && j < size; j++)
-            n += (size_t)snprintf(line + n, sizeof line - n, "%c", bytes[j] > 32 && bytes[j] < 127 ? bytes[j] : '.');
-        ik_log("  %03zx: %s\n", i, line);
-    }
-}
-// DUMP end
 
 static void handle_syscall(ik_frame *f);
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t argv_at);
@@ -1328,14 +1306,7 @@ static void handle_syscall(ik_frame *f) {
             if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             uint64_t message = f->x[0];
-            uint32_t xpc_id = num == -47 && (f->x[1] & 1) ? (uint32_t)(f->x[4] >> 32) : 0; // DUMP
-            bool dump = P->number == 1 && (xpc_id & 0xFFFFF000u) && num == -47; // DUMP
-            static bool more; // DUMP
-            if (dump) dump_message("sent", message, (size_t)(f->x[2] >> 32)); // DUMP
-            if (dump) ik_log("id 0x%x rcv size %u\n", xpc_id, (uint32_t)f->x[6]); // DUMP
             f->x[0] = ik_raw_trap(f->x, num);
-            if (dump || more) dump_message("reply", message, 192); // DUMP
-            more = f->x[0] == 0x10004004; // DUMP
             if (num == -47 || num == -31) {
                 // A MIG reply carries its own result after the header.
                 struct { mach_msg_header_t head; uint32_t words[4]; } reply;
