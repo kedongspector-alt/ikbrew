@@ -26,7 +26,7 @@
 #include <unistd.h>
 
 #define STACK_BYTES (8u << 20)
-#define MAX_CALLS   20000
+#define MAX_CALLS   60000
 #define PLATFORM    0x80000000u
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
@@ -119,7 +119,13 @@ static pthread_cond_t g_exit_wake = PTHREAD_COND_INITIALIZER;
 // The only files the guest can reach, and the descriptors we opened for it.
 
 // /data is the one folder the guest may change. It is a real folder of ours.
+static bool is_var(const char *guest) { // launchd's /var, kept in /data/private
+    return P->first_process && !strstr(guest, "..") &&
+           (strncmp(guest, "/var/", 5) == 0 || strncmp(guest, "/private/var/", 13) == 0);
+}
+
 static bool is_data(const char *guest) {
+    if (is_var(guest)) return true;
     return (strcmp(guest, "/data") == 0 || strncmp(guest, "/data/", 6) == 0) && !strstr(guest, "..");
 }
 
@@ -131,6 +137,7 @@ static const char *host_path(const char *guest) {
         strlcpy(out, g_main_path, sizeof data[0]);
         char *slash = strrchr(out, '/');
         if (slash) *slash = 0; else strlcpy(out, ".", sizeof data[0]);
+        if (is_var(guest)) strlcat(out, strncmp(guest, "/var/", 5) == 0 ? "/data/private" : "/data", sizeof data[0]);
         strlcat(out, guest, sizeof data[0]);
         return out;
     }
@@ -145,6 +152,12 @@ static const char *host_path(const char *guest) {
     // The console is a sink too; writes are logged whatever the descriptor.
     if (strcmp(guest, "/dev/null") == 0 || strcmp(guest, "/dev/console") == 0) return "/dev/null";
     if (strcmp(guest, P->exec_path) == 0) return g_main_path;
+    // launchd reads its configuration. These are iOS's own files, opened only
+    // for reading and only as far as the app's sandbox allows.
+    if (P->first_process && !strstr(guest, "..") &&
+        (strncmp(guest, "/System/Library/", 16) == 0 || strncmp(guest, "/etc/", 5) == 0 ||
+         strncmp(guest, "/private/etc/", 13) == 0 || strncmp(guest, "/usr/share/", 11) == 0))
+        return guest;
     // Other files of the cache set, which dyld may open for itself.
     size_t stem = strlen(cache_path());
     if (stem && strncmp(guest, cache_path(), stem) == 0 && !strstr(guest, "..")) return guest;
@@ -211,7 +224,13 @@ static const char *guest_string(uint64_t at) {
 
 static const char *name_of(int64_t num) {
     static const struct { int num; const char *name; } names[] = {
-        { 1, "exit" }, { 3, "read" }, { 4, "write" }, { 5, "open" }, { 6, "close" }, { 20, "getpid" },
+        { 1, "exit" }, { 7, "wait4" }, { 15, "chmod" }, { 16, "chown" }, { 30, "accept" }, { 37, "kill" },
+        { 38, "crossarch_trap" }, { 46, "sigaction" }, { 54, "ioctl" }, { 55, "reboot" }, { 97, "socket" },
+        { 98, "connect" }, { 104, "bind" }, { 106, "listen" }, { 136, "mkdir" }, { 167, "mount" }, { 195, "setrlimit" },
+        { 244, "posix_spawn" }, { 344, "getdirentries64" }, { 345, "statfs64" }, { 347, "getfsstat64" },
+        { 440, "memorystatus_control" }, { 441, "guarded_open_np" }, { 446, "proc_rlimit_control" },
+        { 458, "coalition" }, { 459, "coalition_info" }, { 494, "persona" }, { 510, "coalition_ledger" },
+        { 3, "read" }, { 4, "write" }, { 5, "open" }, { 6, "close" }, { 20, "getpid" },
         { 24, "getuid" }, { 25, "geteuid" }, { 33, "access" }, { 73, "munmap" }, { 74, "mprotect" }, { 90, "dup2" }, { 48, "sigprocmask" },
         { 92, "fcntl" }, { 95, "fsync" }, { 153, "pread" }, { 169, "csops" }, { 170, "csops_audittoken" },
         { 197, "mmap" }, { 199, "lseek" }, { 202, "sysctl" }, { 220, "getattrlist" },
@@ -262,6 +281,11 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
                          uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
     static uint8_t value[4096];
     size_t len = sizeof value;
+    if (newp && P->first_process) { // launchd tunes the kernel; ours has nothing to tune
+        ik_log("  sysctl write acknowledged, not made\n");
+        if (oldlenp) give_sysctl(f, value, 0, 0, oldlenp); else done(f, 0);
+        return;
+    }
     if (newp) { fail(f, EPERM); return; }
     // The guest's main stack is ours to give it. The host's answer would have
     // libpthread treat the app's own stack as the guest's.
@@ -279,6 +303,13 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
         bool blob = name ? strcmp(name, "security.mac.img4.ignition_blob") == 0
                          : mib_is("security.mac.img4.ignition_blob", mib, count);
         if (blob) { fail(f, ENOENT); return; }
+        if (P->first_process && (name ? strcmp(name, "kern.minimalboot") == 0 : mib_is("kern.minimalboot", mib, count))) {
+            const int no = 0;
+            give_sysctl(f, &no, sizeof no, oldp, oldlenp);
+            return;
+        }
+        if (P->first_process && (name ? strcmp(name, "hw.osenvironment") == 0 : mib_is("hw.osenvironment", mib, count)))
+            bootargs = true; // also an empty string
         if (!bootargs) { ik_log("  host refused: %d\n", error); fail(f, error); return; }
         value[0] = 0; // the guest has no boot arguments
         len = 1;
@@ -299,7 +330,8 @@ static bool routine(ik_frame *f) {
     } else if (num == 338) {
         const char *path = guest_string(f->x[0]);
         if ((strncmp(path, "/System/", 8) != 0 && strncmp(path, "/usr/", 5) != 0) ||
-            strcmp(path, P->exec_path) == 0)
+            strcmp(path, P->exec_path) == 0 ||
+            (P->first_process && !strstr(path, ".dylib") && !strstr(path, ".framework")))
             return false;
         fail(f, ENOENT);
     } else {
@@ -922,6 +954,14 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         else done(f, (uint64_t)(100 + child->number));
         return true;
     }
+    case 334: case 423: { // semwait_signal: how sleep and nanosleep wait
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        int result = (int)syscall((int)num, (int)a, (int)b, (int)c, (int)f->x[3], (int64_t)f->x[4], (int32_t)f->x[5]);
+#pragma clang diagnostic pop
+        if (result < 0) fail(f, errno); else done(f, 0);
+        return true;
+    }
     case 111: case 410: // sigsuspend: no signals are ever delivered, so it sleeps
         ik_log("sigsuspend: thread sleeps\n");
         for (;;) sleep(3600);
@@ -1371,9 +1411,9 @@ static void handle_syscall(ik_frame *f) {
         guest_open(f, full, (int)c, (int)f->x[3]);
         return;
     }
-    case 6: case 399:
+    case 6: case 399: case 442:
         // Descriptors are closed when the run ends, so numbers are not reused.
-        if (!owns_fd(a)) fail(f, EBADF); else done(f, 0);
+        if (!owns_fd(a) && a > 2) fail(f, EBADF); else done(f, 0);
         return;
     case 3:   guest_read(f, a, b, c, -1); return;
     case 153: guest_read(f, a, b, c, (int64_t)f->x[3]); return;
@@ -1398,7 +1438,11 @@ static void handle_syscall(ik_frame *f) {
         else if (b == 50 && !copy_out(c, fd_path(a), strlen(fd_path(a)) + 1)) fail(f, EFAULT);
         else done(f, 0);
         return;
-    case 48: done(f, 0); return; // sigprocmask: no signals are delivered yet
+    case 46: case 48: case 329: { // sigaction, sigprocmask, pthread_sigmask: no signals are delivered yet
+        const uint8_t none[16] = { 0 };
+        if (c && !copy_out(c, none, num == 46 ? 16 : 4)) fail(f, EFAULT); else done(f, 0);
+        return;
+    }
     case 95: done(f, 0); return; // fsync: the guest only writes to sinks
     case 73: done(f, 0); return; // munmap: left in place
     case 74: cache_protect(a, b, (int)c); done(f, 0); return; // only cache data is changed
@@ -1489,6 +1533,85 @@ static void handle_syscall(ik_frame *f) {
         if (size && !copy_out(c, blob, (size_t)size)) fail(f, EFAULT);
         else if (result < 0) fail(f, error);
         else done(f, 0);
+        return;
+    }
+    case 54: fail(f, ENOTTY); return; // ioctl: nothing here is a terminal
+    case 195: done(f, 0); return; // setrlimit: the limits are the app's
+    case 199: { // lseek
+        off_t at = owns_fd(a) ? lseek((int)a, (off_t)b, (int)c) : -1;
+        if (!owns_fd(a)) fail(f, EBADF); else if (at < 0) fail(f, errno); else done(f, (uint64_t)at);
+        return;
+    }
+    case 344: { // getdirentries64(fd, buffer, size, position)
+        static uint8_t entries[8192];
+        int64_t position = 0;
+        size_t room = c < sizeof entries ? (size_t)c : sizeof entries;
+        if (!owns_fd(a)) { fail(f, EBADF); return; }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        ssize_t n = syscall(344, (int)a, entries, room, &position);
+#pragma clang diagnostic pop
+        if (n < 0) fail(f, errno);
+        else if ((n && !copy_out(b, entries, (size_t)n)) ||
+                 (f->x[3] && !copy_out(f->x[3], &position, sizeof position))) fail(f, EFAULT);
+        else done(f, (uint64_t)n);
+        return;
+    }
+    case 216: guest_open(f, guest_string(a), (int)b, (int)f->x[4]); return;       // open_dprotected_np
+    case 441: guest_open(f, guest_string(a), (int)f->x[3], (int)f->x[4]); return; // guarded_open_np
+    case 466: case 470: { // faccessat, fstatat64
+        static char full[512];
+        const char *rel = guest_string(b), *dir = fd_path(a);
+        if (rel[0] == '/' || !dir) strlcpy(full, rel, sizeof full);
+        else snprintf(full, sizeof full, "%s%s%s", dir, strcmp(dir, "/") ? "/" : "", rel);
+        ik_log("  path: %s\n", full);
+        const char *real = host_path(full);
+        struct stat st;
+        if (!real) fail(f, ENOENT);
+        else if (num == 466) { if (access(real, (int)c & R_OK)) fail(f, errno); else done(f, 0); }
+        else guest_stat(f, stat(real, &st), &st, c);
+        return;
+    }
+    // What only process 1 asks for. There is one app underneath, so its memory
+    // limits, coalitions (groups of processes) and personas (user identities)
+    // are bookkeeping that Brew agrees to and does nothing with.
+    case 15: case 16: case 123: case 124: case 467: case 468: // chmod, chown and relatives
+    case 440: case 446: case 510: case 532: // memorystatus_control, proc_rlimit_control, coalition limits
+        if (!P->first_process) break;
+        ik_log("  acknowledged\n");
+        done(f, 0);
+        return;
+    case 60: if (!P->first_process) break; done(f, 022); return; // umask
+    case 39: if (!P->first_process) break; done(f, 0); return;   // getppid
+    case 458: { // coalition(operation, *id, flags): 1 creates
+        static uint64_t next = 100;
+        if (!P->first_process) break;
+        ik_log("  coalition operation %llu\n", (unsigned long long)a);
+        if (a == 1) { next++; if (!copy_out(b, &next, sizeof next)) { fail(f, EFAULT); return; } }
+        done(f, 0);
+        return;
+    }
+    case 459: { // coalition_info(flavor, *id, buffer, *size): 1 is resource usage
+        uint64_t size = 0;
+        static const uint8_t zero[2048];
+        if (!P->first_process) break;
+        ik_log("  coalition info %llu\n", (unsigned long long)a);
+        if (a == 1 && copy_in(&size, f->x[3], sizeof size) && size <= sizeof zero) copy_out(c, zero, (size_t)size);
+        done(f, 0);
+        return;
+    }
+    case 494: { // persona(operation, flags, info, *id, *count, path)
+        static uint32_t next = 1000;
+        if (!P->first_process) break;
+        uint32_t info[4] = { 0 }; // version, id, type, group
+        copy_in(info, c, sizeof info);
+        ik_log("  persona operation %llu, id %u type %u\n", (unsigned long long)a, info[1], info[2]);
+        if (a == 1) { // allocate
+            next++;
+            if (f->x[3] && !copy_out(f->x[3], &next, sizeof next)) { fail(f, EFAULT); return; }
+            done(f, 0);
+        } else if (a == 2) done(f, 0);
+        else fail(f, ESRCH); // look-ups: there are none
         return;
     }
     case 194: { // getrlimit(resource, out)
@@ -1864,6 +1987,15 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     if (!process_load(&service, dyld_path)) return false;
     ik_fault_hook = on_guest_fault;
     mkdir(host_path("/data"), 0700);
+    if (service.first_process) {
+        static const char *const folders[] = { "/private", "/private/var", "/private/var/tmp", "/private/var/run",
+                                               "/private/var/db", "/private/var/mobile", "/private/var/mobile/tmp" };
+        for (size_t i = 0; i < sizeof folders / sizeof folders[0]; i++) {
+            char folder[64];
+            snprintf(folder, sizeof folder, "/data%s", folders[i]);
+            mkdir(host_path(folder), 0700);
+        }
+    }
     pthread_t host;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
