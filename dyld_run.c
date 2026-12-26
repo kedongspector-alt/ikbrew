@@ -104,6 +104,7 @@ static int g_process_count;
 #define STAND_IN_MAX   2000
 static int g_stand_ins;
 static enum { ENDED, RUNNING, REAL } g_stand_in_state[STAND_IN_MAX]; // REAL: a guest process has this number
+static mach_port_t g_launchd_port; // where launchd takes requests for the whole system
 static bool g_checked_in;                                            // one of them reached launchd
 static char g_stand_in_names[STAND_IN_MAX][64]; // their code signing identity
 static bool is_stand_in(uint64_t pid) {
@@ -456,6 +457,12 @@ static bool answered_locally(uint64_t message) {
     case 3403: case 3410: case 413: case 414: // mach_ports_register, task_ and host_set_special_port, host_set_exception_ports
         if (!P->first_process) return false;
         answer = KERN_SUCCESS;
+        if (header.msgh_id == 413) { // host_set_special_port: a port after the count, the slot after its NDR record
+            uint32_t port = 0, slot = 0;
+            if (copy_in(&port, message + 28, sizeof port) && copy_in(&slot, message + 48, sizeof slot))
+                ik_log("  host special port %u: 0x%x\n", slot, port);
+            if (slot == 16 && !g_launchd_port) g_launchd_port = port; // HOST_LAUNCHCTL_PORT
+        }
         break;
     default: return false;
     }
@@ -1670,7 +1677,11 @@ static void handle_syscall(ik_frame *f) {
             f->x[0] = ik_raw_trap(f->x, num);
             if (note >= 0 && f->x[0] >= 0x10000001 && f->x[0] < 0x10004000) forget_send(note); // not sent
             if (receives_at && !f->x[0]) correct_received(receives_at);
-            if (request_id == XPC_CHECK_IN && P->managed && !P->first_process && !f->x[0]) g_checked_in = true;
+            if (request_id == XPC_CHECK_IN && P->managed && !P->first_process && !f->x[0]) {
+                mach_msg_header_t answer; // with a port in it, unless it was refused
+                if (copy_in(&answer, message, sizeof answer) && (answer.msgh_bits & MACH_MSGH_BITS_COMPLEX)) g_checked_in = true;
+                ik_log("  check in: %s\n", g_checked_in ? "accepted" : "refused");
+            }
             if (which == TASK_BOOTSTRAP_PORT && P->bootstrap && !f->x[0]) {
                 struct { mach_msg_header_t head; mach_msg_body_t body; mach_msg_port_descriptor_t port; } answer;
                 if (copy_in(&answer, message, sizeof answer) && answer.head.msgh_id == 3509 &&
@@ -1732,6 +1743,8 @@ static void handle_syscall(ik_frame *f) {
             static uint8_t chunk[1u << 16];
             size_t len = c < sizeof chunk ? (size_t)c : sizeof chunk;
             if (!copy_in(chunk, b, len)) { fail(f, EFAULT); return; }
+            if (strstr(fd_path(a), "/launchd.log")) // what launchd thinks is going on
+                ik_log("  launchd.log: %.*s\n", (int)(len < 400 ? len : 400), (const char *)chunk);
             ssize_t wrote = write((int)a, chunk, len);
             if (wrote < 0) fail(f, errno); else done(f, (uint64_t)wrote);
             return;
@@ -2425,6 +2438,8 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
         p->argc = 1;
         p->managed = true;
         p->pid = pid;
+        // xpcproxy would ask launchd for this port; launchd offers it to the system.
+        if (!bootstrap) bootstrap = g_launchd_port;
         p->bootstrap = bootstrap;
         p->number = g_process_count + 1;
         if (!bootstrap) ik_log("  no bootstrap port was given\n");
