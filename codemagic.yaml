@@ -113,7 +113,7 @@ workflows:
           OUT=$(mktemp -d)
           URL=$(ipsw download ipsw --device iPhone13,4 --version 26.2 --urls | grep -m1 '^https://.*\.ipsw')
           ipsw extract --files --remote "$URL" --output "$OUT" \
-            --pattern '^/?(usr/libexec/(logd|configd|lsd|runningboardd|containermanagerd|backboardd|installd|usermanagerd)|usr/sbin/distnoted|System/Library/CoreServices/SpringBoard\.app/SpringBoard)$'
+            --pattern '^/?usr/libexec/containermanagerd_system$'
           mkdir -p programs
           find "$OUT" -type f -exec cp {} programs/ \;
           ls -l programs
