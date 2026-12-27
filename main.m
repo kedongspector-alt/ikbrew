@@ -156,11 +156,15 @@ static BOOL running; // one guest run at a time; main thread only
     [far setTitle:@"notifyd in a helper" forState:UIControlStateNormal];
     [far addTarget:self action:@selector(runNotifyInHelper) forControlEvents:UIControlEventTouchUpInside];
 
+    UIButton *all = [UIButton buttonWithType:UIButtonTypeSystem];
+    [all setTitle:@"All services, with a helper" forState:UIControlStateNormal];
+    [all addTarget:self action:@selector(runAllWithHelper) forControlEvents:UIControlEventTouchUpInside];
+
     UIButton *helpers = [UIButton buttonWithType:UIButtonTypeSystem];
     [helpers setTitle:@"Test helpers" forState:UIControlStateNormal];
     [helpers addTarget:self action:@selector(testHelpers) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, two, apple, notify, first, both, settings, far, helpers, self.output]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, two, apple, notify, first, both, settings, far, all, helpers, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -176,7 +180,12 @@ static BOOL running; // one guest run at a time; main thread only
 }
 
 // launchd and the test program here, Apple's notifyd in a second process.
-- (void)runNotifyInHelper {
+- (void)runNotifyInHelper { [self withHelper:^{ [self runNotifyWith:@"launchd" at:"/sbin/launchd"]; }]; }
+
+// Without the test program, which leaves a place in Brew for one more service.
+- (void)runAllWithHelper { [self withHelper:^{ [self runLaunchd]; }]; }
+
+- (void)withHelper:(void (^)(void))then {
     if (running) return;
     if (!ik_jit_ready()) { self.output.text = @"JIT: off (enable with StikDebug)"; return; }
     running = YES;
@@ -185,7 +194,7 @@ static BOOL running; // one guest run at a time; main thread only
         self.output.text = [NSString stringWithFormat:@"%@\n%@", self.output.text, text];
         if (!ready && !failed) return;
         running = NO;
-        if (ready) [self runNotifyWith:@"launchd" at:"/sbin/launchd"];
+        if (ready) then();
     });
 }
 

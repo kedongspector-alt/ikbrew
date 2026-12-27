@@ -118,7 +118,7 @@ static int g_process_count;
 // each gets a number, never runs, and counts as having ended with success.
 #define STAND_IN_FIRST 1000
 #define STAND_IN_MAX   2000
-enum { ENDED, RUNNING, REAL }; // REAL: a guest process has this number
+enum { ENDED, RUNNING, REAL, APP }; // REAL: a guest process has this number. APP: runs, and never was xpcproxy
 static sh_state *S; // shared with the helpers
 static ik_remote g_remote;
 #define g_stand_ins      (S->stand_ins)
@@ -476,6 +476,23 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
     // libpthread treat the app's own stack as the guest's.
     if (name ? strcmp(name, "kern.usrstack64") == 0 : mib_is("kern.usrstack64", mib, count)) {
         give_sysctl(f, &g_stack_top, sizeof g_stack_top, oldp, oldlenp);
+        return;
+    }
+    // The network's lists (interfaces, routes) are often longer than `value`.
+    if (!name && count && mib[0] == CTL_NET) {
+        uint64_t room = 0;
+        if (!oldlenp || !copy_in(&room, oldlenp, sizeof room)) { fail(f, EFAULT); return; }
+        len = room < 1u << 20 ? (size_t)room : 1u << 20;
+        void *list = oldp ? malloc(len ? len : 1) : NULL;
+        if (oldp && !list) { fail(f, ENOMEM); return; }
+        if (sysctl(mib, (u_int)count, list, &len, NULL, 0) != 0) {
+            int error = errno;
+            ik_log("  host refused: %d\n", error);
+            fail(f, error);
+        } else if (oldp) give_sysctl(f, list, len, oldp, oldlenp);
+        else if (copy_out(oldlenp, &len, sizeof len)) done(f, 0); // only its length was asked for
+        else fail(f, EFAULT);
+        free(list);
         return;
     }
     int result = name ? sysctlbyname(name, value, &len, NULL, 0)
@@ -1120,7 +1137,7 @@ static int change_note(event_queue *q, uint64_t loop, guest_event *e) {
         if (e->ident == 1) return 0;
         if (g_stand_in_state[e->ident - STAND_IN_FIRST] == ENDED)
             queue_proc_event(q, note, e, e->fflags & (PROC_EXIT | PROC_EXITSTATUS), 0);
-        else if ((e->fflags & PROC_EXEC) && !is_boot_task(e->ident)) // xpcproxy has turned into the service
+        else if ((e->fflags & PROC_EXEC) && !is_boot_task(e->ident) && g_stand_in_state[e->ident - STAND_IN_FIRST] != APP) // xpcproxy has turned into the service
             queue_proc_event(q, note, e, PROC_EXEC, 0);
         return 0;
     }
@@ -1701,6 +1718,7 @@ static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
 static uint64_t unserved_name(uint64_t at, size_t size) {
     static const char *const names[] = {
         "com.apple.online-auth-agent.xpc", // approves apps of companies that manage the phone
+        "com.apple.commcenter.coretelephony.xpc", // the modem's service: lsd asks it about the phone
     };
     static const uint8_t key[8] = { 'n', 'a', 'm', 'e', 0, 0, 0, 0 };
     uint8_t bytes[512];
@@ -2717,7 +2735,7 @@ static void handle_syscall(ik_frame *f) {
     case 37: // kill: only stand-ins, which have ended
         if (!P->managed) break;
         ik_log("  signal %llu for %lld ignored\n", (unsigned long long)b, (long long)(int)a);
-        if (is_stand_in(a) && g_stand_in_state[a - STAND_IN_FIRST] == RUNNING && (b == 9 || b == 15))
+        if (is_stand_in(a) && (g_stand_in_state[a - STAND_IN_FIRST] == RUNNING || g_stand_in_state[a - STAND_IN_FIRST] == APP) && (b == 9 || b == 15))
             tell_launchd((int)a, (int)b); // ended by that signal
         if (is_stand_in(a)) done(f, 0); else fail(f, ESRCH);
         return;
@@ -3481,8 +3499,11 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc
                         strcmp(guest_string(arg), "--init") == 0;
             g_stand_in_state[slot] = REAL;
             bool started = init && start_boot_task(pid);
-            g_stand_in_state[slot] = ENDED;
-            if (!started) {
+            // An app (SpringBoard) stays; launchd would start it again every 5 seconds.
+            bool app = !started && strstr(guest_string(path_at), ".app/");
+            g_stand_in_state[slot] = app ? APP : ENDED;
+            if (app) ik_log("  not run: stand-in %d counts as running\n", pid);
+            else if (!started) {
                 ik_log("  not run: stand-in %d reports success\n", pid);
             }
         }
