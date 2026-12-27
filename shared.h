@@ -27,8 +27,8 @@ typedef struct { // struct kpersona_info, xnu's bsd/sys/persona.h
 _Static_assert(sizeof(persona_info) == 348, "persona layout");
 
 typedef struct {
-    uint64_t port, reply, carried[SH_PORTS];
-    uint32_t used, id, size, count;
+    uint64_t reply, carried[SH_PORTS];
+    uint32_t id, size, count;
     int32_t pid;
 } sh_note;
 
@@ -42,9 +42,10 @@ typedef struct { // a guest program, whichever process it runs in
 } sh_member;
 
 typedef struct {
-    uint32_t lock, age;
+    uint32_t lock, turn, age; // turn: how often the lock was taken
     int32_t family[SH_FAMILY]; // iOS's numbers of Brew's own processes
     uint32_t next_note;
+    uint64_t waiting[SH_NOTES]; // the port of each note in use, 0 if free: quick to search
     sh_note notes[SH_NOTES];
     sh_name names[SH_SETS][SH_WAYS];
     int32_t members, checked_in;

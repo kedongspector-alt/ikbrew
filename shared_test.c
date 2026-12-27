@@ -14,10 +14,15 @@ static sh_state *s;
 
 static void *traffic(void *context) {
     int me = *(int *)context;
-    for (uint32_t i = 0; i < 5000; i++) {
+    for (uint32_t i = 0; i < 20000; i++) {
         sh_message out = { .to = 0x5000 + (uint32_t)me, .id = i, .size = 40 };
         sh_send(s, me, 2000 + me, &out);
-        if (sh_receive(s, me, &out) != 2000 + me) { __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED); break; }
+        int from = sh_receive(s, me, &out);
+        if (from != 2000 + me) {
+            printf("FAILED traffic of %d: message %u from %d\n", me, i, from);
+            __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED);
+            break;
+        }
     }
     return NULL;
 }
@@ -80,6 +85,11 @@ int main(void) {
     int who[4] = { 11, 12, 13, 14 };
     for (int i = 0; i < 4; i++) pthread_create(&threads[i], NULL, traffic, &who[i]);
     for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
+
+    // A process that ends while it holds the lock must not stop the others for good.
+    s->lock = 1;
+    sh_enter(s, 40);
+    CHECK("after a lost lock", sh_is_family(s, 40), true);
 
     printf("shared bookkeeping: %s\n", failures ? "FAILED" : "ok");
     return failures != 0;

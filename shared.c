@@ -3,19 +3,29 @@
 #include <string.h>
 #include <time.h>
 
-// The lock works between processes. One that is ended or paused while it holds
-// it must not stop the others for good, so after two seconds it is taken over.
+// The lock works between processes. One that is ended or paused while it holds it
+// must not stop the others for good: if nobody has had a turn for two seconds, the
+// lock is taken over. Waiting long is no reason, as long as the turns go on.
 static void take(sh_state *s) {
-    struct timespec start, now;
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    uint32_t seen = __atomic_load_n(&s->turn, __ATOMIC_RELAXED);
+    struct timespec since, now;
+    clock_gettime(CLOCK_MONOTONIC, &since);
     for (unsigned spins = 0;; spins++) {
         uint32_t open = 0;
-        if (__atomic_compare_exchange_n(&s->lock, &open, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (__atomic_compare_exchange_n(&s->lock, &open, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
         if (spins < 100) continue;
         nanosleep(&(struct timespec){ 0, 20000 }, NULL);
         clock_gettime(CLOCK_MONOTONIC, &now);
-        if (now.tv_sec - start.tv_sec > 2) return;
+        uint32_t turn = __atomic_load_n(&s->turn, __ATOMIC_RELAXED);
+        if (turn != seen) {
+            seen = turn;
+            since = now;
+        } else if (now.tv_sec - since.tv_sec > 2 &&
+                   __atomic_compare_exchange_n(&s->turn, &seen, seen + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return; // only one of those waiting gets here
+        }
     }
+    __atomic_add_fetch(&s->turn, 1, __ATOMIC_RELAXED);
 }
 static void release(sh_state *s) { __atomic_store_n(&s->lock, 0, __ATOMIC_RELEASE); }
 
@@ -101,14 +111,14 @@ int sh_send(sh_state *s, int me, int pid, const sh_message *m) {
     take(s);
     int at = (int)(s->next_note++ % SH_NOTES);
     sh_note *n = &s->notes[at];
-    n->port = identity(s, key_of(me, m->to), true);
+    uint64_t port = identity(s, key_of(me, m->to), true);
     n->reply = m->reply ? identity(s, key_of(me, m->reply), m->reply_once) : 0;
     n->id = m->id;
     n->size = m->size;
     n->pid = pid;
     n->count = m->count < SH_PORTS ? m->count : SH_PORTS;
     for (uint32_t i = 0; i < n->count; i++) n->carried[i] = m->ports[i] ? identity(s, key_of(me, m->ports[i]), false) : 0;
-    n->used = 1;
+    s->waiting[at] = port;
     release(s);
     return at;
 }
@@ -116,7 +126,7 @@ int sh_send(sh_state *s, int me, int pid, const sh_message *m) {
 void sh_forget(sh_state *s, int note) {
     if (note < 0) return;
     take(s);
-    s->notes[note].used = 0;
+    s->waiting[note] = 0;
     release(s);
 }
 
@@ -124,15 +134,18 @@ int sh_receive(sh_state *s, int me, const sh_message *m) {
     int pid = 0;
     take(s);
     uint64_t port = identity(s, key_of(me, m->to), false);
-    sh_note *found = NULL;
-    for (int exact = 1; exact >= 0 && !found; exact--) // iOS may have changed the size on the way
-        for (uint32_t i = 0; i < SH_NOTES && !found; i++) { // oldest first
-            sh_note *n = &s->notes[(s->next_note + i) % SH_NOTES];
-            if (n->used && n->port == port && n->id == m->id && (!exact || n->size == m->size)) found = n;
-        }
-    if (found) {
+    int at = -1, near = -1; // near: all but the size, which iOS may change on the way
+    for (uint32_t i = 0; i < SH_NOTES && at < 0; i++) { // oldest first
+        uint32_t k = (s->next_note + i) % SH_NOTES;
+        if (s->waiting[k] != port || s->notes[k].id != m->id) continue;
+        if (s->notes[k].size == m->size) at = (int)k;
+        else if (near < 0) near = (int)k;
+    }
+    if (at < 0) at = near;
+    if (at >= 0) {
+        sh_note *found = &s->notes[at];
         pid = found->pid;
-        found->used = 0;
+        s->waiting[at] = 0;
         if (m->reply && found->reply) put(s, key_of(me, m->reply), found->reply, m->reply_once);
         for (uint32_t i = 0; i < m->count && i < found->count; i++)
             if (m->ports[i] && found->carried[i]) put(s, key_of(me, m->ports[i]), found->carried[i], false);
