@@ -973,12 +973,20 @@ static void *pump_main(void *context) {
         pthread_mutex_lock(&p->wq_lock);
         if (p->wq_stop) { pthread_mutex_unlock(&p->wq_lock); return NULL; }
         knote *note = find_note(q, e);
-        int32_t qos = note ? note->qos : e->qos;
-        event_loop *l = note && note->loop ? find_loop(q, note->loop)
+        if (!note) { // unsubscribed while it was on its way: libdispatch traps on such an event
+            ik_log("event for process %d: filter %d ident 0x%llx flags 0x%x came too late, dropped\n", p->number,
+                   e->filter, (unsigned long long)e->ident, e->flags);
+            pthread_mutex_unlock(&p->wq_lock);
+            free(item->data);
+            free(item);
+            continue;
+        }
+        int32_t qos = note->qos;
+        event_loop *l = note->loop ? find_loop(q, note->loop)
                                            : &q->loops[(uint32_t)qos & PRIORITY_MANAGER ? 1 : 0];
-        ik_log("event for process %d: filter %d ident 0x%llx flags 0x%x fflags 0x%x data %lld loop 0x%llx%s\n",
+        ik_log("event for process %d: filter %d ident 0x%llx flags 0x%x fflags 0x%x data %lld loop 0x%llx\n",
                p->number, e->filter, (unsigned long long)e->ident, e->flags, e->fflags, (long long)e->data,
-               l ? (unsigned long long)l->id : 0, note ? "" : " (unknown)");
+               l ? (unsigned long long)l->id : 0);
         if (l) {
             e->qos = qos;
             queue_event(l, item);
@@ -1521,6 +1529,7 @@ static bool service_syscall(ik_frame *f, int64_t num) {
 // layouts below were captured from a successful check-in on macOS 2026.
 #define XPC_CHECK_IN 0x400000ceu
 #define XPC_LOOK_UP  0x400000cfu
+#define XPC_FIND     0x40000324u // the same for connections between programs
 // The options launchd creates the port of a domain with, seen on 23C55.
 #define DOMAIN_PORT  0x24b3u
 #define XPC_EVENT_LIST 0x40000193u // an event publisher's first request
@@ -1685,6 +1694,30 @@ static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
     }
     text[n] = 0;
     ik_log("  process %d says to 0x%x, id 0x%x:%s\n", P->number, to, id, text);
+}
+
+// Services that a program waits for without need, and that Brew does not run. Their
+// stand-ins would keep it waiting forever, so launchd is asked for a name it does
+// not know instead, and says so itself. Returns where in the request the name ends.
+static uint64_t unserved_name(uint64_t at, size_t size) {
+    static const char *const names[] = {
+        "com.apple.online-auth-agent.xpc", // approves apps of companies that manage the phone
+    };
+    static const uint8_t key[8] = { 'n', 'a', 'm', 'e', 0, 0, 0, 0 };
+    uint8_t bytes[512];
+    if (size > sizeof bytes || !copy_in(bytes, at, size)) return 0;
+    for (size_t i = 0; i + 16 < size; i += 4) {
+        if (memcmp(bytes + i, key, sizeof key) != 0) continue;
+        const char *name = (const char *)bytes + i + 16;
+        size_t length = strnlen(name, size - i - 16);
+        for (size_t n = 0; n < sizeof names / sizeof names[0]; n++)
+            if (length == strlen(names[n]) && memcmp(name, names[n], length) == 0) {
+                ik_log("  %s is not offered here\n", names[n]);
+                return at + i + 16 + length - 1;
+            }
+        return 0;
+    }
+    return 0;
 }
 
 static bool lent_service(ik_frame *f, uint64_t into) { // `into`: where the answer goes, if not over the question
@@ -2229,13 +2262,16 @@ static void handle_syscall(ik_frame *f) {
             uint64_t port_args[4] = { f->x[0], f->x[1], f->x[2], f->x[3] };
             uint32_t which = 0; // of task_get_special_port, after its header and NDR record
             int note = -1;
-            uint64_t receives_at = 0;
+            uint64_t receives_at = 0, renamed = 0;
+            char last = 0; // the letter that was changed
             if (num == -47 && P->managed) {
                 bool kernel = f->x[1] & 0x200000000ull; // to iOS's kernel, not to a program
                 // MACH64_MSG_VECTOR: the message is described by an entry of
                 // its own, {send from, receive into, send size, receive room}.
                 struct { uint64_t from, into; uint32_t size, room; } vector = { message, 0, (uint32_t)(f->x[2] >> 32), 0 };
                 bool vectored = (f->x[1] & 0x100000000ull) && copy_in(&vector, message, sizeof vector);
+                if ((f->x[1] & 1) && !P->first_process && (request_id == XPC_FIND || request_id == XPC_LOOK_UP) &&
+                    (renamed = unserved_name(vector.from, vector.size)) && copy_in(&last, renamed, 1)) copy_out(renamed, "?", 1);
                 if ((f->x[1] & 1) && !kernel && !P->first_process) log_request(vector.from, vector.size, (uint32_t)f->x[3], request_id);
                 if ((f->x[1] & 1) && !kernel)
                     note = note_send((uint32_t)f->x[2], (uint32_t)f->x[3], (uint32_t)(f->x[3] >> 32),
@@ -2254,6 +2290,8 @@ static void handle_syscall(ik_frame *f) {
                 ik_log("  reserves 0x%llx at 0x%llx\n", (unsigned long long)span[1], (unsigned long long)span[0]);
             }
             f->x[0] = ik_raw_trap(f->x, num);
+            char now = 0;
+            if (renamed && copy_in(&now, renamed, 1) && now == '?') copy_out(renamed, &last, 1); // unless the answer is there
             if (note >= 0 && f->x[0] >= 0x10000001 && f->x[0] < 0x10004000) forget_send(note); // not sent
             if (receives_at && !f->x[0]) correct_received(receives_at);
             if (request_id == XPC_CHECK_IN && P->managed && !P->first_process && !f->x[0]) {
