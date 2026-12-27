@@ -109,7 +109,16 @@ bool sh_knows(sh_state *s, int me, uint32_t name) {
 // ---- Messages.
 int sh_send(sh_state *s, int me, int pid, const sh_message *m) {
     take(s);
-    int at = (int)(s->next_note++ % SH_NOTES);
+    // A free place first: messages for iOS's own services are never seen to arrive
+    // and keep theirs, while one on its way to a guest must not lose its place.
+    int at = -1, oldest = 0;
+    for (uint32_t i = 0; i < SH_NOTES && at < 0; i++) {
+        uint32_t k = (s->next_note + i) % SH_NOTES;
+        if (!s->waiting[k]) at = (int)k;
+        else if ((int32_t)(s->notes[k].order - s->notes[oldest].order) < 0) oldest = (int)k;
+    }
+    if (at < 0) at = oldest;
+    s->next_note = (uint32_t)at + 1;
     sh_note *n = &s->notes[at];
     uint64_t port = identity(s, key_of(me, m->to), true);
     n->reply = m->reply ? identity(s, key_of(me, m->reply), m->reply_once) : 0;
@@ -118,6 +127,7 @@ int sh_send(sh_state *s, int me, int pid, const sh_message *m) {
     n->pid = pid;
     n->count = m->count < SH_PORTS ? m->count : SH_PORTS;
     for (uint32_t i = 0; i < n->count; i++) n->carried[i] = m->ports[i] ? identity(s, key_of(me, m->ports[i]), false) : 0;
+    n->order = s->sent++;
     s->waiting[at] = port;
     release(s);
     return at;
@@ -135,11 +145,10 @@ int sh_receive(sh_state *s, int me, const sh_message *m) {
     take(s);
     uint64_t port = identity(s, key_of(me, m->to), false);
     int at = -1, near = -1; // near: all but the size, which iOS may change on the way
-    for (uint32_t i = 0; i < SH_NOTES && at < 0; i++) { // oldest first
-        uint32_t k = (s->next_note + i) % SH_NOTES;
+    for (int k = 0; k < SH_NOTES; k++) { // the one sent first
         if (s->waiting[k] != port || s->notes[k].id != m->id) continue;
-        if (s->notes[k].size == m->size) at = (int)k;
-        else if (near < 0) near = (int)k;
+        int *best = s->notes[k].size == m->size ? &at : &near;
+        if (*best < 0 || (int32_t)(s->notes[k].order - s->notes[*best].order) < 0) *best = k;
     }
     if (at < 0) at = near;
     if (at >= 0) {

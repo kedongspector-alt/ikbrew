@@ -81,6 +81,20 @@ int main(void) {
     CHECK("member", sh_member_with(s, 1094)->uid, 33);
     CHECK("no member", sh_member_with(s, 1095) == NULL, true);
 
+    // A slow receiver: thousands of other messages come and go before it looks, and
+    // more than there is room for go to iOS and are never seen again.
+    sh_send(s, 10, 1068, &(sh_message){ .to = 0x703, .id = 77, .size = 24 });
+    sh_send(s, 10, 1033, &(sh_message){ .to = 0x703, .id = 77, .size = 24 });
+    for (uint32_t i = 0; i < 10000; i++) {
+        sh_send(s, 10, 1, &(sh_message){ .to = 0x503, .id = 78, .size = 24 });
+        sh_receive(s, 10, &(sh_message){ .to = 0x503, .id = 78, .size = 24 });
+    }
+    CHECK("slow, first", sh_receive(s, 20, &(sh_message){ .to = 0xb03, .id = 77, .size = 24 }), 1068);
+    CHECK("slow, second", sh_receive(s, 20, &(sh_message){ .to = 0xb03, .id = 77, .size = 24 }), 1033);
+    for (uint32_t i = 0; i < 10000; i++) sh_send(s, 10, 1022, &(sh_message){ .to = 0x9903, .id = i, .size = 24 });
+    sh_send(s, 10, 1022, &(sh_message){ .to = 0x503, .id = 79, .size = 24 });
+    CHECK("when full", sh_receive(s, 10, &(sh_message){ .to = 0x503, .id = 79, .size = 24 }), 1022);
+
     pthread_t threads[4];
     int who[4] = { 11, 12, 13, 14 };
     for (int i = 0; i < 4; i++) pthread_create(&threads[i], NULL, traffic, &who[i]);
