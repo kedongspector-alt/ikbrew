@@ -1,6 +1,7 @@
 // The mini kernel: runs a loaded guest and answers its system calls.
 #include "ikernel.h"
 #include "loader.h"
+#include "remote.h"
 #include "kernel_internal.h"
 
 #include <dlfcn.h>
@@ -300,8 +301,12 @@ void ik_begin_log(char *log, size_t log_size) {
     if (log_size) log[0] = 0;
 
     if (g_trace_fd >= 0) close(g_trace_fd);
-    g_trace_fd = g_trace_path[0] ? open(g_trace_path, O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1;
+    g_trace_fd = g_trace_path[0] ? open(g_trace_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644) : -1;
 }
+
+// Helpers write to the same file: with O_APPEND no line lands on another.
+int ik_open_trace(void) { return g_trace_path[0] ? open(g_trace_path, O_WRONLY | O_CREAT | O_APPEND, 0644) : -1; }
+void ik_set_trace_fd(int fd) { g_trace_fd = fd; }
 
 bool ik_run_guest(const char *path, char *log, size_t log_size) {
     ik_begin_log(log, log_size);

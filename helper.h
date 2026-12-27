@@ -10,6 +10,7 @@
 #define HELPER_ENDPOINT @"endpoint" // where Brew takes calls
 #define HELPER_PORTS    @"ports"    // where Brew takes Mach ports
 #define HELPER_REPORT   @"report"
+#define HELPER_SERVES   @"serves"   // not a test: it is to run guest services
 #define HELPER_COUNT    3
 
 @protocol BrewLink
@@ -39,6 +40,12 @@ typedef struct { brew_note note; mach_msg_audit_trailer_t trailer; } brew_note_r
 kern_return_t brew_send(mach_port_t to, mach_port_t back, uint32_t word);
 // Waits up to 5 seconds. `pid` is who iOS says it came from.
 kern_return_t brew_receive(mach_port_t at, brew_note_received *into, int *pid);
+
+// Starts the helper that runs guest services. `update` is called on the main
+// thread until it is ready, or has failed.
+void brew_start_helper(void (^update)(NSString *text, BOOL ready, BOOL failed));
+// In the helper: joins Brew. Returns once it has JIT; the services run on.
+void brew_serve(NSXPCListenerEndpoint *line);
 
 // Starts three helpers and collects what they report. `update` gets the text so
 // far, on the main thread; `finished` is true the last time.

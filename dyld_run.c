@@ -6,7 +6,9 @@
 #include "ikernel.h"
 #include "kernel_internal.h"
 #include "loader.h"
+#include "remote.h"
 #include "service.h"
+#include "shared.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
@@ -106,9 +108,6 @@ typedef struct process {
     mach_port_t bootstrap; // the port it finds launchd by
     char label[128];       // what launchd calls it
     bool for_system, for_user; // the domains of launchd it belongs to
-    uint8_t *signature;   // its file's code signature, once asked for
-    size_t signature_size;
-    bool signature_read;
     bool boot_task;       // runs beside launchd's start; launchd takes it as already done
 } process;
 
@@ -119,12 +118,16 @@ static int g_process_count;
 // each gets a number, never runs, and counts as having ended with success.
 #define STAND_IN_FIRST 1000
 #define STAND_IN_MAX   2000
-static int g_stand_ins;
-static enum { ENDED, RUNNING, REAL } g_stand_in_state[STAND_IN_MAX]; // REAL: a guest process has this number
+enum { ENDED, RUNNING, REAL }; // REAL: a guest process has this number
+static sh_state *S; // shared with the helpers
+static ik_remote g_remote;
+#define g_stand_ins      (S->stand_ins)
+#define g_stand_in_state (S->stand_in_state)
+#define g_stand_in_names (S->stand_in_names) // their code signing identity
+#define g_checked_in     (S->checked_in)     // one of them reached launchd
+_Static_assert(STAND_IN_MAX == SH_STAND_INS, "room for stand-ins");
 static mach_port_t g_launchd_port; // where launchd takes requests for the whole system
 static mach_port_t g_user_port;    // and for the user's domain, "user/501"
-static bool g_checked_in;                                            // one of them reached launchd
-static char g_stand_in_names[STAND_IN_MAX][64]; // their code signing identity
 static bool is_stand_in(uint64_t pid) {
     return pid >= STAND_IN_FIRST && pid < STAND_IN_FIRST + (uint64_t)g_stand_ins;
 }
@@ -138,8 +141,26 @@ static bool is_boot_task(uint64_t pid) {
     return p && p->boot_task;
 }
 static uint32_t uid_of(uint64_t pid) {
-    const process *p = process_with(pid);
-    return p ? p->uid : 0;
+    const sh_member *m = sh_member_with(S, (int)pid);
+    return m ? m->uid : 0;
+}
+
+void ik_set_remote(const ik_remote *remote) { g_remote = *remote; }
+
+void *ik_shared(size_t *size) {
+    if (!S) {
+        void *at = mmap(NULL, sizeof *S, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+        if (at == MAP_FAILED) { ik_log("no memory for the shared state: %s\n", strerror(errno)); abort(); }
+        S = at;
+        sh_enter(S, getpid());
+    }
+    if (size) *size = sizeof *S;
+    return S;
+}
+
+void ik_join(void *shared) {
+    S = shared;
+    sh_enter(S, getpid());
 }
 static _Thread_local process *P;
 static pthread_mutex_t g_exit_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -294,9 +315,17 @@ static void close_fds(void) {
 
 static void guest_open(ik_frame *f, const char *path, int flags, int mode) {
     ik_log("  path: %s\n", path);
+    int fd;
+    if (g_remote.open_file && (is_data(path) || strncmp(path, "/etc/", 5) == 0) && g_fd_count < MAX_FDS) {
+        fd = g_remote.open_file(path, flags & ~0x20000000, mode);
+        if (fd < 0) { fail(f, -fd); return; }
+        strlcpy(g_fd_paths[g_fd_count], path, sizeof g_fd_paths[0]);
+        g_fds[g_fd_count++] = fd;
+        done(f, (uint64_t)fd);
+        return;
+    }
     const char *real = host_path(path);
     if (!real || g_fd_count == MAX_FDS) { fail(f, ENOENT); return; }
-    int fd;
     // 0x20000000 is O_NOFOLLOW_ANY; the way to our folder has links in it.
     if (is_data(path)) fd = open(real, flags & ~0x20000000, mode);
     else fd = open(real, strcmp(real, "/dev/null") == 0 ? O_RDWR : O_RDONLY);
@@ -632,88 +661,56 @@ static bool host_exception_ports(uint64_t message, const mach_msg_header_t *head
 // ---- Who sent a message. iOS stamps every message with the sender's process,
 // which is the same one for all guests. launchd and the services tell programs
 // apart by it, so we note each send and correct the stamp on arrival.
-#define NOTES 4096
-static struct { bool used; uint32_t port, id, size, reply; int pid; } g_sent[NOTES];
-static struct { uint32_t name, port; } g_once[NOTES]; // a send-once right and the port behind it
-static int g_sent_next, g_once_next;
-static pthread_mutex_t g_sent_lock = PTHREAD_MUTEX_INITIALIZER;
+//
+// With helpers the stamp is right about the process, but several guests share each
+// one, and a port is called something else on the other side. shared.c follows both.
 
-static uint32_t behind(uint32_t name, bool forget) { // needs g_sent_lock
-    for (int i = 0; i < NOTES; i++) {
-        if (!g_once[i].name || g_once[i].name != name) continue;
-        uint32_t port = g_once[i].port;
-        if (forget) g_once[i].name = 0;
-        return port;
+// The ports a message carries, in order. `at` is the whole message, header first.
+static uint32_t carried_ports(uint64_t at, uint32_t size, uint32_t names[SH_PORTS]) {
+    uint32_t count = 0, found = 0;
+    if (size < 28 || !copy_in(&count, at + 24, sizeof count)) return 0;
+    for (uint64_t from = at + 28; count && found < SH_PORTS && from + 12 <= at + size; count--) {
+        uint32_t words[4] = { 0 };
+        if (!copy_in(words, from, from + 16 <= at + size ? 16 : 12)) break;
+        uint32_t kind = words[2] >> 24; // 0 a port, 4 a guarded port, else memory
+        if (kind == 0) names[found++] = words[0];
+        else if (kind == 4) names[found++] = words[3];
+        from += kind == 0 ? 12 : 16;
     }
-    return 0;
+    return found;
 }
 
 // Before a send. Returns the note's index, or -1 if no guest will receive it.
-static int note_send(uint32_t bits, uint32_t to, uint32_t reply, uint32_t id, uint32_t size) {
+static int note_send(uint32_t bits, uint32_t to, uint32_t reply, uint32_t id, uint32_t size, uint64_t from) {
     mach_port_type_t type = 0;
-    pthread_mutex_lock(&g_sent_lock);
-    uint32_t port = behind(to, true);
     // Any right counts, not only one whose receiver is known: a new connection's
     // receiving end may itself still be on its way to the service in a message.
-    if (!port && mach_port_type(mach_task_self(), to, &type) == KERN_SUCCESS &&
-        (type & (MACH_PORT_TYPE_RECEIVE | MACH_PORT_TYPE_SEND)))
-        port = to;
-    int at = -1;
-    if (port) {
-        uint32_t kind = MACH_MSGH_BITS_LOCAL(bits);
-        if (kind == MACH_MSG_TYPE_MOVE_SEND_ONCE) reply = behind(reply, true);
-        at = g_sent_next++ % NOTES;
-        g_sent[at].used = true;
-        g_sent[at].port = port;
-        g_sent[at].id = id;
-        g_sent[at].size = size;
-        g_sent[at].reply = reply;
-        g_sent[at].pid = P->pid;
-    }
-    pthread_mutex_unlock(&g_sent_lock);
-    return at;
+    if (!sh_knows(S, getpid(), to) &&
+        (mach_port_type(mach_task_self(), to, &type) != KERN_SUCCESS ||
+         !(type & (MACH_PORT_TYPE_RECEIVE | MACH_PORT_TYPE_SEND)))) return -1;
+    sh_message m = { .to = to, .reply = reply, .id = id, .size = size,
+                     .reply_once = MACH_MSGH_BITS_LOCAL(bits) == MACH_MSG_TYPE_MOVE_SEND_ONCE };
+    if (bits & MACH_MSGH_BITS_COMPLEX) m.count = carried_ports(from, size, m.ports);
+    return sh_send(S, getpid(), P->pid, &m);
 }
 
-static void forget_send(int at) {
-    pthread_mutex_lock(&g_sent_lock);
-    if (at >= 0) g_sent[at].used = false;
-    pthread_mutex_unlock(&g_sent_lock);
-}
+static void forget_send(int at) { sh_forget(S, at); }
 
 // After a receive: the sender's number, or 0 if unknown.
-static int find_sender(const mach_msg_header_t *head) {
-    int found = -1, pid = 0;
-    pthread_mutex_lock(&g_sent_lock);
-    for (int n = 0; n < NOTES && found < 0; n++) { // oldest first
-        int i = (g_sent_next + n) % NOTES;
-        if (g_sent[i].used && g_sent[i].port == head->msgh_local_port &&
-            g_sent[i].id == (uint32_t)head->msgh_id && g_sent[i].size == head->msgh_size) found = i;
-    }
-    for (int n = 0; n < NOTES && found < 0; n++) { // iOS may have changed the size on the way
-        int i = (g_sent_next + n) % NOTES;
-        if (g_sent[i].used && g_sent[i].port == head->msgh_local_port && g_sent[i].id == (uint32_t)head->msgh_id) found = i;
-    }
-    if (found >= 0) {
-        pid = g_sent[found].pid;
-        g_sent[found].used = false;
-        if (MACH_MSGH_BITS_REMOTE(head->msgh_bits) == MACH_MSG_TYPE_PORT_SEND_ONCE && head->msgh_remote_port) {
-            int at = g_once_next++ % NOTES;
-            g_once[at].name = head->msgh_remote_port;
-            g_once[at].port = g_sent[found].reply;
-        }
-    }
-    pthread_mutex_unlock(&g_sent_lock);
-    return pid;
+static int find_sender(const mach_msg_header_t *head, uint64_t at) {
+    sh_message m = { .to = head->msgh_local_port, .reply = head->msgh_remote_port, .id = (uint32_t)head->msgh_id,
+                     .size = head->msgh_size,
+                     .reply_once = MACH_MSGH_BITS_REMOTE(head->msgh_bits) == MACH_MSG_TYPE_PORT_SEND_ONCE };
+    if (head->msgh_bits & MACH_MSGH_BITS_COMPLEX) m.count = carried_ports(at, head->msgh_size, m.ports);
+    return sh_receive(S, getpid(), &m);
 }
 
-// `trailer` follows the message, padded to 4 bytes. True if it was changed.
-static bool correct_sender(const mach_msg_header_t *head, mach_msg_audit_trailer_t *trailer, size_t have) {
+// `at` is the message, `trailer` what follows it, padded to 4 bytes. True if the
+// trailer was changed.
+static bool correct_sender(const mach_msg_header_t *head, uint64_t at, mach_msg_audit_trailer_t *trailer, size_t have) {
+    int pid = find_sender(head, at); // also settles the note and the reply right
     if (have < sizeof *trailer || trailer->msgh_trailer_size < sizeof *trailer ||
-        trailer->msgh_audit.val[5] != (uint32_t)getpid()) {
-        find_sender(head); // still settles the note and the reply right
-        return false;
-    }
-    int pid = find_sender(head);
+        !sh_is_family(S, (int)trailer->msgh_audit.val[5])) return false;
     if (!pid) {
         ik_log("  sender unknown: id 0x%x size %u on port 0x%x\n", head->msgh_id, head->msgh_size, head->msgh_local_port);
         return false;
@@ -731,7 +728,7 @@ static void correct_received(uint64_t at) {
     uint64_t after = at + ((head.msgh_size + 3) & ~3u);
     size_t have = copy_in(&trailer, after, 8) && trailer.msgh_trailer_size >= sizeof trailer &&
                   copy_in(&trailer, after, sizeof trailer) ? sizeof trailer : 0;
-    if (correct_sender(&head, &trailer, have)) copy_out(after, &trailer, sizeof trailer);
+    if (correct_sender(&head, at, &trailer, have)) copy_out(after, &trailer, sizeof trailer);
 }
 
 // ---- Threads. A guest thread is a host thread running on the guest's stack.
@@ -968,7 +965,7 @@ static void *pump_main(void *context) {
         if (p->managed && e->filter == FILTER_MACHPORT && e->ext[0] && item->data && !e->fflags) {
             mach_msg_header_t *head = (mach_msg_header_t *)e->ext[0]; // in item->data
             uint8_t *after = (uint8_t *)head + ((head->msgh_size + 3) & ~3u), *end = (uint8_t *)item->data + EVENT_DATA;
-            correct_sender(head, (mach_msg_audit_trailer_t *)after, after < end ? (size_t)(end - after) : 0);
+            correct_sender(head, e->ext[0], (mach_msg_audit_trailer_t *)after, after < end ? (size_t)(end - after) : 0);
         }
         pthread_mutex_lock(&p->wq_lock);
         if (p->wq_stop) { pthread_mutex_unlock(&p->wq_lock); return NULL; }
@@ -1382,7 +1379,9 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
             process *real = process_with(a);
             if (g_stand_in_state[a - STAND_IN_FIRST] != ENDED && (c & 1 /* WNOHANG */)) { done(f, 0); return true; }
             while (g_stand_in_state[a - STAND_IN_FIRST] != ENDED) usleep(20000);
-            const int status = real && !real->boot_task ? (real->exit_code & 0xFF) << 8 : 0;
+            const sh_member *elsewhere = sh_member_with(S, (int)a);
+            const int status = real && real->boot_task ? 0 : real ? (real->exit_code & 0xFF) << 8
+                             : elsewhere ? (elsewhere->exit_code & 0xFF) << 8 : 0;
             if (b && !copy_out(b, &status, sizeof status)) fail(f, EFAULT); else done(f, a);
             return true;
         }
@@ -1873,9 +1872,8 @@ static uint32_t big_endian(const uint8_t *at) {
     return (uint32_t)at[0] << 24 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 8 | at[3];
 }
 
-static void read_signature(process *p) {
-    p->signature_read = true;
-    int fd = open(p->main_path, O_RDONLY);
+static void read_signature(const char *file, sh_member *m) {
+    int fd = open(file, O_RDONLY);
     if (fd < 0) return;
     uint32_t head[8]; // struct mach_header_64
     if (pread(fd, head, sizeof head, 0) == sizeof head && head[0] == 0xFEEDFACF && head[5] < 65536) {
@@ -1886,10 +1884,11 @@ static void read_signature(process *p) {
                 memcpy(command, commands + at, sizeof command);
                 if (command[1] < 8) break;
                 at += command[1];
-                if (command[0] != 0x1D /* LC_CODE_SIGNATURE */ || command[3] < 12 || command[3] > (1u << 22)) continue;
-                p->signature = malloc(command[3]);
-                if (p->signature && pread(fd, p->signature, command[3], command[2]) == (ssize_t)command[3] &&
-                    big_endian(p->signature) == 0xFADE0CC0) p->signature_size = command[3];
+                if (command[0] != 0x1D /* LC_CODE_SIGNATURE */) continue;
+                if (command[3] < 12 || command[3] > sizeof m->signature)
+                    ik_log("  signature of %s is too large: %u bytes\n", file, command[3]);
+                else if (pread(fd, m->signature, command[3], command[2]) == (ssize_t)command[3] &&
+                         big_endian(m->signature) == 0xFADE0CC0) m->signature_size = command[3];
                 break;
             }
         free(commands);
@@ -1897,10 +1896,22 @@ static void read_signature(process *p) {
     close(fd);
 }
 
+// Makes a program known to all of Brew's processes.
+static void enroll(const process *p, int real) {
+    sh_member *m = sh_add_member(S, p->pid);
+    if (!m) { ik_log("  too many programs to keep track of\n"); return; }
+    m->real = real;
+    m->number = p->number;
+    m->uid = p->uid;
+    m->persona = p->persona;
+    m->persona_type = p->persona_type;
+    strlcpy(m->path, p->exec_path, sizeof m->path);
+    read_signature(p->main_path, m);
+}
+
 // One part, with its own magic and length first: 0 code directory, 5 permissions
 // as text, 7 permissions in binary. NULL if there is none.
-static const uint8_t *signature_part(process *p, uint32_t kind) {
-    if (!p->signature_read) read_signature(p);
+static const uint8_t *signature_part(const sh_member *p, uint32_t kind) {
     const uint8_t *all = p->signature;
     size_t size = p->signature_size;
     if (size < 12) return NULL;
@@ -1915,7 +1926,7 @@ static const uint8_t *signature_part(process *p, uint32_t kind) {
 }
 
 // The identity or the team, as csops gives them: type 0, length, text.
-static const uint8_t *signed_name(process *p, bool team, uint8_t *to, size_t room) {
+static const uint8_t *signed_name(const sh_member *p, bool team, uint8_t *to, size_t room) {
     const uint8_t *code = signature_part(p, 0);
     if (!code) return NULL;
     uint32_t length = big_endian(code + 4), version = length >= 52 ? big_endian(code + 8) : 0;
@@ -2025,26 +2036,17 @@ static bool file_call(ik_frame *f, int64_t num) {
 
 // Personas: the identities ("work", "system") a user can act as. iOS's kernel
 // keeps the list and lets no app near it, so launchd and its services share one here.
-#pragma pack(push, 4)
-typedef struct { // struct kpersona_info, xnu's bsd/sys/persona.h
-    uint32_t version, id;
-    int32_t type;
-    uint32_t group, group_count, groups[16], member;
-    char name[256];
-    uint32_t uid; // only from version 2 on
-} persona_info;
-#pragma pack(pop)
-_Static_assert(sizeof(persona_info) == 348, "persona layout");
 enum { PERSONA_ALLOC = 1, PERSONA_DEALLOC = 3, PERSONA_GET = 4, PERSONA_INFO = 5,
        PERSONA_OF_PROCESS = 6, PERSONA_FIND = 7, PERSONA_FIND_BY_TYPE = 9 };
 
-static persona_info g_personas[16];
+#define g_personas (S->personas)
 static _Thread_local uint32_t t_persona; // the one it is about to start a program with
 static _Thread_local uint32_t t_persona_type; // what launchd last looked for, just before starting a program
 
-static const persona_info *persona_of(const process *p) {
+static const persona_info *persona_of(int pid) {
+    const sh_member *p = sh_member_with(S, pid);
     const persona_info *found = NULL;
-    if (!p || p->first_process) return NULL;
+    if (!p) return NULL; // nor has launchd one
     for (int i = 0; i < 16; i++) {
         const persona_info *one = &g_personas[i];
         if (one->id && one->id == p->persona) return one;
@@ -2141,7 +2143,7 @@ static void persona_call(ik_frame *f) { // (operation, flags, info, *id, *count,
         return;
     }
     case PERSONA_GET: case PERSONA_OF_PROCESS: { // the caller's own; or the one of the process in *id
-        const persona_info *one = persona_of(operation == PERSONA_GET || !id ? P : process_with(id));
+        const persona_info *one = persona_of(operation == PERSONA_GET || !id ? P->pid : (int)id);
         if (!one) { fail(f, ESRCH); return; }
         persona_info answer = *one;
         answer.version = info.version;
@@ -2275,7 +2277,7 @@ static void handle_syscall(ik_frame *f) {
                 if ((f->x[1] & 1) && !kernel && !P->first_process) log_request(vector.from, vector.size, (uint32_t)f->x[3], request_id);
                 if ((f->x[1] & 1) && !kernel)
                     note = note_send((uint32_t)f->x[2], (uint32_t)f->x[3], (uint32_t)(f->x[3] >> 32),
-                                     (uint32_t)(f->x[4] >> 32), vector.size);
+                                     (uint32_t)(f->x[4] >> 32), vector.size, vector.from);
                 if ((f->x[1] & 1) && request_id == 3409) copy_in(&which, message + 32, sizeof which);
                 if ((f->x[1] & 2) && !kernel) {
                     receives_at = !vectored ? message : vector.into ? vector.into : vector.from;
@@ -2511,8 +2513,8 @@ static void handle_syscall(ik_frame *f) {
         }
         uint64_t asked = b;
         if (P->managed && a == 2 && c == 11 && (b == 1 || is_stand_in(b))) { // where its program is
-            process *other = process_with(b);
-            const char *where = other ? other->exec_path : "/usr/libexec/xpcproxy";
+            const sh_member *other = sh_member_with(S, (int)b);
+            const char *where = b == 1 ? "/sbin/launchd" : other ? other->path : "/usr/libexec/xpcproxy";
             size_t length = strlen(where);
             if (size <= length || !copy_out(f->x[4], where, length + 1)) fail(f, EFAULT); else done(f, length);
             return;
@@ -2590,7 +2592,7 @@ static void handle_syscall(ik_frame *f) {
             return;
         }
         // What Apple signed the program with: identity, permissions as text and binary.
-        process *signer = P->managed && a != 1 && is_stand_in(a) ? process_with(a) : NULL;
+        const sh_member *signer = P->managed && a != 1 && is_stand_in(a) ? sh_member_with(S, (int)a) : NULL;
         if (signer && signature_part(signer, 0) && (b == 7 || b == 11 || b == 14 || b == 16)) {
             static uint8_t named[8 + 256];
             const uint8_t *answer = NULL;
@@ -2601,7 +2603,7 @@ static void handle_syscall(ik_frame *f) {
             else { ik_log("  no such name\n"); fail(f, ENOENT); return; }
             uint8_t head[8] = { 0 };
             if (answer) memcpy(head + 4, answer + 4, 4);
-            ik_log("  signature of %s: %u bytes for question %llu\n", signer->exec_path, length, (unsigned long long)b);
+            ik_log("  signature of %s: %u bytes for question %llu\n", signer->path, length, (unsigned long long)b);
             if (size < sizeof head) fail(f, ERANGE);
             else if (!answer) { if (copy_out(c, head, sizeof head)) done(f, 0); else fail(f, EFAULT); }
             else if (size < length) { copy_out(c, head, sizeof head); fail(f, ERANGE); }
@@ -3052,6 +3054,12 @@ static void process_ended(process *p, int code) {
     p->finished = true;
     pthread_cond_broadcast(&g_exit_wake);
     pthread_mutex_unlock(&g_exit_lock);
+    sh_member *member = p->managed ? sh_member_with(S, p->pid) : NULL;
+    if (member) {
+        member->exit_code = code;
+        member->finished = 1;
+    }
+    if (g_remote.ended && p->managed) g_remote.ended(p->pid, code);
     if (p->boot_task) ik_log("boot task %s ended\n", p->exec_path); // launchd has gone on long ago
     else if (p->managed && !p->first_process) tell_launchd(p->pid, (code & 0xFF) << 8);
 }
@@ -3259,7 +3267,8 @@ static bool launch(process *p, int pid, mach_port_t bootstrap) {
         if (kr) kr = mach_port_insert_right(mach_task_self(), bootstrap, bootstrap, MACH_MSG_TYPE_MAKE_SEND);
         if (kr) ik_log("  no right to send to that port: %d\n", kr);
     }
-    if (!process_load(p, g_dyld_path)) { free(p); return false; }
+    if (g_process_count == MAX_PROCS || !process_load(p, g_dyld_path)) { free(p); return false; }
+    enroll(p, getpid());
     g_processes[g_process_count++] = p;
     pthread_t host;
     if (pthread_create(&host, NULL, child_main, p)) return false;
@@ -3268,11 +3277,104 @@ static bool launch(process *p, int pid, mach_port_t bootstrap) {
     return true;
 }
 
+// The services that run in a helper when there is one.
+static bool lives_elsewhere(const char *label) {
+    return strcmp(label, "com.apple.notifyd") == 0;
+}
+
+// Hands a service to the helper instead of running it here. Frees `p`.
+static bool launch_elsewhere(process *p, int pid, mach_port_t bootstrap) {
+    static ik_service service; // under the lock
+    memset(&service, 0, sizeof service);
+    p->pid = service.pid = pid;
+    p->number = service.number = 21 + S->members;
+    p->persona = service.persona = t_persona;
+    p->persona_type = service.persona_type = t_persona_type;
+    service.argc = p->argc;
+    service.uid = p->uid;
+    memcpy(service.args, p->args, sizeof service.args);
+    memcpy(service.env, p->env, sizeof service.env);
+    strlcpy(service.label, p->label, sizeof service.label);
+    strlcpy(service.exec_path, p->exec_path, sizeof service.exec_path);
+    strlcpy(service.program, p->main_path, sizeof service.program);
+    service.bootstrap = bootstrap;
+    service.bootstrap_identity = sh_identity(S, getpid(), bootstrap);
+    enroll(p, 0);
+    free(p);
+    bool sent = g_remote.start(&service);
+    ik_log("  %s to a helper: %s as %d, number %d\n", sent ? "handed" : "COULD NOT be handed", service.exec_path, pid, service.number);
+    return sent;
+}
+
+// In a helper: runs a service that Brew handed over.
+bool ik_run_remote(const ik_service *service) {
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    _Static_assert(sizeof service->args == sizeof ((process *)0)->args && sizeof service->env == sizeof ((process *)0)->env,
+                   "a service fits a process");
+    process *p = calloc(1, sizeof *p);
+    if (!p) return false;
+    memcpy(p->args, service->args, sizeof p->args);
+    memcpy(p->env, service->env, sizeof p->env);
+    p->argc = service->argc;
+    p->uid = service->uid;
+    p->pid = service->pid;
+    p->number = service->number;
+    p->persona = service->persona;
+    p->persona_type = service->persona_type;
+    p->bootstrap = service->bootstrap;
+    p->managed = p->sees_system = true;
+    strlcpy(p->label, service->label, sizeof p->label);
+    strlcpy(p->exec_path, service->exec_path, sizeof p->exec_path);
+    strlcpy(p->main_path, service->program, sizeof p->main_path);
+    sh_set_identity(S, getpid(), service->bootstrap, service->bootstrap_identity);
+    pthread_mutex_lock(&one);
+    P = p;
+    static bool ready;
+    strlcpy(g_dyld_path, "/usr/lib/dyld", sizeof g_dyld_path);
+    if (!ready) {
+        ready = cache_open();
+        ik_fault_hook = on_guest_fault;
+        mkdir(host_path("/data"), 0700);
+        mkdir(host_path("/data/programs"), 0700);
+    }
+    bool ok = ready && g_process_count < MAX_PROCS && process_load(p, g_dyld_path);
+    if (ok) {
+        g_processes[g_process_count++] = p;
+        sh_member *m = sh_member_with(S, p->pid);
+        if (m) m->real = getpid();
+        ik_log("[%d] runs in helper process %d: %s\n", p->number, getpid(), p->exec_path);
+        pthread_t host;
+        ok = pthread_create(&host, NULL, child_main, p) == 0;
+        if (ok) pthread_detach(host);
+    }
+    pthread_mutex_unlock(&one);
+    return ok;
+}
+
+// In Brew: a helper's program has ended.
+void ik_remote_ended(int pid, int code) {
+    ik_log("the helper's program %d ended with code %d\n", pid, code);
+    tell_launchd(pid, (code & 0xFF) << 8);
+}
+
+int ik_open_shared_file(const char *path, int flags, int mode) {
+    if (!g_process_count) return -ENOENT;
+    pthread_mutex_lock(&g_syscall_lock);
+    process *was = P;
+    P = g_processes[0]; // whose folder it is
+    const char *real = is_data(path) || strncmp(path, "/etc/", 5) == 0 ? host_path(path) : NULL;
+    int fd = real ? open(real, flags, mode) : -1, error = real ? errno : ENOENT;
+    P = was;
+    pthread_mutex_unlock(&g_syscall_lock);
+    return fd < 0 ? -error : fd;
+}
+
 // launchd starts every service through xpcproxy, which becomes the service.
 // Brew does xpcproxy's part and starts it directly, if its file is in Brew's
 // folder. False if it is not there or does not start.
 static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
-    if (g_process_count == MAX_PROCS) return false;
+    bool elsewhere = g_remote.start && lives_elsewhere(label);
+    if (g_process_count == MAX_PROCS && !elsewhere) return false;
     process *p = calloc(1, sizeof *p);
     if (!p) return false;
     strlcpy(p->main_path, g_main_path, sizeof p->main_path);
@@ -3300,7 +3402,7 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
         for (int i = 0; i < g_process_count; i++) user |= strcmp(g_processes[i]->label, label) == 0;
     if (!bootstrap) bootstrap = user && g_user_port ? g_user_port : g_launchd_port;
     ik_log("  its domain: %s, port 0x%x\n", bootstrap == g_user_port && bootstrap ? "user" : "system", bootstrap);
-    return launch(p, pid, bootstrap);
+    return elsewhere ? launch_elsewhere(p, pid, bootstrap) : launch(p, pid, bootstrap);
 }
 
 // usermanagerd --init, if its lists do not exist yet. False if there is nothing to do.
@@ -3466,6 +3568,7 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     ik_log("host build %s\ndyld: %s\n", build, dyld_path);
     if (!cache_open()) return false;
 
+    ik_shared(NULL);
     static process first; // static: threads may still look at it after we return
     memset(&first, 0, sizeof first);
     first.number = 1;
@@ -3532,6 +3635,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     if (!ik_jit_ready()) { ik_log("blocked: no JIT. Enable it with StikDebug, then run again.\n"); return false; }
     if (access(main_path, R_OK) != 0) { ik_log("not found: %s\nPut the file in Brew's folder in Files.\n", main_path); return false; }
     if (!cache_open()) return false;
+    ik_shared(NULL);
     used = true;
 
     static process service;
@@ -3629,6 +3733,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
         pthread_mutex_lock(&g_syscall_lock);
         client->number = g_process_count + 1;
         bool loaded = g_process_count < MAX_PROCS && process_load(client, dyld_path);
+        if (loaded && client->managed) enroll(client, getpid());
         if (loaded) g_processes[g_process_count++] = client;
         pthread_mutex_unlock(&g_syscall_lock);
         if (!loaded || pthread_create(&host, &attr, child_main, client)) return false;
@@ -3647,6 +3752,13 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
                                     p->boot_task ? " --init" : "", p->exit_code);
             else ik_log("summary: %d %s is running\n", p->number, p->exec_path);
         }
+    for (int i = 0; service.managed && i < S->members; i++) {
+        const sh_member *m = &S->member[i];
+        if (m->real == getpid()) continue;
+        if (m->finished) ik_log("summary: %d %s ended with code %d, in helper process %d\n", m->number, m->path, m->exit_code, m->real);
+        else if (m->real) ik_log("summary: %d %s is running, in helper process %d\n", m->number, m->path, m->real);
+        else ik_log("summary: %d %s never started in the helper\n", m->number, m->path);
+    }
     cache_report(service.copy);
     if (client_path) {
         bool passed = client == &clients[rounds - 1] && client->finished && client->exit_code == 0;

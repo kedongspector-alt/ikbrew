@@ -52,6 +52,10 @@ __attribute__((constructor)) static void allow_endpoints(void) {
     NSDictionary *info = item.userInfo ?: @{};
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
+            if ([info[HELPER_SERVES] boolValue]) { // the request stays open, and the helper with it
+                brew_serve(info[HELPER_PORTS]);
+                return;
+            }
             self->_report = [NSMutableString new];
             [self examine:info];
             NSExtensionItem *answer = [NSExtensionItem new];

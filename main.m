@@ -152,11 +152,15 @@ static BOOL running; // one guest run at a time; main thread only
     [settings setTitle:@"Settings through cfprefsd" forState:UIControlStateNormal];
     [settings addTarget:self action:@selector(runSettings) forControlEvents:UIControlEventTouchUpInside];
 
+    UIButton *far = [UIButton buttonWithType:UIButtonTypeSystem];
+    [far setTitle:@"notifyd in a helper" forState:UIControlStateNormal];
+    [far addTarget:self action:@selector(runNotifyInHelper) forControlEvents:UIControlEventTouchUpInside];
+
     UIButton *helpers = [UIButton buttonWithType:UIButtonTypeSystem];
     [helpers setTitle:@"Test helpers" forState:UIControlStateNormal];
     [helpers addTarget:self action:@selector(testHelpers) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, two, apple, notify, first, both, settings, helpers, self.output]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, two, apple, notify, first, both, settings, far, helpers, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -169,6 +173,20 @@ static BOOL running; // one guest run at a time; main thread only
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
     ]];
+}
+
+// launchd and the test program here, Apple's notifyd in a second process.
+- (void)runNotifyInHelper {
+    if (running) return;
+    if (!ik_jit_ready()) { self.output.text = @"JIT: off (enable with StikDebug)"; return; }
+    running = YES;
+    self.output.text = @"starting the helper...";
+    brew_start_helper(^(NSString *text, BOOL ready, BOOL failed) {
+        self.output.text = [NSString stringWithFormat:@"%@\n%@", self.output.text, text];
+        if (!ready && !failed) return;
+        running = NO;
+        if (ready) [self runNotifyWith:@"launchd" at:"/sbin/launchd"];
+    });
 }
 
 - (void)testHelpers {

@@ -41,8 +41,9 @@ workflows:
           #!/bin/bash
           set -e
           xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
-            ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S test_host.c -framework CoreFoundation -o test_host
+            ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S test_host.c -framework CoreFoundation -o test_host
           cp /usr/sbin/notifyd mac/notifyd
+          xcrun -sdk macosx clang -arch arm64 -O1 -Wall shared.c shared_test.c -o shared_test && ./shared_test
           # The full log is an artifact; only the results are shown here.
           code=0
           ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho > test.log 2>&1 || code=$?
@@ -79,14 +80,14 @@ workflows:
           mkdir -p Payload/Brew.app
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
             -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreFoundation \
-            main.m helper_host.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
+            main.m helper_host.m helper_link.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
           cp Info.plist Payload/Brew.app/
           # The helper: a second process of Brew, as an app extension.
           HELPER=Payload/Brew.app/PlugIns/BrewHelper.appex
           mkdir -p $HELPER
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
             -fobjc-arc -O1 -Wall -fapplication-extension -e _NSExtensionMain -framework Foundation -framework CoreFoundation \
-            helper.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S guest_blob.S -o $HELPER/BrewHelper
+            helper.m helper_serve.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S guest_blob.S -o $HELPER/BrewHelper
           cp helper-Info.plist $HELPER/Info.plist
           plutil -lint $HELPER/Info.plist Payload/Brew.app/Info.plist
           codesign -f -s - --entitlements Brew.entitlements $HELPER

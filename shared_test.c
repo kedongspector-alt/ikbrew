@@ -1,0 +1,86 @@
+// Follows made-up messages between two processes, 10 (Brew) and 20 (a helper),
+// whose names for the same port differ, and checks who is taken for the sender.
+#include "shared.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int failures;
+#define CHECK(what, got, want) do { long long g = (long long)(got), w = (long long)(want); \
+    if (g != w) { failures++; printf("FAILED %s: %lld, not %lld\n", what, g, w); } } while (0)
+
+static sh_state *s;
+
+static void *traffic(void *context) {
+    int me = *(int *)context;
+    for (uint32_t i = 0; i < 5000; i++) {
+        sh_message out = { .to = 0x5000 + (uint32_t)me, .id = i, .size = 40 };
+        sh_send(s, me, 2000 + me, &out);
+        if (sh_receive(s, me, &out) != 2000 + me) { __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED); break; }
+    }
+    return NULL;
+}
+
+int main(void) {
+    s = calloc(1, sizeof *s);
+    if (!s) return 1;
+    sh_enter(s, 10);
+    sh_enter(s, 20);
+    sh_enter(s, 20);
+    CHECK("family", s->family[2], 0);
+    CHECK("stranger", sh_is_family(s, 30), false);
+
+    // One process: names are the same on both ends.
+    sh_message local = { .to = 0x103, .reply = 0x203, .id = 1, .size = 100 };
+    sh_send(s, 10, 1022, &local);
+    CHECK("local", sh_receive(s, 10, &(sh_message){ .to = 0x103, .reply = 0x303, .reply_once = true, .id = 1, .size = 100 }), 1022);
+    sh_send(s, 10, 1, &(sh_message){ .to = 0x303, .id = 2, .size = 50 });
+    CHECK("local answer", sh_receive(s, 10, &(sh_message){ .to = 0x203, .id = 2, .size = 50 }), 1);
+
+    // launchd's port, 0x503 in Brew, is 0x903 in the helper.
+    sh_set_identity(s, 20, 0x903, sh_identity(s, 10, 0x503));
+    // notifyd checks in; the answer brings the right to receive on its service port.
+    sh_send(s, 20, 1094, &(sh_message){ .to = 0x903, .reply = 0xa03, .id = 0x400000ce, .size = 168 });
+    CHECK("check in", sh_receive(s, 10, &(sh_message){ .to = 0x503, .reply = 0x603, .reply_once = true, .id = 0x400000ce, .size = 168 }), 1094);
+    sh_send(s, 10, 1, &(sh_message){ .to = 0x603, .id = 0x20000000, .size = 72, .count = 1, .ports = { 0x703 } });
+    CHECK("its answer", sh_receive(s, 20, &(sh_message){ .to = 0xa03, .id = 0x20000000, .size = 72, .count = 1, .ports = { 0xb03 } }), 1);
+    CHECK("a used right is forgotten", sh_knows(s, 10, 0x603), false);
+
+    // Two clients in Brew write to that port at once, with the same kind of message.
+    sh_send(s, 10, 1068, &(sh_message){ .to = 0x703, .reply = 0xc03, .id = 1023, .size = 24 });
+    sh_send(s, 10, 1033, &(sh_message){ .to = 0x703, .reply = 0xd03, .id = 1023, .size = 24 });
+    CHECK("first client", sh_receive(s, 20, &(sh_message){ .to = 0xb03, .reply = 0xe03, .reply_once = true, .id = 1023, .size = 24 }), 1068);
+    CHECK("second client", sh_receive(s, 20, &(sh_message){ .to = 0xb03, .reply = 0xf03, .reply_once = true, .id = 1023, .size = 24 }), 1033);
+    // The answers go out in the other order, one with a port of the helper's own.
+    sh_send(s, 20, 1094, &(sh_message){ .to = 0xf03, .id = 1123, .size = 48, .count = 2, .ports = { 0, 0x1103 } });
+    sh_send(s, 20, 1094, &(sh_message){ .to = 0xe03, .id = 1123, .size = 48 });
+    CHECK("answer to the second", sh_receive(s, 10, &(sh_message){ .to = 0xd03, .id = 1123, .size = 48, .count = 2, .ports = { 0, 0x1203 } }), 1094);
+    CHECK("answer to the first", sh_receive(s, 10, &(sh_message){ .to = 0xc03, .id = 1123, .size = 48 }), 1094);
+    sh_send(s, 10, 1033, &(sh_message){ .to = 0x1203, .id = 7, .size = 30 });
+    CHECK("the helper's own port", sh_receive(s, 20, &(sh_message){ .to = 0x1103, .id = 7, .size = 32 }), 1033);
+
+    // A failed send, a message nobody noted, a name used again for something else.
+    sh_forget(s, sh_send(s, 10, 1068, &(sh_message){ .to = 0x703, .id = 5, .size = 24 }));
+    CHECK("not sent", sh_receive(s, 20, &(sh_message){ .to = 0xb03, .id = 5, .size = 24 }), 0);
+    sh_send(s, 10, 1022, &(sh_message){ .to = 0x503, .id = 9, .size = 24, .count = 1, .ports = { 0x1203 } });
+    CHECK("home again", sh_receive(s, 10, &(sh_message){ .to = 0x503, .id = 9, .size = 24, .count = 1, .ports = { 0x1203 } }), 1022);
+    CHECK("still the helper's", sh_identity(s, 10, 0x1203), sh_identity(s, 20, 0x1103));
+
+    // More names than there is room for: the newest must survive.
+    for (uint32_t i = 1; i <= 100000; i++) sh_set_identity(s, 20, 0x100000 + i, i);
+    CHECK("the newest name", sh_identity(s, 20, 0x100000 + 100000), 100000);
+
+    sh_member *m = sh_add_member(s, 1094);
+    m->uid = 33;
+    CHECK("member", sh_member_with(s, 1094)->uid, 33);
+    CHECK("no member", sh_member_with(s, 1095) == NULL, true);
+
+    pthread_t threads[4];
+    int who[4] = { 11, 12, 13, 14 };
+    for (int i = 0; i < 4; i++) pthread_create(&threads[i], NULL, traffic, &who[i]);
+    for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
+
+    printf("shared bookkeeping: %s\n", failures ? "FAILED" : "ok");
+    return failures != 0;
+}
