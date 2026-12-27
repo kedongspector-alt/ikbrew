@@ -10,7 +10,9 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <mach-o/dyld.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <mach/mach.h>
@@ -97,6 +99,7 @@ typedef struct process {
     bool managed;       // lives under the real launchd (which is itself included)
     bool sees_system;   // may read iOS's own files, as far as the app's sandbox does
     int pid;            // its number there
+    uint32_t persona, persona_type; // the identity launchd gave it, or the kind it wanted for it
     uint32_t uid;       // and the user it runs as (the group has the same number)
     mach_port_t bootstrap; // the port it finds launchd by
     char label[128];       // what launchd calls it
@@ -182,6 +185,31 @@ static bool is_data(const char *guest) {
 // block into a method. Its pages of code come from the file itself, signed.
 #define TRAMPOLINES "/usr/lib/libobjc-trampolines.dylib"
 
+// Where this iOS keeps that file. The app's own Objective-C needs it as well, so
+// making one such method here brings it in, and dyld then knows its path.
+static const char *trampolines_file(void) {
+    static char found[512];
+    if (found[0]) return found;
+    void *(*make)(void *) = (void *(*)(void *))dlsym(RTLD_DEFAULT, "imp_implementationWithBlock");
+    if (make) make((void *)^(void *me) { (void)me; });
+    const char *places[4] = { NULL, TRAMPOLINES, "/System/Cryptexes/OS" TRAMPOLINES, "/private/preboot/Cryptexes/OS" TRAMPOLINES };
+    for (uint32_t i = 0; i < _dyld_image_count() && !places[0]; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "libobjc-trampolines")) places[0] = name;
+    }
+    ik_log("  the app's own copy: %s\n", places[0] ? places[0] : "not loaded");
+    for (int i = 0; i < 4 && !found[0]; i++) {
+        if (!places[i]) continue;
+        int fd = open(places[i], O_RDONLY);
+        ik_log("  %s: %s\n", places[i], fd < 0 ? strerror(errno) : "can be read");
+        if (fd < 0) continue;
+        close(fd);
+        strlcpy(found, places[i], sizeof found);
+    }
+    if (!found[0]) strlcpy(found, TRAMPOLINES, sizeof found);
+    return found;
+}
+
 static const char *host_path(const char *guest) {
     if (is_data(guest)) {
         static char data[2][1024]; // two, so rename can hold both names
@@ -235,7 +263,7 @@ static const char *host_path(const char *guest) {
         (strncmp(guest, "/System/Library/", 16) == 0 || strncmp(guest, "/etc/", 5) == 0 ||
          strncmp(guest, "/private/etc/", 13) == 0 || strncmp(guest, "/usr/share/", 11) == 0))
         return guest;
-    if (strcmp(guest, TRAMPOLINES) == 0) return guest;
+    if (strcmp(guest, TRAMPOLINES) == 0) return trampolines_file();
     // Other files of the cache set, which dyld may open for itself.
     size_t stem = strlen(cache_path());
     if (stem && strncmp(guest, cache_path(), stem) == 0 && !strstr(guest, "..")) return guest;
@@ -1633,6 +1661,16 @@ static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
     char text[400];
     size_t n = 0;
     for (size_t i = start; i < size;) {
+        uint32_t kind = 0;
+        if (i % 4 == 0 && i + 8 <= size) memcpy(&kind, bytes + i, sizeof kind);
+        bool wide = kind == 0x3000 || kind == 0x4000; // whole numbers; 0x2000 is yes or no
+        if ((kind == 0x2000 || (wide && i + 12 <= size)) && n + 24 < sizeof text) {
+            int64_t value = 0;
+            memcpy(&value, bytes + i + 4, wide ? 8 : 4);
+            n += (size_t)snprintf(text + n, sizeof text - n, "=%lld", (long long)value);
+            i += wide ? 12 : 8;
+            continue;
+        }
         size_t run = 0;
         while (i + run < size && bytes[i + run] >= 0x20 && bytes[i + run] < 0x7F) run++;
         if (run >= 3 && n + run + 2 < sizeof text) {
@@ -1864,10 +1902,66 @@ typedef struct { // struct kpersona_info, xnu's bsd/sys/persona.h
 } persona_info;
 #pragma pack(pop)
 _Static_assert(sizeof(persona_info) == 348, "persona layout");
-enum { PERSONA_ALLOC = 1, PERSONA_DEALLOC = 3, PERSONA_INFO = 5, PERSONA_FIND = 7, PERSONA_FIND_BY_TYPE = 9 };
+enum { PERSONA_ALLOC = 1, PERSONA_DEALLOC = 3, PERSONA_GET = 4, PERSONA_INFO = 5,
+       PERSONA_OF_PROCESS = 6, PERSONA_FIND = 7, PERSONA_FIND_BY_TYPE = 9 };
+
+static persona_info g_personas[16];
+static _Thread_local uint32_t t_persona; // the one it is about to start a program with
+static _Thread_local uint32_t t_persona_type; // what launchd last looked for, just before starting a program
+
+static const persona_info *persona_of(const process *p) {
+    const persona_info *found = NULL;
+    if (!p || p->first_process) return NULL;
+    for (int i = 0; i < 16; i++) {
+        const persona_info *one = &g_personas[i];
+        if (one->id && one->id == p->persona) return one;
+        if (one->id && !found && (uint32_t)one->type == (p->persona_type ? p->persona_type : 6)) found = one;
+    }
+    return found;
+}
+
+// usermanagerd --init hands its personas to the kernel at every start of an iPhone.
+// Once its list exists, Brew does that from the list, which saves a program's place.
+static void gather_personas(CFTypeRef from, int depth) {
+    if (!from || depth > 8) return;
+    CFTypeID kind = CFGetTypeID(from);
+    if (kind == CFDataGetTypeID()) {
+        CFPropertyListRef inner = CFPropertyListCreateWithData(NULL, from, kCFPropertyListImmutable, NULL, NULL);
+        if (inner) { gather_personas(inner, depth + 1); CFRelease(inner); }
+    } else if (kind == CFArrayGetTypeID()) {
+        for (CFIndex i = 0; i < CFArrayGetCount(from); i++) gather_personas(CFArrayGetValueAtIndex(from, i), depth + 1);
+    } else if (kind == CFDictionaryGetTypeID()) {
+        CFTypeRef id = CFDictionaryGetValue(from, CFSTR("UserPersonaID")), type = CFDictionaryGetValue(from, CFSTR("UserPersonaType"));
+        CFTypeRef name = CFDictionaryGetValue(from, CFSTR("UserPersonaUniqueString"));
+        if (id && type && name && CFGetTypeID(id) == CFNumberGetTypeID() && CFGetTypeID(type) == CFNumberGetTypeID() &&
+            CFGetTypeID(name) == CFStringGetTypeID()) {
+            persona_info one = { .version = 2, .uid = UINT32_MAX };
+            int32_t number = 0, of = 0;
+            CFNumberGetValue(id, kCFNumberSInt32Type, &number);
+            CFNumberGetValue(type, kCFNumberSInt32Type, &of);
+            // usermanagerd's kinds as its own table turns them into the kernel's
+            one.type = of == 3 ? 4 : of == 5 ? 6 : of == 2 || of == 6 ? 2 : 0;
+            one.id = (uint32_t)number;
+            CFStringGetCString(name, one.name, sizeof one.name, kCFStringEncodingUTF8);
+            for (int i = 0; number > 0 && i < 16; i++) {
+                if (g_personas[i].id == one.id) break;
+                if (g_personas[i].id) continue;
+                g_personas[i] = one;
+                ik_log("  persona %u, kind %d: %s\n", one.id, one.type, one.name);
+                break;
+            }
+            return;
+        }
+        CFIndex count = CFDictionaryGetCount(from);
+        const void *values[64];
+        if (count > 64) return;
+        CFDictionaryGetKeysAndValues(from, NULL, values);
+        for (CFIndex i = 0; i < count; i++) gather_personas(values[i], depth + 1);
+    }
+}
 
 static void persona_call(ik_frame *f) { // (operation, flags, info, *id, *count, path)
-    static persona_info known[16];
+    persona_info *known = g_personas;
     static uint32_t next = 1000;
     if (!P->managed) { fail(f, ENOSYS); return; }
     persona_info info = { 0 };
@@ -1913,8 +2007,20 @@ static void persona_call(ik_frame *f) { // (operation, flags, info, *id, *count,
         else done(f, 0);
         return;
     }
+    case PERSONA_GET: case PERSONA_OF_PROCESS: { // the caller's own; or the one of the process in *id
+        const persona_info *one = persona_of(operation == PERSONA_GET || !id ? P : process_with(id));
+        if (!one) { fail(f, ESRCH); return; }
+        persona_info answer = *one;
+        answer.version = info.version;
+        bool given = operation == PERSONA_GET ? copy_out(id_at, &answer.id, sizeof answer.id)
+                                              : copy_out(info_at, &answer, info.version >= 2 ? sizeof answer : sizeof answer - 4);
+        ik_log("  it is %u\n", one->id);
+        if (given) done(f, 0); else fail(f, EFAULT);
+        return;
+    }
     case PERSONA_FIND: case PERSONA_FIND_BY_TYPE: {
         uint64_t room = 0, found = 0;
+        if (P->first_process && operation == PERSONA_FIND_BY_TYPE) t_persona_type = (uint32_t)info.type;
         if (!count_at || !copy_in(&room, count_at, sizeof room)) { fail(f, EFAULT); return; }
         for (int i = 0; i < 16; i++) {
             if (!known[i].id || (operation == PERSONA_FIND ? strcmp(known[i].name, info.name) != 0 : known[i].type != info.type))
@@ -1926,7 +2032,7 @@ static void persona_call(ik_frame *f) { // (operation, flags, info, *id, *count,
         if (found) done(f, 0); else fail(f, ESRCH);
         return;
     }
-    default: // which one a process has: none
+    default:
         fail(f, ESRCH);
     }
 }
@@ -2959,6 +3065,8 @@ static bool launch(process *p, int pid, mach_port_t bootstrap) {
     p->managed = p->sees_system = true;
     p->pid = pid;
     p->bootstrap = bootstrap;
+    p->persona = t_persona;
+    p->persona_type = t_persona_type;
     p->number = g_process_count + 1;
     if (!bootstrap) ik_log("  launchd has offered no port yet\n");
     else {
@@ -3014,8 +3122,16 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
 // It asks launchd for services, and launchd answers nobody while it waits for a boot
 // task. So launchd is told at once that it succeeded, and the two run side by side.
 static bool start_boot_task(int pid) {
-    if (g_process_count == MAX_PROCS ||
-        (access(host_path(PERSONAS), F_OK) == 0 && access(host_path(SESSIONS), F_OK) == 0)) return false;
+    if (access(host_path(PERSONAS), F_OK) == 0 && access(host_path(SESSIONS), F_OK) == 0) {
+        static uint8_t bytes[1u << 16];
+        int fd = open(host_path(PERSONAS), O_RDONLY);
+        ssize_t n = fd < 0 ? -1 : read(fd, bytes, sizeof bytes);
+        if (fd >= 0) close(fd);
+        CFDataRef list = n > 0 ? CFDataCreate(NULL, bytes, n) : NULL;
+        if (list) { gather_personas(list, 0); CFRelease(list); }
+        return false;
+    }
+    if (g_process_count == MAX_PROCS) return false;
     process *p = calloc(1, sizeof *p);
     if (!p) return false;
     strlcpy(p->main_path, g_main_path, sizeof p->main_path);
@@ -3063,6 +3179,11 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc
             if (copy_in(&arg, argv_at + 8, sizeof arg) && arg) strlcpy(label, guest_string(arg), sizeof label);
             strlcpy(name, label, 64);
             g_stand_in_state[slot] = REAL;
+            uint64_t with[2] = { 0 }; // size and address of the persona to start it with
+            t_persona = 0;
+            if (desc_at && copy_in(with, desc_at + 80, sizeof with) && with[0] >= 4 && with[0] < 4096)
+                copy_in(&t_persona, with[1], sizeof t_persona);
+            ik_log("    persona %u, kind wanted %u\n", t_persona, t_persona_type);
             if (!start_service(label, pid, spawn_port(desc_at, PORT_SPECIAL, TASK_BOOTSTRAP_PORT))) {
                 g_stand_in_state[slot] = RUNNING;
                 ik_log("  not run: stand-in %d counts as running\n", pid);
