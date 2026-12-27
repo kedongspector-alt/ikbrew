@@ -31,6 +31,7 @@
 #include <sys/time.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
 
 #define STACK_BYTES (8u << 20)
 #define MAX_CALLS   60000
@@ -99,6 +100,7 @@ typedef struct process {
     mach_port_t bootstrap; // the port it finds launchd by
     char label[128];       // what launchd calls it
     bool for_system, for_user; // the domains of launchd it belongs to
+    bool boot_task, reported;  // runs once while launchd starts; launchd knows it has ended
 } process;
 
 static process *g_processes[MAX_PROCS];
@@ -121,6 +123,10 @@ static process *process_with(uint64_t pid) {
     for (int i = 0; i < g_process_count; i++)
         if (g_processes[i]->managed && (uint64_t)g_processes[i]->pid == pid) return g_processes[i];
     return NULL;
+}
+static bool is_boot_task(uint64_t pid) {
+    const process *p = process_with(pid);
+    return p && p->boot_task;
 }
 static uint32_t uid_of(uint64_t pid) {
     const process *p = process_with(pid);
@@ -278,12 +284,24 @@ static void guest_read(ik_frame *f, uint64_t fd, uint64_t to, uint64_t len, int6
 }
 static int g_calls, g_quiet;
 
+// iOS tells a program the full path of a file, which for one in its /var leads
+// through Brew's own folder. Coming back from the program it is /var again.
+static const char *without_our_folder(const char *path) {
+    const char *home = g_main_path, *slash = strrchr(home, '/'), *at = path;
+    if (!P->managed || !slash) return path;
+    if (strncmp(home, "/private/", 9) == 0) home += 8;
+    if (strncmp(at, "/private/", 9) == 0) at += 8;
+    size_t n = (size_t)(slash - home);
+    if (strncmp(at, home, n) != 0 || strncmp(at + n, "/data/private/var", 17) != 0) return path;
+    return at + n + 5;
+}
+
 static const char *guest_string(uint64_t at) {
-    static char s[256];
+    static char s[512];
     size_t n = 0;
     while (n < sizeof s - 1 && copy_in(&s[n], at + n, 1) && s[n]) n++;
     s[n] = 0;
-    return s;
+    return s[0] == '/' ? without_our_folder(s) : s;
 }
 
 static const char *name_of(int64_t num) {
@@ -372,6 +390,19 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
         return;
     }
     if (newp) { fail(f, EPERM); return; }
+    // Apps may not ask which boot this is. containermanagerd crashes without an
+    // answer; its boot is the one of the launchd in here, so it gets one of ours.
+    if (P->managed && (name ? strcmp(name, "kern.bootsessionuuid") == 0 : mib_is("kern.bootsessionuuid", mib, count))) {
+        static char boot[37];
+        if (!boot[0]) {
+            uuid_t id;
+            uuid_generate_random(id);
+            uuid_unparse_upper(id, boot);
+        }
+        ik_log("  this boot: %s\n", boot);
+        give_sysctl(f, boot, sizeof boot, oldp, oldlenp);
+        return;
+    }
     // The guest's main stack is ours to give it. The host's answer would have
     // libpthread treat the app's own stack as the guest's.
     if (name ? strcmp(name, "kern.usrstack64") == 0 : mib_is("kern.usrstack64", mib, count)) {
@@ -1026,7 +1057,7 @@ static int change_note(event_queue *q, uint64_t loop, guest_event *e) {
         if (e->ident == 1) return 0;
         if (g_stand_in_state[e->ident - STAND_IN_FIRST] == ENDED)
             queue_proc_event(q, note, e, e->fflags & (PROC_EXIT | PROC_EXITSTATUS), 0);
-        else if (e->fflags & PROC_EXEC) // xpcproxy has turned into the service
+        else if ((e->fflags & PROC_EXEC) && !is_boot_task(e->ident)) // xpcproxy has turned into the service
             queue_proc_event(q, note, e, PROC_EXEC, 0);
         return 0;
     }
@@ -1285,7 +1316,7 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
             process *real = process_with(a);
             if (g_stand_in_state[a - STAND_IN_FIRST] != ENDED && (c & 1 /* WNOHANG */)) { done(f, 0); return true; }
             while (g_stand_in_state[a - STAND_IN_FIRST] != ENDED) usleep(20000);
-            const int status = real ? (real->exit_code & 0xFF) << 8 : 0;
+            const int status = real && !real->boot_task ? (real->exit_code & 0xFF) << 8 : 0;
             if (b && !copy_out(b, &status, sizeof status)) fail(f, EFAULT); else done(f, a);
             return true;
         }
@@ -2546,6 +2577,48 @@ static bool process_load(process *p, const char *dyld_path) {
     return true;
 }
 
+// usermanagerd's list of users and their personas (identities such as "work").
+// The program is run once with --init to make it, as on a new iPhone. Should that
+// not work here, an empty list in the format the program reads keeps it going.
+#define PERSONAS "/private/var/keybags/persona.kb"
+
+// launchd may restart the device if a boot task fails, so it always hears "success".
+static void boot_task_over(process *p) {
+    pthread_mutex_lock(&g_exit_lock);
+    bool first = !p->reported;
+    p->reported = true;
+    pthread_mutex_unlock(&g_exit_lock);
+    if (!first) return;
+    static const char empty[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "<key>UsePersonaManifestVersion</key><integer>1</integer>\n"
+        "<key>UsePersonaGenerationID</key><integer>1</integer>\n"
+        "<key>UserPersonaDictionary</key><dict/>\n"
+        "</dict></plist>\n";
+    char list[1024];
+    strlcpy(list, p->main_path, sizeof list);
+    char *slash = strrchr(list, '/');
+    if (slash) *slash = 0;
+    strlcat(list, "/data" PERSONAS, sizeof list);
+    int fd = open(list, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) {
+        write(fd, empty, sizeof empty - 1);
+        close(fd);
+    }
+    ik_log("boot task %s %s; its list: %s\n", p->exec_path, p->finished ? "ended" : "takes too long, going on without it",
+           fd >= 0 ? "an empty one from Brew" : errno == EEXIST ? "made by itself" : strerror(errno));
+    tell_launchd(p->pid, 0);
+}
+
+static void *boot_task_limit(void *context) {
+    P = context;
+    sleep(10);
+    boot_task_over(context);
+    return NULL;
+}
+
 static void process_ended(process *p, int code) {
     ik_mute_log(false);
     ik_log("process %d ended with code %d\n", p->number, code);
@@ -2554,7 +2627,8 @@ static void process_ended(process *p, int code) {
     p->finished = true;
     pthread_cond_broadcast(&g_exit_wake);
     pthread_mutex_unlock(&g_exit_lock);
-    if (p->managed && !p->first_process) tell_launchd(p->pid, (code & 0xFF) << 8);
+    if (p->boot_task) boot_task_over(p);
+    else if (p->managed && !p->first_process) tell_launchd(p->pid, (code & 0xFF) << 8);
 }
 
 // Runs `p` on the calling thread until its main thread exits or faults.
@@ -2693,6 +2767,27 @@ static bool known_service(const char *label, process *p) {
     return true;
 }
 
+// Loads and starts a program of launchd's; frees `p` if that fails early.
+static bool launch(process *p, int pid, mach_port_t bootstrap) {
+    p->managed = p->sees_system = true;
+    p->pid = pid;
+    p->bootstrap = bootstrap;
+    p->number = g_process_count + 1;
+    if (!bootstrap) ik_log("  launchd has offered no port yet\n");
+    else {
+        kern_return_t kr = mach_port_mod_refs(mach_task_self(), bootstrap, MACH_PORT_RIGHT_SEND, 1);
+        if (kr) kr = mach_port_insert_right(mach_task_self(), bootstrap, bootstrap, MACH_MSG_TYPE_MAKE_SEND);
+        if (kr) ik_log("  no right to send to that port: %d\n", kr);
+    }
+    if (!process_load(p, g_dyld_path)) { free(p); return false; }
+    g_processes[g_process_count++] = p;
+    pthread_t host;
+    if (pthread_create(&host, NULL, child_main, p)) return false;
+    pthread_detach(host);
+    ik_log("  started for real: %s as %d\n", p->exec_path, pid);
+    return true;
+}
+
 // launchd starts every service through xpcproxy, which becomes the service.
 // Brew does xpcproxy's part and starts it directly, if its file is in Brew's
 // folder. False if it is not there or does not start.
@@ -2708,7 +2803,8 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
     if (!base || access(p->main_path, R_OK) != 0) { free(p); return false; }
     // An ended program keeps its place until Brew closes, and there are only ten.
     for (int i = 0; i < g_process_count; i++) {
-        if (strcmp(g_processes[i]->exec_path, p->exec_path) != 0 || !g_processes[i]->finished) continue;
+        if (strcmp(g_processes[i]->exec_path, p->exec_path) != 0 || !g_processes[i]->finished ||
+            g_processes[i]->boot_task) continue;
         ik_log("  %s has already run and ended with code %d: not started again\n", p->exec_path, g_processes[i]->exit_code);
         free(p);
         return false;
@@ -2716,8 +2812,6 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
     snprintf(p->env[0], sizeof p->env[0], "XPC_SERVICE_NAME=%s", label);
     // Else it copies itself into the background, which cannot be done in an app.
     if (strcmp(base, "configd") == 0 && p->argc < MAX_ARGS) strlcpy(p->args[p->argc++], "-d", sizeof p->args[0]);
-    p->managed = p->sees_system = true;
-    p->pid = pid;
     // xpcproxy would ask launchd for this port, that of the service's own domain:
     // a look-up made in the system's does not find the user's services.
     strlcpy(p->label, label, sizeof p->label);
@@ -2726,20 +2820,27 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
         for (int i = 0; i < g_process_count; i++) user |= strcmp(g_processes[i]->label, label) == 0;
     if (!bootstrap) bootstrap = user && g_user_port ? g_user_port : g_launchd_port;
     ik_log("  its domain: %s, port 0x%x\n", bootstrap == g_user_port && bootstrap ? "user" : "system", bootstrap);
-    p->bootstrap = bootstrap;
-    p->number = g_process_count + 1;
-    if (!bootstrap) ik_log("  launchd has offered no port yet\n");
-    else {
-        kern_return_t kr = mach_port_mod_refs(mach_task_self(), bootstrap, MACH_PORT_RIGHT_SEND, 1);
-        if (kr) kr = mach_port_insert_right(mach_task_self(), bootstrap, bootstrap, MACH_MSG_TYPE_MAKE_SEND);
-        if (kr) ik_log("  no right to send to that port: %d\n", kr);
-    }
-    if (!process_load(p, g_dyld_path)) { free(p); return false; }
-    g_processes[g_process_count++] = p;
-    pthread_t host;
-    if (pthread_create(&host, NULL, child_main, p)) return false;
-    pthread_detach(host);
-    ik_log("  started for real: %s as %d\n", p->exec_path, pid);
+    return launch(p, pid, bootstrap);
+}
+
+// usermanagerd --init, if its list does not exist yet. False if there is nothing to do.
+static bool start_boot_task(int pid) {
+    if (g_process_count == MAX_PROCS || access(host_path(PERSONAS), F_OK) == 0) return false;
+    process *p = calloc(1, sizeof *p);
+    if (!p) return false;
+    strlcpy(p->main_path, g_main_path, sizeof p->main_path);
+    char *slash = strrchr(p->main_path, '/');
+    size_t stem = slash ? (size_t)(slash + 1 - p->main_path) : 0;
+    strlcpy(p->main_path + stem, "usermanagerd", sizeof p->main_path - stem);
+    if (access(p->main_path, R_OK) != 0) { free(p); return false; }
+    strlcpy(p->exec_path, "/usr/libexec/usermanagerd", sizeof p->exec_path);
+    strlcpy(p->args[0], p->exec_path, sizeof p->args[0]);
+    strlcpy(p->args[1], "--init", sizeof p->args[1]);
+    p->argc = 2;
+    p->boot_task = true;
+    if (!launch(p, pid, g_launchd_port)) return false;
+    pthread_t limit;
+    if (pthread_create(&limit, NULL, boot_task_limit, p) == 0) pthread_detach(limit);
     return true;
 }
 
@@ -2779,8 +2880,14 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc
                 ik_log("  not run: stand-in %d counts as running\n", pid);
             }
         } else {
-            g_stand_in_state[slot] = ENDED;
-            ik_log("  not run: stand-in %d reports success\n", pid);
+            uint64_t arg = 0;
+            bool init = strcmp(base, "usermanagerd") == 0 && copy_in(&arg, argv_at + 8, sizeof arg) && arg &&
+                        strcmp(guest_string(arg), "--init") == 0;
+            g_stand_in_state[slot] = REAL;
+            if (!init || !start_boot_task(pid)) {
+                g_stand_in_state[slot] = ENDED;
+                ik_log("  not run: stand-in %d reports success\n", pid);
+            }
         }
         if (pid_out && !copy_out(pid_out, &pid, sizeof pid)) fail(f, EFAULT); else done(f, 0);
         return;
@@ -2972,6 +3079,9 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
                                                "/private/var/mobile/Library", "/private/var/mobile/Library/Preferences",
                                                "/private/var/root", "/private/var/root/Library",
                                                "/private/var/root/Library/Preferences", "/private/var/preferences",
+                                               "/private/var/keybags", "/private/var/logs",
+                                               "/private/var/mobile/Library/MobileContainerManager",
+                                               "/private/var/root/Library/MobileContainerManager",
                                                "/private/var/Managed Preferences", "/private/var/Managed Preferences/mobile" };
         for (size_t i = 0; i < sizeof folders / sizeof folders[0]; i++) {
             char folder[64];
@@ -3032,7 +3142,8 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     if (service.managed)
         for (int i = 1; i < g_process_count; i++) {
             const process *p = g_processes[i];
-            if (p->finished) ik_log("summary: %d %s ended with code %d\n", p->number, p->exec_path, p->exit_code);
+            if (p->finished) ik_log("summary: %d %s%s ended with code %d\n", p->number, p->exec_path,
+                                    p->boot_task ? " --init" : "", p->exit_code);
             else ik_log("summary: %d %s is running\n", p->number, p->exec_path);
         }
     cache_report(service.copy);
