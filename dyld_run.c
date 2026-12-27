@@ -32,7 +32,9 @@
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/clonefile.h>
 #include <sys/ucontext.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
 
@@ -1821,7 +1823,11 @@ static void dyld_syscall(ik_frame *f) {
     }
     pthread_mutex_lock(&g_syscall_lock);
     t_locked = true;
+    int quiet = g_quiet;
     handle_syscall(f);
+    // Services seldom say which file operation went wrong, so the log does.
+    if ((f->nzcv & IK_CARRY) && num > 0 && g_quiet == quiet && P->managed && !P->first_process)
+        ik_log("  failed: %s\n", strerror((int)f->x[0]));
     t_locked = false;
     pthread_mutex_unlock(&g_syscall_lock);
 }
@@ -1888,6 +1894,99 @@ static const uint8_t *signed_name(process *p, bool team, uint8_t *to, size_t roo
     to[7] = (uint8_t)(8 + n + 1);
     to[6] = (uint8_t)((8 + n + 1) >> 8);
     return to;
+}
+
+// A path given relative to an open folder, as the calls ending in "at" take it.
+static const char *path_at(uint64_t folder, uint64_t at) {
+    static char full[1024];
+    const char *rel = guest_string(at), *dir = fd_path(folder);
+    if (rel[0] == '/' || !dir) strlcpy(full, rel, sizeof full);
+    else snprintf(full, sizeof full, "%s%s%s", dir, strcmp(dir, "/") ? "/" : "", rel);
+    return full;
+}
+
+// Extended attributes, links and copies: what containermanagerd marks and moves the
+// folders of apps with. Only in our own data; elsewhere reading is all there is.
+static bool file_call(ik_frame *f, int64_t num) {
+    uint64_t a = f->x[0], b = f->x[1], c = f->x[2], d = f->x[3];
+    if (!P->managed) return false;
+    if (num >= 234 && num <= 241) {
+        bool by_fd = num & 1, lists = num >= 240, removes = num == 238 || num == 239, sets = num == 236 || num == 237;
+        const char *path = by_fd ? fd_path(a) : guest_string(a), *real = NULL;
+        ik_log("  path: %s\n", path ? path : "?");
+        if (!path || (by_fd && !owns_fd(a))) { fail(f, EBADF); return true; }
+        if (!by_fd && !(real = host_path(path))) { fail(f, ENOENT); return true; }
+        if ((sets || removes) && !is_data(path)) { fail(f, EPERM); return true; }
+        static uint8_t value[1u << 16];
+        char name[256] = "";
+        if (!lists) { strlcpy(name, guest_string(b), sizeof name); ik_log("  attribute %s\n", name); }
+        uint64_t at = lists ? b : c, room = lists ? c : removes ? 0 : d;
+        size_t size = room < sizeof value ? (size_t)room : sizeof value;
+        int options = (int)(lists ? d : removes ? c : f->x[5]);
+        ssize_t n;
+        if (sets && (size != room || !copy_in(value, at, size))) { fail(f, EINVAL); return true; }
+        if (sets) n = by_fd ? fsetxattr((int)a, name, value, size, 0, options) : setxattr(real, name, value, size, 0, options);
+        else if (removes) n = by_fd ? fremovexattr((int)a, name, options) : removexattr(real, name, options);
+        else if (lists) n = by_fd ? flistxattr((int)a, at ? (char *)value : NULL, size, options)
+                                  : listxattr(real, at ? (char *)value : NULL, size, options);
+        else n = by_fd ? fgetxattr((int)a, name, at ? value : NULL, size, 0, options)
+                       : getxattr(real, name, at ? value : NULL, size, 0, options);
+        if (n < 0) fail(f, errno);
+        else if (!sets && !removes && at && n && !copy_out(at, value, (size_t)n)) fail(f, EFAULT);
+        else done(f, (uint64_t)n);
+        return true;
+    }
+    switch (num) {
+    case 472: case 475: { // unlinkat(folder, path, flags), mkdirat(folder, path, mode)
+        const char *path = path_at(a, b);
+        ik_log("  path: %s\n", path);
+        if (!is_data(path)) { fail(f, EPERM); return true; }
+        const char *real = host_path(path);
+        int result = num == 475 ? mkdir(real, (mode_t)c) : (c & 0x80 /* AT_REMOVEDIR */) ? rmdir(real) : unlink(real);
+        if (result) fail(f, errno); else done(f, 0);
+        return true;
+    }
+    case 9: case 57: { // link(from, to), symlink(what it says, path)
+        char first[512];
+        strlcpy(first, guest_string(a), sizeof first);
+        const char *to = guest_string(b);
+        ik_log("  path: %s, for %s\n", to, first);
+        if (!is_data(to) || (num == 9 && !is_data(first))) { fail(f, EPERM); return true; }
+        const char *real_to = host_path(to);
+        if (num == 57 ? symlink(first, real_to) : link(host_path(first), real_to)) fail(f, errno); else done(f, 0);
+        return true;
+    }
+    case 58: case 473: { // readlink(path, buffer, size), readlinkat(folder, path, buffer, size)
+        const char *path = num == 58 ? guest_string(a) : path_at(a, b), *real = host_path(path);
+        char text[1024];
+        uint64_t to = num == 58 ? b : c, room = num == 58 ? c : d;
+        ik_log("  path: %s\n", path);
+        ssize_t n = real ? readlink(real, text, room < sizeof text ? (size_t)room : sizeof text) : -1;
+        if (n < 0) fail(f, real ? errno : ENOENT);
+        else if (!copy_out(to, text, (size_t)n)) fail(f, EFAULT);
+        else done(f, (uint64_t)n);
+        return true;
+    }
+    case 462: { // clonefileat(folder, from, folder, to, flags)
+        char from[1024];
+        strlcpy(from, path_at(a, b), sizeof from);
+        const char *to = path_at(c, d);
+        ik_log("  path: %s, copy of %s\n", to, from);
+        const char *real_from = host_path(from);
+        if (!is_data(to)) { fail(f, EPERM); return true; }
+        if (!real_from) { fail(f, ENOENT); return true; }
+        char kept[1024];
+        strlcpy(kept, real_from, sizeof kept);
+        if (clonefile(kept, host_path(to), (uint32_t)f->x[4])) fail(f, errno); else done(f, 0);
+        return true;
+    }
+    case 138: case 139: case 187: case 221: case 222: // utimes, futimes, fdatasync, setattrlist, fsetattrlist
+        ik_log("  acknowledged\n");
+        done(f, 0);
+        return true;
+    default:
+        return false;
+    }
 }
 
 // Personas: the identities ("work", "system") a user can act as. iOS's kernel
@@ -2221,6 +2320,7 @@ static void handle_syscall(ik_frame *f) {
         }
     }
 
+    if (file_call(f, num)) return;
     switch (num) {
     case 1:
         P->exit_called = true;
@@ -2250,12 +2350,8 @@ static void handle_syscall(ik_frame *f) {
         ik_log("  guest aborted: %s\n", guest_string(f->x[4]));
         ik_exit_guest(-3);
     case 5: case 398: guest_open(f, guest_string(a), (int)b, (int)c); return;
-    case 463: { // openat: join a relative path onto the directory we opened
-        static char full[512];
-        const char *rel = guest_string(b), *dir = fd_path(a);
-        if (rel[0] == '/' || !dir) strlcpy(full, rel, sizeof full);
-        else snprintf(full, sizeof full, "%s%s%s", dir, strcmp(dir, "/") ? "/" : "", rel);
-        guest_open(f, full, (int)c, (int)f->x[3]);
+    case 463: case 464: { // openat: join a relative path onto the directory we opened
+        guest_open(f, path_at(a, b), (int)c, (int)f->x[3]);
         return;
     }
     case 6: case 399: case 442:
@@ -2554,10 +2650,7 @@ static void handle_syscall(ik_frame *f) {
     case 216: guest_open(f, guest_string(a), (int)b, (int)f->x[4]); return;       // open_dprotected_np
     case 441: guest_open(f, guest_string(a), (int)f->x[3], (int)f->x[4]); return; // guarded_open_np
     case 466: case 470: { // faccessat, fstatat64
-        static char full[512];
-        const char *rel = guest_string(b), *dir = fd_path(a);
-        if (rel[0] == '/' || !dir) strlcpy(full, rel, sizeof full);
-        else snprintf(full, sizeof full, "%s%s%s", dir, strcmp(dir, "/") ? "/" : "", rel);
+        const char *full = path_at(a, b);
         ik_log("  path: %s\n", full);
         const char *real = host_path(full);
         struct stat st;
@@ -2709,18 +2802,15 @@ static void handle_syscall(ik_frame *f) {
         if (result) fail(f, errno); else done(f, 0);
         return;
     }
-    case 465: case 488: // renameat, renameatx_np(from folder, from, to folder, to, flags): full paths only
-        if (!P->managed) break;
-        a = b;
-        b = f->x[3];
-        // fall through
-    case 128: { // rename, inside /data only
-        char from[512];
-        strlcpy(from, guest_string(a), sizeof from);
-        const char *to = guest_string(b);
+    case 128: case 465: case 488: { // rename, renameat, renameatx_np(folder, from, folder, to, flags): in our data
+        char from[1024];
+        uint32_t how = num == 488 ? (uint32_t)f->x[4] : 0; // 2 swaps the two, 4 refuses to replace
+        if (num != 128 && !P->managed) break;
+        strlcpy(from, num == 128 ? guest_string(a) : path_at(a, b), sizeof from);
+        const char *to = num == 128 ? guest_string(b) : path_at(c, f->x[3]);
         if (!is_data(from) || !is_data(to)) { fail(f, EPERM); return; }
         const char *real_from = host_path(from), *real_to = host_path(to);
-        int result = rename(real_from, real_to), error = errno;
+        int result = how ? renamex_np(real_from, real_to, how) : rename(real_from, real_to), error = errno;
         ik_log("  path: %s, was %s: %s\n", to, from, result ? strerror(error) : "ok");
         if (result) fail(f, error); else done(f, 0);
         return;
@@ -3390,11 +3480,28 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
                                                "/private/var/root", "/private/var/root/Library",
                                                "/private/var/root/Library/Preferences", "/private/var/preferences",
                                                "/private/var/keybags", "/private/var/logs",
+                                               "/private/var/mobile/Library/Caches", "/private/var/root/Library/Caches",
+                                               // Where apps and services keep their data: there from the factory.
+                                               "/private/var/mobile/Containers", "/private/var/mobile/Containers/Data",
+                                               "/private/var/mobile/Containers/Data/Application",
+                                               "/private/var/mobile/Containers/Data/InternalDaemon",
+                                               "/private/var/mobile/Containers/Data/PluginKitPlugin",
+                                               "/private/var/mobile/Containers/Data/TempDir",
+                                               "/private/var/mobile/Containers/Data/VPNPlugin",
+                                               "/private/var/mobile/Containers/Data/XPCService",
+                                               "/private/var/mobile/Containers/Shared",
+                                               "/private/var/mobile/Containers/Shared/AppGroup",
+                                               "/private/var/mobile/Containers/Staging", "/private/var/mobile/Containers/Temp",
+                                               "/private/var/containers", "/private/var/containers/Bundle",
+                                               "/private/var/containers/Bundle/Application", "/private/var/containers/Data",
+                                               "/private/var/containers/Data/System", "/private/var/containers/Shared",
+                                               "/private/var/containers/Shared/SystemGroup", "/private/var/containers/Staging",
+                                               "/private/var/containers/Temp",
                                                "/private/var/mobile/Library/MobileContainerManager",
                                                "/private/var/root/Library/MobileContainerManager",
                                                "/private/var/Managed Preferences", "/private/var/Managed Preferences/mobile" };
         for (size_t i = 0; i < sizeof folders / sizeof folders[0]; i++) {
-            char folder[64];
+            char folder[128];
             snprintf(folder, sizeof folder, "/data%s", folders[i]);
             mkdir(host_path(folder), 0700);
         }
