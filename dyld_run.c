@@ -1549,7 +1549,7 @@ static bool lent_service(ik_frame *f, uint64_t into) { // `into`: where the answ
     ik_log("  process %d (%d) looks for %s\n", P->number, P->pid, name);
     if (strncmp(name, "com.apple.logd", 14) != 0 && strncmp(name, "com.apple.diagnosticd", 21) != 0) return false;
     for (int i = 0; i < g_process_count; i++) // unless logd itself runs here
-        if (strstr(g_processes[i]->exec_path, "/logd")) return false;
+        if (strstr(g_processes[i]->exec_path, "/logd") && !g_processes[i]->finished) return false;
     lookup asked = { name, MACH_PORT_NULL };
     pthread_t helper;
     if (pthread_create(&helper, NULL, lookup_main, &asked) == 0) pthread_join(helper, NULL);
@@ -1699,6 +1699,7 @@ static void handle_syscall(ik_frame *f) {
         memmove(&f->x[0], &f->x[1], 8 * sizeof f->x[0]);
     }
     uint64_t a = f->x[0], b = f->x[1], c = f->x[2];
+    if (P->managed && !P->first_process) ik_log("[%d] ", P->number); // which program is asking
     ik_log("%lld %s(0x%llx, 0x%llx, 0x%llx)\n", (long long)num, name_of(num),
            (unsigned long long)a, (unsigned long long)b, (unsigned long long)c);
 
@@ -2623,6 +2624,13 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
     const char *base = describe_service(label, p) || known_service(label, p) ? strrchr(p->exec_path, '/') + 1 : NULL;
     if (base) strlcpy(p->main_path + stem, base, sizeof p->main_path - stem);
     if (!base || access(p->main_path, R_OK) != 0) { free(p); return false; }
+    // An ended program keeps its place until Brew closes, and there are only ten.
+    for (int i = 0; i < g_process_count; i++) {
+        if (strcmp(g_processes[i]->exec_path, p->exec_path) != 0 || !g_processes[i]->finished) continue;
+        ik_log("  %s has already run and ended with code %d: not started again\n", p->exec_path, g_processes[i]->exit_code);
+        free(p);
+        return false;
+    }
     snprintf(p->env[0], sizeof p->env[0], "XPC_SERVICE_NAME=%s", label);
     p->managed = p->sees_system = true;
     p->pid = pid;
@@ -2926,6 +2934,12 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     if (service.finished) ik_log("%s exited with code %d", exec_path, service.exit_code);
     else ik_log("%s is still running after %d s", exec_path, seconds);
     ik_log(", %d calls (+%d routine)\n", g_calls, g_quiet);
+    if (service.managed)
+        for (int i = 1; i < g_process_count; i++) {
+            const process *p = g_processes[i];
+            if (p->finished) ik_log("summary: %d %s ended with code %d\n", p->number, p->exec_path, p->exit_code);
+            else ik_log("summary: %d %s is running\n", p->number, p->exec_path);
+        }
     cache_report(service.copy);
     if (client_path) {
         bool passed = client == &clients[rounds - 1] && client->finished && client->exit_code == 0;
