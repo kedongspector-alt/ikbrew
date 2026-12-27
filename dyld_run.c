@@ -470,7 +470,7 @@ static bool routine(ik_frame *f) {
     } else if (num == 338) {
         const char *path = guest_string(f->x[0]);
         if ((strncmp(path, "/System/", 8) != 0 && strncmp(path, "/usr/", 5) != 0) ||
-            strcmp(path, P->exec_path) == 0 ||
+            strcmp(path, P->exec_path) == 0 || strcmp(path, TRAMPOLINES) == 0 ||
             (P->first_process && !strstr(path, ".dylib") && !strstr(path, ".framework")) ||
             (P->sees_system && !P->first_process && !ik_in_dyld(f->lr)))
             return false;

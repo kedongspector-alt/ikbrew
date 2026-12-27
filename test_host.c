@@ -44,15 +44,14 @@ int main(int argc, char **argv) {
         _exit(runs ? 0 : 1);
     }
     setvbuf(stdout, NULL, _IOLBF, 0); // the guest may take us down
-    // Informational: this Mac's dyld is not the phone's, so only print it.
     if (argc == 6) {
         static char big[1 << 20];
         ik_set_trace_path("trace.txt"); // survives the guest killing us
-        ik_run_dyld("/usr/lib/dyld", argv[2], big, sizeof big);
+        bool hello = ik_run_dyld("/usr/lib/dyld", argv[2], big, sizeof big);
         ik_set_trace_path("");
         printf("--- dyld\n%s", big);
         ik_set_trace_path("trace.txt");
-        ik_run_dyld("/usr/lib/dyld", argv[3], big, sizeof big);
+        bool app = ik_run_dyld("/usr/lib/dyld", argv[3], big, sizeof big);
         ik_set_trace_path("");
         printf("--- app\n%s", big);
         ik_set_display(&(ik_display){ count_frame, scripted_input });
@@ -61,7 +60,7 @@ int main(int argc, char **argv) {
         ik_set_trace_path("");
         printf("--- gfx\n%s\ngfx frames %d, drawn pixels %d\n", big, g_frames, g_lit);
         ik_set_trace_path("trace.txt");
-        ik_run_dyld("/usr/lib/dyld", argv[5], big, sizeof big);
+        bool two = ik_run_dyld("/usr/lib/dyld", argv[5], big, sizeof big);
         ik_set_trace_path("");
         printf("--- two\n%s", big);
         // This Mac's own notifyd, as a stand-in for the phone's, and a program
@@ -71,8 +70,10 @@ int main(int argc, char **argv) {
                        big, sizeof big);
         ik_set_trace_path("");
         printf("--- service\n%s", big);
+        printf("tests: hello %s, app %s, two %s, service %s\n", hello ? "ok" : "FAILED", app ? "ok" : "FAILED",
+               two ? "ok" : "FAILED", notified ? "ok" : "FAILED");
         fflush(stdout);
-        _exit(notified ? 0 : 1); // its threads are still running
+        _exit(hello && app && two && notified ? 0 : 1); // its threads are still running
     }
     if (argc < 2) return 2;
     bool probed = ik_probe(log, sizeof log);
