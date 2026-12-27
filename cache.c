@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_REGIONS 512
@@ -294,14 +295,25 @@ static void patch_code(uint32_t *insn) {
 
 static bool fill_locked(uint64_t address);
 
+// A page can be filled by another thread between this one's fault and our look at
+// it. Then the access only has to be repeated. A real fault, such as a write to
+// read-only data, comes straight back at the same address: that one is let through.
+static bool worth_a_retry(uint64_t address) {
+    static _Thread_local uint64_t t_address, t_when;
+    static _Thread_local int t_times;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (address != t_address || now - t_when > 20000000) t_times = 0; // 20 ms
+    t_address = address;
+    t_when = now;
+    return ++t_times <= 3;
+}
+
 bool cache_fill(uint64_t address) {
     int i = copy_of(address);
     if (i < 0) return false;
     size_t index = (size_t)((address - COPY_BASE(i)) / g_page);
-    bool untouched = !g_copies[i].state[index];
     pthread_mutex_lock(&g_lock);
-    // If another thread filled it while we waited, just retry the access.
-    bool result = g_copies[i].state[index] ? untouched : fill_locked(address);
+    bool result = g_copies[i].state[index] ? worth_a_retry(address) : fill_locked(address);
     pthread_mutex_unlock(&g_lock);
     return result;
 }
