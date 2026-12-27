@@ -7,7 +7,9 @@
 
 // The files are read once; every guest process then gets its own copy at a
 // fixed address. Nothing is reserved: pages are mapped as they are touched.
-#define CACHE_COPIES 6
+// Ten is what fits: a copy needs an unbroken 4.9 GB of addresses, and an app has
+// about 52 GB of them free.
+#define CACHE_COPIES 10
 
 bool cache_open(void);
 void cache_close(void);

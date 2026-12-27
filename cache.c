@@ -55,8 +55,7 @@ typedef struct {
 } copy_t;
 static copy_t g_copies[CACHE_COPIES];
 #define COPY_BASE(i) (g_copies[i].base)
-#define SEARCH_LOW   0x300000000ull // only one span fits below the small limit
-#define SEARCH_FROM  0x400000000ull
+#define SEARCH_LOW   0x300000000ull
 #define SEARCH_TO    0x1000000000ull
 #define SEARCH_STEP  0x1000000ull // gaps can be only just large enough
 static size_t g_page;
@@ -208,8 +207,7 @@ static uint64_t free_span_in(uint64_t base, uint64_t to) {
 }
 
 static uint64_t free_span(void) {
-    uint64_t base = free_span_in(SEARCH_FROM, SEARCH_TO);
-    if (!base) base = free_span_in(SEARCH_LOW, SEARCH_FROM + g_span);
+    uint64_t base = free_span_in(SEARCH_LOW, SEARCH_TO); // packed from the bottom, so all copies fit
     if (!base) ik_log("cache: no free span of %llu MB. More than one program needs the Extended Virtual "
                       "Addressing entitlement.\n", (unsigned long long)(g_span >> 20));
     return base;
