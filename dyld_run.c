@@ -96,6 +96,8 @@ typedef struct process {
     bool sees_system;   // may read iOS's own files, as far as the app's sandbox does
     int pid;            // its number there
     mach_port_t bootstrap; // the port it finds launchd by
+    char label[128];       // what launchd calls it
+    bool for_system, for_user; // the domains of launchd it belongs to
 } process;
 
 static process *g_processes[MAX_PROCS];
@@ -108,6 +110,7 @@ static int g_process_count;
 static int g_stand_ins;
 static enum { ENDED, RUNNING, REAL } g_stand_in_state[STAND_IN_MAX]; // REAL: a guest process has this number
 static mach_port_t g_launchd_port; // where launchd takes requests for the whole system
+static mach_port_t g_user_port;    // and for the user's domain, "user/501"
 static bool g_checked_in;                                            // one of them reached launchd
 static char g_stand_in_names[STAND_IN_MAX][64]; // their code signing identity
 static bool is_stand_in(uint64_t pid) {
@@ -1424,6 +1427,8 @@ static bool service_syscall(ik_frame *f, int64_t num) {
 // layouts below were captured from a successful check-in on macOS 2026.
 #define XPC_CHECK_IN 0x400000ceu
 #define XPC_LOOK_UP  0x400000cfu
+// The options launchd creates the port of a domain with, seen on 23C55.
+#define DOMAIN_PORT  0x24b3u
 #define XPC_EVENT_LIST 0x40000193u // an event publisher's first request
 #define XPC_EVENT_POLL 0x10000196u // sent without waiting; answered on news
 #define XPC_REPLY    0x20000000u
@@ -1840,6 +1845,14 @@ static void handle_syscall(ik_frame *f) {
                     ik_log("  refused (0x%llx) with flags 0x%x, trying 0x%x\n", (unsigned long long)f->x[0], flags, kept);
                     f->x[0] = ik_raw_trap(args, num);
                     copy_out(port_args[1], options, sizeof options);
+                    // Only launchd's domains have ports with these flags. The
+                    // system's comes first and is known by its slot, the user's next.
+                    uint32_t name = 0;
+                    if (!f->x[0] && flags == DOMAIN_PORT && g_launchd_port && !g_user_port &&
+                        copy_in(&name, port_args[3], sizeof name) && name != g_launchd_port) {
+                        g_user_port = name;
+                        ik_log("  kept: launchd takes requests for the user on 0x%x\n", name);
+                    }
                 }
             }
             if (P->managed && (num == -47 || num == -31)) {
@@ -2583,6 +2596,10 @@ static void load_service_list(uint64_t desc_at) {
     ik_log("  service list: %lld of %lld bytes read in (map %d)\n", (long long)got, (long long)st.st_size, kr);
 }
 
+static bool is_text(CFTypeRef value, CFStringRef text) {
+    return value && CFGetTypeID(value) == CFStringGetTypeID() && CFEqual(value, text);
+}
+
 static void copy_text(CFTypeRef value, char *to, size_t room) {
     if (!value || CFGetTypeID(value) != CFStringGetTypeID() ||
         !CFStringGetCString(value, to, (CFIndex)room, kCFStringEncodingUTF8)) to[0] = 0;
@@ -2608,6 +2625,20 @@ static bool describe_service(const char *label, process *p) {
                 copy_text(CFArrayGetValueAtIndex(list, i), p->args[p->argc++], sizeof p->args[0]);
         if (!p->exec_path[0]) strlcpy(p->exec_path, p->args[0], sizeof p->exec_path);
         if (!p->argc) strlcpy(p->args[p->argc++], p->exec_path, sizeof p->args[0]);
+        // launchd loads a service into its system domain if this names "System",
+        // and into the user's if it is absent or names "iOSUser". It may do both.
+        CFTypeRef session = CFDictionaryGetValue(plist, CFSTR("LimitLoadToSessionType"));
+        p->for_system = is_text(session, CFSTR("System"));
+        p->for_user = !session || is_text(session, CFSTR("iOSUser"));
+        if (session && CFGetTypeID(session) == CFArrayGetTypeID())
+            for (CFIndex i = 0; i < CFArrayGetCount(session); i++) {
+                p->for_system |= is_text(CFArrayGetValueAtIndex(session, i), CFSTR("System"));
+                p->for_user |= is_text(CFArrayGetValueAtIndex(session, i), CFSTR("iOSUser"));
+            }
+        char user[64] = "";
+        copy_text(CFDictionaryGetValue(plist, CFSTR("UserName")), user, sizeof user);
+        ik_log("  described by iOS: %s, user %s, for the %s\n", p->exec_path, user[0] ? user : "not given",
+               p->for_system && p->for_user ? "system and the user" : p->for_system ? "system" : p->for_user ? "user" : "?");
     }
     if (plist) CFRelease(plist);
     if (data) CFRelease(data);
@@ -2650,12 +2681,22 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
     if (strcmp(base, "configd") == 0 && p->argc < MAX_ARGS) strlcpy(p->args[p->argc++], "-d", sizeof p->args[0]);
     p->managed = p->sees_system = true;
     p->pid = pid;
-    // xpcproxy would ask launchd for this port; launchd offers it to the system.
-    if (!bootstrap) bootstrap = g_launchd_port;
+    // xpcproxy would ask launchd for this port, that of the service's own domain:
+    // a look-up made in the system's does not find the user's services.
+    strlcpy(p->label, label, sizeof p->label);
+    bool user = p->for_user && !p->for_system;
+    if (p->for_user && p->for_system) // in both: the system's comes first
+        for (int i = 0; i < g_process_count; i++) user |= strcmp(g_processes[i]->label, label) == 0;
+    if (!bootstrap) bootstrap = user && g_user_port ? g_user_port : g_launchd_port;
+    ik_log("  its domain: %s, port 0x%x\n", bootstrap == g_user_port && bootstrap ? "user" : "system", bootstrap);
     p->bootstrap = bootstrap;
     p->number = g_process_count + 1;
     if (!bootstrap) ik_log("  launchd has offered no port yet\n");
-    else mach_port_mod_refs(mach_task_self(), bootstrap, MACH_PORT_RIGHT_SEND, 1);
+    else {
+        kern_return_t kr = mach_port_mod_refs(mach_task_self(), bootstrap, MACH_PORT_RIGHT_SEND, 1);
+        if (kr) kr = mach_port_insert_right(mach_task_self(), bootstrap, bootstrap, MACH_MSG_TYPE_MAKE_SEND);
+        if (kr) ik_log("  no right to send to that port: %d\n", kr);
+    }
     if (!process_load(p, g_dyld_path)) { free(p); return false; }
     g_processes[g_process_count++] = p;
     pthread_t host;
