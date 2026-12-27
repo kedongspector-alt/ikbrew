@@ -194,6 +194,19 @@ static const char *host_path(const char *guest) {
         strlcat(users, etc, sizeof users);
         return users;
     }
+    // The folders programs live in. A program asks for its own to learn which app
+    // or tool it is; it sees an empty folder, as iOS shows an app no more.
+    static const char *const homes[] = { "/usr", "/usr/libexec", "/usr/sbin", "/usr/bin", "/sbin", "/bin" };
+    for (size_t i = 0; P->managed && i < sizeof homes / sizeof homes[0]; i++) {
+        size_t n = strlen(homes[i]);
+        if (strncmp(guest, homes[i], n) != 0 || (guest[n] && strcmp(guest + n, "/") != 0)) continue;
+        static char empty[1024];
+        strlcpy(empty, g_main_path, sizeof empty);
+        char *slash = strrchr(empty, '/');
+        if (slash) *slash = 0; else strlcpy(empty, ".", sizeof empty);
+        strlcat(empty, "/data/programs", sizeof empty);
+        return empty;
+    }
     // launchd reads its configuration, Metal its driver. These are iOS's own files,
     // opened only for reading and only as far as the app's sandbox allows.
     if (P->sees_system && !strstr(guest, "..") &&
@@ -2246,6 +2259,7 @@ static void handle_syscall(ik_frame *f) {
         else done(f, 0);
         return;
     }
+    case 286: fail(f, ESRCH); return; // pthread_getugid_np: this thread has no user of its own
     case 89: if (!P->managed) break; done(f, MAX_FDS); return; // getdtablesize
     case 116: { // gettimeofday(time, zone, *mach_time)
         struct timeval now;
@@ -2632,6 +2646,8 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
         return false;
     }
     snprintf(p->env[0], sizeof p->env[0], "XPC_SERVICE_NAME=%s", label);
+    // Else it copies itself into the background, which cannot be done in an app.
+    if (strcmp(base, "configd") == 0 && p->argc < MAX_ARGS) strlcpy(p->args[p->argc++], "-d", sizeof p->args[0]);
     p->managed = p->sees_system = true;
     p->pid = pid;
     // xpcproxy would ask launchd for this port; launchd offers it to the system.
@@ -2870,6 +2886,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
             write(fd, lists[i].text, strlen(lists[i].text));
             close(fd);
         }
+        mkdir(host_path("/data/programs"), 0700);
         static const char *const folders[] = { "/private", "/private/var", "/private/var/tmp", "/private/var/run",
                                                "/private/var/db", "/private/var/db/launchd.db",
                                                "/private/var/db/com.apple.xpc.launchd", "/private/var/log",
