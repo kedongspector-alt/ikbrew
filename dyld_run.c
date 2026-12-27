@@ -100,7 +100,7 @@ typedef struct process {
     mach_port_t bootstrap; // the port it finds launchd by
     char label[128];       // what launchd calls it
     bool for_system, for_user; // the domains of launchd it belongs to
-    bool boot_task, reported;  // runs once while launchd starts; launchd knows it has ended
+    bool boot_task;       // runs beside launchd's start; launchd takes it as already done
 } process;
 
 static process *g_processes[MAX_PROCS];
@@ -419,6 +419,13 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
         bool blob = name ? strcmp(name, "security.mac.img4.ignition_blob") == 0
                          : mib_is("security.mac.img4.ignition_blob", mib, count);
         if (blob) { fail(f, ENOENT); return; }
+        // Exclaves, a separate world beside the kernel: usermanagerd restarts the
+        // device over a refusal, and takes 255 for "this device has none".
+        if (P->managed && (name ? strcmp(name, "kern.exclaves_status") == 0 : mib_is("kern.exclaves_status", mib, count))) {
+            const int none = 255;
+            give_sysctl(f, &none, sizeof none, oldp, oldlenp);
+            return;
+        }
         if (P->first_process && (name ? strcmp(name, "kern.minimalboot") == 0 : mib_is("kern.minimalboot", mib, count))) {
             const int no = 0;
             give_sysctl(f, &no, sizeof no, oldp, oldlenp);
@@ -696,7 +703,18 @@ static pthread_mutex_t g_syscall_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 typedef struct { uint64_t func, arg, stack, self, flags; process *owner; } new_thread;
 
 static void dyld_syscall(ik_frame *f);
+static _Thread_local bool t_locked; // this thread is inside a call that holds the lock
 
+// Runs guest code. A program can end in the middle of a call (reboot, a crash),
+// and the jump out of it must not leave everyone else waiting for the lock.
+static int run_guest(const void *entry, void *sp, const uint64_t regs[6]) {
+    int code = ik_execute(dyld_syscall, entry, sp, regs);
+    if (t_locked) {
+        t_locked = false;
+        pthread_mutex_unlock(&g_syscall_lock);
+    }
+    return code;
+}
 
 static void *thread_main(void *context) {
     new_thread t = *(new_thread *)context;
@@ -706,7 +724,7 @@ static void *thread_main(void *context) {
     mach_port_t port = pthread_mach_thread_np(pthread_self());
     const uint64_t regs[6] = { t.self, port, t.func, t.arg, t.stack, t.flags | BSDTHREAD_TSD_BASE_SET };
     ik_log("thread %x started\n", port);
-    ik_execute(dyld_syscall, (const void *)g_thread_start, (void *)(t.stack & ~15ull), regs);
+    run_guest((const void *)g_thread_start, (void *)(t.stack & ~15ull), regs);
     ik_log("thread %x finished\n", port);
     return NULL;
 }
@@ -1188,7 +1206,7 @@ static void *worker_main(void *context) {
         ik_guest_tsd = self + p->tsd_offset;
         const uint64_t regs[6] = { self, port, (uint64_t)memory, t_loop ? (uint64_t)given->events : 0, flags,
                                    (uint64_t)count };
-        int code = ik_execute(dyld_syscall, (const void *)p->wq_start, (void *)(self & ~15ull), regs);
+        int code = run_guest((const void *)p->wq_start, (void *)(self & ~15ull), regs);
         reuse = WQ_REUSE;
         if (code || p->exit_called) { // a fault, or exit(): the whole process is over
             process_ended(p, code);
@@ -1755,8 +1773,89 @@ static void dyld_syscall(ik_frame *f) {
         }
     }
     pthread_mutex_lock(&g_syscall_lock);
+    t_locked = true;
     handle_syscall(f);
+    t_locked = false;
     pthread_mutex_unlock(&g_syscall_lock);
+}
+
+// Personas: the identities ("work", "system") a user can act as. iOS's kernel
+// keeps the list and lets no app near it, so launchd and its services share one here.
+#pragma pack(push, 4)
+typedef struct { // struct kpersona_info, xnu's bsd/sys/persona.h
+    uint32_t version, id;
+    int32_t type;
+    uint32_t group, group_count, groups[16], member;
+    char name[256];
+    uint32_t uid; // only from version 2 on
+} persona_info;
+#pragma pack(pop)
+_Static_assert(sizeof(persona_info) == 348, "persona layout");
+enum { PERSONA_ALLOC = 1, PERSONA_DEALLOC = 3, PERSONA_INFO = 5, PERSONA_FIND = 7, PERSONA_FIND_BY_TYPE = 9 };
+
+static void persona_call(ik_frame *f) { // (operation, flags, info, *id, *count, path)
+    static persona_info known[16];
+    static uint32_t next = 1000;
+    if (!P->managed) { fail(f, ENOSYS); return; }
+    persona_info info = { 0 };
+    uint64_t operation = f->x[0], info_at = f->x[2], id_at = f->x[3], count_at = f->x[4];
+    uint32_t id = 0;
+    if (info_at && copy_in(&info, info_at, 4)) {
+        size_t size = info.version >= 2 ? sizeof info : sizeof info - 4;
+        if (!copy_in(&info, info_at, size)) { fail(f, EFAULT); return; }
+    }
+    if (id_at) copy_in(&id, id_at, sizeof id);
+    info.name[sizeof info.name - 1] = 0;
+    ik_log("  persona operation %llu, id %u type %d %s\n", (unsigned long long)operation,
+           operation == PERSONA_INFO || operation == PERSONA_DEALLOC ? id : info.id, info.type, info.name);
+    persona_info *empty = NULL, *same = NULL;
+    uint32_t wanted = operation == PERSONA_ALLOC ? info.id : id;
+    for (int i = 0; i < 16; i++) {
+        if (!known[i].id) { if (!empty) empty = &known[i]; }
+        else if (known[i].id == wanted) same = &known[i];
+    }
+    switch (operation) {
+    case PERSONA_ALLOC:
+        if (same) { fail(f, EEXIST); return; }
+        if (!empty) { fail(f, ENOMEM); return; }
+        if (!info.id || info.id == UINT32_MAX) info.id = ++next; // 0 and -1 leave the choice to us
+        else if (info.id > next && info.id < 100000) next = info.id;
+        if ((id_at && !copy_out(id_at, &info.id, sizeof info.id)) || !copy_out(info_at + 4, &info.id, sizeof info.id)) {
+            fail(f, EFAULT);
+            return;
+        }
+        *empty = info;
+        done(f, 0);
+        return;
+    case PERSONA_DEALLOC:
+        if (!same) { fail(f, ESRCH); return; }
+        memset(same, 0, sizeof *same);
+        done(f, 0);
+        return;
+    case PERSONA_INFO: {
+        if (!same) { fail(f, ESRCH); return; }
+        persona_info answer = *same;
+        answer.version = info.version;
+        if (!copy_out(info_at, &answer, info.version >= 2 ? sizeof answer : sizeof answer - 4)) fail(f, EFAULT);
+        else done(f, 0);
+        return;
+    }
+    case PERSONA_FIND: case PERSONA_FIND_BY_TYPE: {
+        uint64_t room = 0, found = 0;
+        if (!count_at || !copy_in(&room, count_at, sizeof room)) { fail(f, EFAULT); return; }
+        for (int i = 0; i < 16; i++) {
+            if (!known[i].id || (operation == PERSONA_FIND ? strcmp(known[i].name, info.name) != 0 : known[i].type != info.type))
+                continue;
+            if (found < room && id_at) copy_out(id_at + found * 4, &known[i].id, 4);
+            found++;
+        }
+        copy_out(count_at, &found, sizeof found);
+        if (found) done(f, 0); else fail(f, ESRCH);
+        return;
+    }
+    default: // which one a process has: none
+        fail(f, ESRCH);
+    }
 }
 
 static void handle_syscall(ik_frame *f) {
@@ -1954,6 +2053,8 @@ static void handle_syscall(ik_frame *f) {
             if (!copy_in(chunk, b, len)) { fail(f, EFAULT); return; }
             if (strstr(fd_path(a), "/launchd.log")) // what launchd thinks is going on
                 ik_log("  launchd.log: %.*s\n", (int)(len < 400 ? len : 400), (const char *)chunk);
+            else if (strstr(fd_path(a), "/var/logs/")) // and usermanagerd
+                ik_log("  %s: %.*s\n", strrchr(fd_path(a), '/') + 1, (int)(len < 400 ? len : 400), (const char *)chunk);
             ssize_t wrote = write((int)a, chunk, len);
             if (wrote < 0) fail(f, errno); else done(f, (uint64_t)wrote);
             return;
@@ -2290,20 +2391,7 @@ static void handle_syscall(ik_frame *f) {
         done(f, 0);
         return;
     }
-    case 494: { // persona(operation, flags, info, *id, *count, path)
-        static uint32_t next = 1000;
-        if (!P->managed) break;
-        uint32_t info[4] = { 0 }; // version, id, type, group
-        copy_in(info, c, sizeof info);
-        ik_log("  persona operation %llu, id %u type %u\n", (unsigned long long)a, info[1], info[2]);
-        if (a == 1) { // allocate
-            next++;
-            if (f->x[3] && !copy_out(f->x[3], &next, sizeof next)) { fail(f, EFAULT); return; }
-            done(f, 0);
-        } else if (a == 2) done(f, 0);
-        else fail(f, ESRCH); // look-ups: there are none
-        return;
-    }
+    case 494: persona_call(f); return;
     case 220: case 228: case 461: { // getattrlist(path, ...), fgetattrlist(fd, ...), getattrlistbulk(fd, ...)
         // (what, list, buffer, size, options): details of files, for those that may see them
         static uint8_t details[32768];
@@ -2417,7 +2505,9 @@ static void handle_syscall(ik_frame *f) {
         const char *to = guest_string(b);
         if (!is_data(from) || !is_data(to)) { fail(f, EPERM); return; }
         const char *real_from = host_path(from), *real_to = host_path(to);
-        if (rename(real_from, real_to)) fail(f, errno); else done(f, 0);
+        int result = rename(real_from, real_to), error = errno;
+        ik_log("  path: %s, was %s: %s\n", to, from, result ? strerror(error) : "ok");
+        if (result) fail(f, error); else done(f, 0);
         return;
     }
     case 201: // ftruncate
@@ -2581,14 +2671,9 @@ static bool process_load(process *p, const char *dyld_path) {
 // The program is run once with --init to make it, as on a new iPhone. Should that
 // not work here, an empty list in the format the program reads keeps it going.
 #define PERSONAS "/private/var/keybags/persona.kb"
+#define SESSIONS "/private/var/keybags/usersession.kb"
 
-// launchd may restart the device if a boot task fails, so it always hears "success".
-static void boot_task_over(process *p) {
-    pthread_mutex_lock(&g_exit_lock);
-    bool first = !p->reported;
-    p->reported = true;
-    pthread_mutex_unlock(&g_exit_lock);
-    if (!first) return;
+static void write_empty_personas(void) {
     static const char empty[] =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -2597,26 +2682,11 @@ static void boot_task_over(process *p) {
         "<key>UsePersonaGenerationID</key><integer>1</integer>\n"
         "<key>UserPersonaDictionary</key><dict/>\n"
         "</dict></plist>\n";
-    char list[1024];
-    strlcpy(list, p->main_path, sizeof list);
-    char *slash = strrchr(list, '/');
-    if (slash) *slash = 0;
-    strlcat(list, "/data" PERSONAS, sizeof list);
-    int fd = open(list, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd >= 0) {
-        write(fd, empty, sizeof empty - 1);
-        close(fd);
-    }
-    ik_log("boot task %s %s; its list: %s\n", p->exec_path, p->finished ? "ended" : "takes too long, going on without it",
-           fd >= 0 ? "an empty one from Brew" : errno == EEXIST ? "made by itself" : strerror(errno));
-    tell_launchd(p->pid, 0);
-}
-
-static void *boot_task_limit(void *context) {
-    P = context;
-    sleep(10);
-    boot_task_over(context);
-    return NULL;
+    int fd = open(host_path(PERSONAS), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return;
+    write(fd, empty, sizeof empty - 1);
+    close(fd);
+    ik_log("  wrote an empty list of personas for it to fill\n");
 }
 
 static void process_ended(process *p, int code) {
@@ -2627,7 +2697,7 @@ static void process_ended(process *p, int code) {
     p->finished = true;
     pthread_cond_broadcast(&g_exit_wake);
     pthread_mutex_unlock(&g_exit_lock);
-    if (p->boot_task) boot_task_over(p);
+    if (p->boot_task) ik_log("boot task %s ended\n", p->exec_path); // launchd has gone on long ago
     else if (p->managed && !p->first_process) tell_launchd(p->pid, (code & 0xFF) << 8);
 }
 
@@ -2637,7 +2707,7 @@ static void process_run(process *p) {
     p->main_thread = pthread_self();
     ik_guest_tsd = (uint64_t)p->tsd; // until dyld installs its own
     const uint64_t regs[6] = { 0 };
-    int code = ik_execute(dyld_syscall, p->dyld.entry, dyld_stack(p->stack), regs);
+    int code = run_guest(p->dyld.entry, dyld_stack(p->stack), regs);
     if (p->main_left) {
         ik_log("process %d: main thread ended, worker threads carry on\n", p->number);
         return;
@@ -2648,7 +2718,15 @@ static void process_run(process *p) {
 static char g_dyld_path[1024];
 
 static void *child_main(void *context) {
-    process_run(context);
+    process *p = context;
+    // The service reads what its boot task writes, so it starts after it.
+    for (int i = 0; p->managed && !p->boot_task && i < g_process_count; i++) {
+        const process *task = g_processes[i];
+        if (!task->boot_task || strcmp(task->exec_path, p->exec_path) != 0) continue;
+        for (int tries = 0; tries < 200 && !task->finished; tries++) usleep(100000);
+        ik_log("process %d: its boot task %s\n", p->number, task->finished ? "is done" : "takes too long, starting anyway");
+    }
+    process_run(p);
     return NULL;
 }
 
@@ -2823,9 +2901,12 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
     return launch(p, pid, bootstrap);
 }
 
-// usermanagerd --init, if its list does not exist yet. False if there is nothing to do.
+// usermanagerd --init, if its lists do not exist yet. False if there is nothing to do.
+// It asks launchd for services, and launchd answers nobody while it waits for a boot
+// task. So launchd is told at once that it succeeded, and the two run side by side.
 static bool start_boot_task(int pid) {
-    if (g_process_count == MAX_PROCS || access(host_path(PERSONAS), F_OK) == 0) return false;
+    if (g_process_count == MAX_PROCS ||
+        (access(host_path(PERSONAS), F_OK) == 0 && access(host_path(SESSIONS), F_OK) == 0)) return false;
     process *p = calloc(1, sizeof *p);
     if (!p) return false;
     strlcpy(p->main_path, g_main_path, sizeof p->main_path);
@@ -2838,10 +2919,8 @@ static bool start_boot_task(int pid) {
     strlcpy(p->args[1], "--init", sizeof p->args[1]);
     p->argc = 2;
     p->boot_task = true;
-    if (!launch(p, pid, g_launchd_port)) return false;
-    pthread_t limit;
-    if (pthread_create(&limit, NULL, boot_task_limit, p) == 0) pthread_detach(limit);
-    return true;
+    write_empty_personas();
+    return launch(p, pid, g_launchd_port);
 }
 
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc_at, uint64_t argv_at) {
@@ -2884,8 +2963,9 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc
             bool init = strcmp(base, "usermanagerd") == 0 && copy_in(&arg, argv_at + 8, sizeof arg) && arg &&
                         strcmp(guest_string(arg), "--init") == 0;
             g_stand_in_state[slot] = REAL;
-            if (!init || !start_boot_task(pid)) {
-                g_stand_in_state[slot] = ENDED;
+            bool started = init && start_boot_task(pid);
+            g_stand_in_state[slot] = ENDED;
+            if (!started) {
                 ik_log("  not run: stand-in %d reports success\n", pid);
             }
         }
