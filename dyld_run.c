@@ -95,6 +95,7 @@ typedef struct process {
     bool managed;       // lives under the real launchd (which is itself included)
     bool sees_system;   // may read iOS's own files, as far as the app's sandbox does
     int pid;            // its number there
+    uint32_t uid;       // and the user it runs as (the group has the same number)
     mach_port_t bootstrap; // the port it finds launchd by
     char label[128];       // what launchd calls it
     bool for_system, for_user; // the domains of launchd it belongs to
@@ -120,6 +121,10 @@ static process *process_with(uint64_t pid) {
     for (int i = 0; i < g_process_count; i++)
         if (g_processes[i]->managed && (uint64_t)g_processes[i]->pid == pid) return g_processes[i];
     return NULL;
+}
+static uint32_t uid_of(uint64_t pid) {
+    const process *p = process_with(pid);
+    return p ? p->uid : 0;
 }
 static _Thread_local process *P;
 static pthread_mutex_t g_exit_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -635,7 +640,7 @@ static bool correct_sender(const mach_msg_header_t *head, mach_msg_audit_trailer
         ik_log("  sender unknown: id 0x%x size %u on port 0x%x\n", head->msgh_id, head->msgh_size, head->msgh_local_port);
         return false;
     }
-    for (int i = 1; i <= 4; i++) trailer->msgh_audit.val[i] = 0; // everything under launchd is root
+    for (int i = 1; i <= 4; i++) trailer->msgh_audit.val[i] = uid_of((uint64_t)pid);
     trailer->msgh_audit.val[5] = (uint32_t)pid;
     return true;
 }
@@ -1557,6 +1562,32 @@ static void *lookup_main(void *context) {
     return NULL;
 }
 
+// What an XPC message says, as far as it is text: shows who a program waits for.
+static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
+    uint8_t bytes[1024];
+    if (size > sizeof bytes) size = sizeof bytes;
+    if (size < 40 || !copy_in(bytes, at, size)) return;
+    size_t start = 0;
+    const uint32_t magic = XPC_MAGIC;
+    for (size_t i = 24; i + 8 <= size && i < 256 && !start; i += 4)
+        if (memcmp(bytes + i, &magic, sizeof magic) == 0) start = i + 8;
+    if (!start) return;
+    char text[400];
+    size_t n = 0;
+    for (size_t i = start; i < size;) {
+        size_t run = 0;
+        while (i + run < size && bytes[i + run] >= 0x20 && bytes[i + run] < 0x7F) run++;
+        if (run >= 3 && n + run + 2 < sizeof text) {
+            text[n++] = ' ';
+            memcpy(text + n, bytes + i, run);
+            n += run;
+        }
+        i += run + 1;
+    }
+    text[n] = 0;
+    ik_log("  process %d says to 0x%x, id 0x%x:%s\n", P->number, to, id, text);
+}
+
 static bool lent_service(ik_frame *f, uint64_t into) { // `into`: where the answer goes, if not over the question
     uint8_t request[512];
     mach_msg_header_t header;
@@ -1781,7 +1812,9 @@ static void handle_syscall(ik_frame *f) {
                 } else vector.into = 0;
                 if (lent_service(&plain, vector.into)) { f->x[0] = plain.x[0]; return; }
             }
-            if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
+            // With MACH64_MSG_VECTOR the first argument is not the message itself.
+            if (num == -47 && (f->x[1] & 0x100000000ull)) ik_log("  message id %u, in parts\n", request_id);
+            else if ((num == -47 || num == -31) && (f->x[1] & 1 /* send */) && answered_locally(f->x[0])) { f->x[0] = 0; return; }
             ik_log("  calling\n"); // the last line seen if the kernel kills us
             uint64_t message = f->x[0];
             uint64_t port_args[4] = { f->x[0], f->x[1], f->x[2], f->x[3] };
@@ -1794,6 +1827,7 @@ static void handle_syscall(ik_frame *f) {
                 // its own, {send from, receive into, send size, receive room}.
                 struct { uint64_t from, into; uint32_t size, room; } vector = { message, 0, (uint32_t)(f->x[2] >> 32), 0 };
                 bool vectored = (f->x[1] & 0x100000000ull) && copy_in(&vector, message, sizeof vector);
+                if ((f->x[1] & 1) && !kernel && !P->first_process) log_request(vector.from, vector.size, (uint32_t)f->x[3], request_id);
                 if ((f->x[1] & 1) && !kernel)
                     note = note_send((uint32_t)f->x[2], (uint32_t)f->x[3], (uint32_t)(f->x[3] >> 32),
                                      (uint32_t)(f->x[4] >> 32), vector.size);
@@ -1860,7 +1894,7 @@ static void handle_syscall(ik_frame *f) {
                 struct { mach_msg_header_t head; uint32_t ndr[2], result, count, token[8]; } info;
                 if (copy_in(&info, message, sizeof info) && info.head.msgh_id == 3505 && info.count == 8 &&
                     info.head.msgh_size == sizeof info && !info.result && info.token[5] == (uint32_t)getpid()) {
-                    info.token[1] = info.token[2] = info.token[3] = info.token[4] = 0; // user and group ids
+                    info.token[1] = info.token[2] = info.token[3] = info.token[4] = P->uid; // user and group ids
                     info.token[5] = (uint32_t)P->pid;
                     copy_out(message, &info, sizeof info);
                 }
@@ -1868,7 +1902,7 @@ static void handle_syscall(ik_frame *f) {
             if (num == -47 || num == -31) {
                 // A MIG reply carries its own result after the header.
                 struct { mach_msg_header_t head; uint32_t words[4]; } reply;
-                if (copy_in(&reply, message, sizeof reply))
+                if (copy_in(&reply, receives_at ? receives_at : message, sizeof reply))
                     ik_log("  reply id %d size %u bits 0x%x words 0x%x 0x%x 0x%x\n", reply.head.msgh_id,
                            reply.head.msgh_size, reply.head.msgh_bits, reply.words[0], reply.words[1],
                            reply.words[2]);
@@ -2041,7 +2075,9 @@ static void handle_syscall(ik_frame *f) {
             uint32_t *word = (uint32_t *)info;
             size_t unique = c == 17 ? 16 : c == 18 ? 136 + 16 : 0; // after the uuid
             if (c == 13) { word[0] = (uint32_t)asked; word[1] = asked != 1; word[2] = (uint32_t)asked; }
-            if (c == 3 || c == 18) { word[3] = (uint32_t)asked; word[4] = asked != 1; word[5] = word[6] = 0; }
+            if (c == 3 || c == 18) { word[3] = (uint32_t)asked; word[4] = asked != 1; word[5] = word[6] = uid_of(asked); }
+            if (asked != 1 && (c == 3 || c == 13 || c == 18)) // user and group: effective, real, saved
+                for (int i = 0; i < 6; i++) word[(c == 13 ? 9 : 5) + i] = uid_of(asked);
             if (unique && unique + 8 <= (size_t)n) *(uint64_t *)(info + unique) += asked;
         }
         if (n < 0) fail(f, errno);
@@ -2378,10 +2414,10 @@ static void handle_syscall(ik_frame *f) {
     // token. (It is never 1, which dyld would take to mean it is booting.)
     // launchd insists on being 1, so everything in its process but dyld is told so.
     case 20:  done(f, P->managed && !ik_in_dyld(f->lr) ? (uint64_t)P->pid : (uint64_t)getpid()); return;
-    case 24: case 25: done(f, P->managed ? 0 : 501); return;
+    case 24: case 25: done(f, P->managed ? P->uid : 501); return;
     case 43: case 47: // getegid, getgid
         if (!P->managed) break;
-        done(f, 0);
+        done(f, P->uid);
         return;
     case 55: // reboot
         ik_log("  asked to reboot (flags 0x%llx): stopping it instead\n", (unsigned long long)a);
@@ -2637,6 +2673,7 @@ static bool describe_service(const char *label, process *p) {
             }
         char user[64] = "";
         copy_text(CFDictionaryGetValue(plist, CFSTR("UserName")), user, sizeof user);
+        if (strcmp(user, "mobile") == 0) p->uid = 501; // the only one besides root in our list of users
         ik_log("  described by iOS: %s, user %s, for the %s\n", p->exec_path, user[0] ? user : "not given",
                p->for_system && p->for_user ? "system and the user" : p->for_system ? "system" : p->for_user ? "user" : "?");
     }
