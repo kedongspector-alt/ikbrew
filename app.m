@@ -1,6 +1,7 @@
 // The milestone 8 guest: Foundation objects, files in the guest's own folder,
 // and a second thread. Plain write() for output, so each step is visible.
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 #include <pthread.h>
 #include <string.h>
 #include <unistd.h>
@@ -52,6 +53,13 @@ int main(void) {
         }
         if (ran != 10) { say("app: blocks missing\n"); return 6; }
         say("app: background queue ok\n");
+        // A block as a method: needs the one library outside the shared cache.
+        SEL twice = sel_registerName("twice:");
+        IMP code = imp_implementationWithBlock(^int(id me, int number) { (void)me; return number * 2; });
+        class_addMethod(NSObject.class, twice, code, "i@:i");
+        NSObject *object = [NSObject new];
+        if (((int (*)(id, SEL, int))code)(object, twice, 21) != 42) { say("app: block method wrong\n"); return 7; }
+        say("app: block as a method ok\n");
         say("app: all checks passed\n");
     }
     return 0;

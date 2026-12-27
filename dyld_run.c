@@ -17,6 +17,7 @@
 #include <mach/exception_types.h>
 #include <mach/thread_status.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -100,6 +101,9 @@ typedef struct process {
     mach_port_t bootstrap; // the port it finds launchd by
     char label[128];       // what launchd calls it
     bool for_system, for_user; // the domains of launchd it belongs to
+    uint8_t *signature;   // its file's code signature, once asked for
+    size_t signature_size;
+    bool signature_read;
     bool boot_task;       // runs beside launchd's start; launchd takes it as already done
 } process;
 
@@ -174,6 +178,10 @@ static bool is_data(const char *guest) {
     return (strcmp(guest, "/data") == 0 || strncmp(guest, "/data/", 6) == 0) && !strstr(guest, "..");
 }
 
+// The one library Apple keeps outside the cache: Objective-C loads it to turn a
+// block into a method. Its pages of code come from the file itself, signed.
+#define TRAMPOLINES "/usr/lib/libobjc-trampolines.dylib"
+
 static const char *host_path(const char *guest) {
     if (is_data(guest)) {
         static char data[2][1024]; // two, so rename can hold both names
@@ -227,6 +235,7 @@ static const char *host_path(const char *guest) {
         (strncmp(guest, "/System/Library/", 16) == 0 || strncmp(guest, "/etc/", 5) == 0 ||
          strncmp(guest, "/private/etc/", 13) == 0 || strncmp(guest, "/usr/share/", 11) == 0))
         return guest;
+    if (strcmp(guest, TRAMPOLINES) == 0) return guest;
     // Other files of the cache set, which dyld may open for itself.
     size_t stem = strlen(cache_path());
     if (stem && strncmp(guest, cache_path(), stem) == 0 && !strstr(guest, "..")) return guest;
@@ -1779,6 +1788,70 @@ static void dyld_syscall(ik_frame *f) {
     pthread_mutex_unlock(&g_syscall_lock);
 }
 
+// ---- Code signatures. iOS tells services who a caller is and what Apple allows it
+// from the signature of its program. The guest's programs are files of ours, so the
+// kernel only knows the app; the answers are read from the files instead.
+static uint32_t big_endian(const uint8_t *at) {
+    return (uint32_t)at[0] << 24 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 8 | at[3];
+}
+
+static void read_signature(process *p) {
+    p->signature_read = true;
+    int fd = open(p->main_path, O_RDONLY);
+    if (fd < 0) return;
+    uint32_t head[8]; // struct mach_header_64
+    if (pread(fd, head, sizeof head, 0) == sizeof head && head[0] == 0xFEEDFACF && head[5] < 65536) {
+        uint8_t *commands = malloc(head[5]);
+        if (commands && pread(fd, commands, head[5], sizeof head) == (ssize_t)head[5])
+            for (uint32_t at = 0, i = 0; i < head[4] && at + 16 <= head[5]; i++) {
+                uint32_t command[4]; // kind, size, file offset, length
+                memcpy(command, commands + at, sizeof command);
+                if (command[1] < 8) break;
+                at += command[1];
+                if (command[0] != 0x1D /* LC_CODE_SIGNATURE */ || command[3] < 12 || command[3] > (1u << 22)) continue;
+                p->signature = malloc(command[3]);
+                if (p->signature && pread(fd, p->signature, command[3], command[2]) == (ssize_t)command[3] &&
+                    big_endian(p->signature) == 0xFADE0CC0) p->signature_size = command[3];
+                break;
+            }
+        free(commands);
+    }
+    close(fd);
+}
+
+// One part, with its own magic and length first: 0 code directory, 5 permissions
+// as text, 7 permissions in binary. NULL if there is none.
+static const uint8_t *signature_part(process *p, uint32_t kind) {
+    if (!p->signature_read) read_signature(p);
+    const uint8_t *all = p->signature;
+    size_t size = p->signature_size;
+    if (size < 12) return NULL;
+    uint32_t count = big_endian(all + 8);
+    for (uint32_t i = 0; i < count && 12 + 8 * (size_t)(i + 1) <= size; i++) {
+        uint32_t at = big_endian(all + 12 + 8 * i + 4);
+        if (big_endian(all + 12 + 8 * i) != kind || at > size - 8) continue;
+        uint32_t length = big_endian(all + at + 4);
+        return length >= 8 && length <= size - at ? all + at : NULL;
+    }
+    return NULL;
+}
+
+// The identity or the team, as csops gives them: type 0, length, text.
+static const uint8_t *signed_name(process *p, bool team, uint8_t *to, size_t room) {
+    const uint8_t *code = signature_part(p, 0);
+    if (!code) return NULL;
+    uint32_t length = big_endian(code + 4), version = length >= 52 ? big_endian(code + 8) : 0;
+    uint32_t at = team ? (version >= 0x20200 ? big_endian(code + 48) : 0) : length >= 24 ? big_endian(code + 20) : 0;
+    if (!at || at >= length) return NULL;
+    size_t n = strnlen((const char *)code + at, length - at);
+    if (8 + n + 1 > room) return NULL;
+    memset(to, 0, room);
+    memcpy(to + 8, code + at, n);
+    to[7] = (uint8_t)(8 + n + 1);
+    to[6] = (uint8_t)((8 + n + 1) >> 8);
+    return to;
+}
+
 // Personas: the identities ("work", "system") a user can act as. iOS's kernel
 // keeps the list and lets no app near it, so launchd and its services share one here.
 #pragma pack(push, 4)
@@ -2132,10 +2205,18 @@ static void handle_syscall(ik_frame *f) {
         } else if (b == 3) {
             int flags = fcntl((int)a, F_GETFL);
             if (flags < 0) fail(f, errno); else done(f, (uint64_t)flags);
+        } else if ((b == 97 || b == 98) && strcmp(fd_path(a), TRAMPOLINES) == 0) {
+            int result = fcntl((int)a, (int)b, (void *)c); // F_ADDFILESIGS_RETURN, F_CHECK_LV: the signature
+            ik_log("  signature step %d: %s\n", (int)b, result < 0 ? strerror(errno) : "ok");
+            if (result < 0) fail(f, errno); else done(f, (uint64_t)result);
         } else if (b == 50 && !copy_out(c, fd_path(a), strlen(fd_path(a)) + 1)) fail(f, EFAULT);
         else done(f, 0);
         return;
     }
+    case 328: // __pthread_kill(thread, signal): abort() and failed checks
+        ik_log("  ends itself with signal %d\n", (int)b);
+        if (b != SIGABRT) { fail(f, ENOTSUP); return; }
+        ik_exit_guest(-4);
     case 46: case 48: case 329: { // sigaction, sigprocmask, pthread_sigmask: no signals are delivered yet
         const uint8_t none[16] = { 0 };
         if (c && !copy_out(c, none, num == 46 ? 16 : 4)) fail(f, EFAULT); else done(f, 0);
@@ -2146,6 +2227,13 @@ static void handle_syscall(ik_frame *f) {
     case 74: cache_protect(a, b, (int)c); done(f, 0); return; // only cache data is changed
     case 197: { // mmap(addr, len, prot, flags, fd, offset): data only, as a copy
         uint64_t fd = f->x[4], offset = f->x[5];
+        if ((f->x[3] & MAP_FIXED) && !(f->x[3] & MAP_ANON) && owns_fd(fd) && strcmp(fd_path(fd), TRAMPOLINES) == 0 &&
+            guest_owns(a, (vm_size_t)b)) {
+            void *at = mmap((void *)a, (size_t)b, (int)c, MAP_FIXED | MAP_PRIVATE, (int)fd, (off_t)offset);
+            ik_log("  a part of the library, protection %d: %s\n", (int)c, at == MAP_FAILED ? strerror(errno) : "ok");
+            if (at == MAP_FAILED) fail(f, errno); else done(f, a);
+            return;
+        }
         if ((f->x[3] & MAP_FIXED) || (c & PROT_EXEC)) { ik_log("  unsupported mmap\n"); fail(f, ENOTSUP); return; }
         if (!(f->x[3] & MAP_ANON) && owns_fd(fd) && strncmp(fd_path(fd), "/data/.shm-", 11) == 0) {
             void *shared = mmap(NULL, (size_t)b, (int)c & (PROT_READ | PROT_WRITE), MAP_SHARED, (int)fd,
@@ -2254,9 +2342,30 @@ static void handle_syscall(ik_frame *f) {
     case 169: { // csops(pid, operation, buffer, size): reading about ourselves
         static uint8_t blob[16384];
         uint64_t size = f->x[3];
+        if (P->managed && !P->first_process && a == 0) a = (uint64_t)P->pid; // 0 is the caller
         if (P->managed && is_stand_in(a) && b == 0) {
             const uint32_t flags = 0x26000301; // valid, hard, kill, signed, platform binary
             if (!copy_out(c, &flags, sizeof flags)) fail(f, EFAULT); else done(f, 0);
+            return;
+        }
+        // What Apple signed the program with: identity, permissions as text and binary.
+        process *signer = P->managed && a != 1 && is_stand_in(a) ? process_with(a) : NULL;
+        if (signer && signature_part(signer, 0) && (b == 7 || b == 11 || b == 14 || b == 16)) {
+            static uint8_t named[8 + 256];
+            const uint8_t *answer = NULL;
+            uint32_t length = 0;
+            if (b == 7 || b == 16) { // a program without any gets an empty answer
+                if ((answer = signature_part(signer, b == 7 ? 5 : 7))) length = big_endian(answer + 4);
+            } else if ((answer = signed_name(signer, b == 14, named, sizeof named))) length = big_endian(answer + 4);
+            else { ik_log("  no such name\n"); fail(f, ENOENT); return; }
+            uint8_t head[8] = { 0 };
+            if (answer) memcpy(head + 4, answer + 4, 4);
+            ik_log("  signature of %s: %u bytes for question %llu\n", signer->exec_path, length, (unsigned long long)b);
+            if (size < sizeof head) fail(f, ERANGE);
+            else if (!answer) { if (copy_out(c, head, sizeof head)) done(f, 0); else fail(f, EFAULT); }
+            else if (size < length) { copy_out(c, head, sizeof head); fail(f, ERANGE); }
+            else if (!copy_out(c, answer, length)) fail(f, EFAULT);
+            else done(f, 0);
             return;
         }
         if (P->managed && is_stand_in(a) && b == 11) { // its identity: type, length, text
@@ -2882,7 +2991,7 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
     // An ended program keeps its place until Brew closes, and there are only ten.
     for (int i = 0; i < g_process_count; i++) {
         if (strcmp(g_processes[i]->exec_path, p->exec_path) != 0 || !g_processes[i]->finished ||
-            g_processes[i]->boot_task) continue;
+            g_processes[i]->boot_task || !g_processes[i]->exit_code) continue; // a clean end may start again
         ik_log("  %s has already run and ended with code %d: not started again\n", p->exec_path, g_processes[i]->exit_code);
         free(p);
         return false;
