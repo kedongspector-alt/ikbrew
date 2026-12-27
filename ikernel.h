@@ -9,6 +9,10 @@ bool ik_jit_ready(void);
 // program fits at a time.
 bool ik_large_addresses(void);
 
+// How many programs would find room: each needs one unbroken stretch the size of
+// a shared cache copy (4882 MB on 23C55).
+int ik_rooms(void);
+
 // Every log line is also appended to this file, so it survives a crash.
 void ik_set_trace_path(const char *path);
 

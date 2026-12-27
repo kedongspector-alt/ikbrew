@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #include "display.h"
+#include "helper.h"
 #include <stdatomic.h>
 #include "ikernel.h"
 
@@ -151,7 +152,11 @@ static BOOL running; // one guest run at a time; main thread only
     [settings setTitle:@"Settings through cfprefsd" forState:UIControlStateNormal];
     [settings addTarget:self action:@selector(runSettings) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, two, apple, notify, first, both, settings, self.output]];
+    UIButton *helpers = [UIButton buttonWithType:UIButtonTypeSystem];
+    [helpers setTitle:@"Test helpers" forState:UIControlStateNormal];
+    [helpers addTarget:self action:@selector(testHelpers) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, two, apple, notify, first, both, settings, helpers, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -164,6 +169,16 @@ static BOOL running; // one guest run at a time; main thread only
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
     ]];
+}
+
+- (void)testHelpers {
+    if (running) return;
+    running = YES;
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    brew_test_helpers(docs, ^(NSString *text, BOOL finished) {
+        self.output.text = text;
+        if (finished) running = NO;
+    });
 }
 
 - (void)runDyld {

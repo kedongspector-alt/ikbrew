@@ -183,6 +183,26 @@ bool ik_large_addresses(void) {
     return true;
 }
 
+int ik_rooms(void) {
+    const vm_address_t low = 0x300000000ull, end = ik_large_addresses() ? 0xFC0000000ull : 0x458000000ull;
+    const vm_size_t span = 4882ull << 20;
+    int rooms = 0;
+    for (vm_address_t at = low; at < end;) {
+        vm_address_t used = at;
+        vm_size_t size = 0;
+        natural_t depth = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &used, &size, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS)
+            used = end; // nothing above
+        if (used > end) used = end;
+        if (used > at) rooms += (int)((used - at) / span);
+        if (used >= end || used + size <= at) break;
+        at = used + size;
+    }
+    return rooms;
+}
+
 static bool debugger_attached(void) {
     int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
     struct kinfo_proc info;

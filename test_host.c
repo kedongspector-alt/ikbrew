@@ -78,6 +78,7 @@ int main(int argc, char **argv) {
     if (argc < 2) return 2;
     bool probed = ik_probe(log, sizeof log);
     printf("--- probe\n%s", log);
+    printf("rooms: %d, addresses %s\n", ik_rooms(), ik_large_addresses() ? "large" : "small");
     if (!probed) puts("probe: fewer than two copies on this machine");
     bool ok = ik_run_guest(argv[1], log, sizeof log);
     printf("--- %s\n%s", argv[1], log);

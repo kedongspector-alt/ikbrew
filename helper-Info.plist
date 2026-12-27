@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>BrewHelper</string>
+    <key>CFBundleIdentifier</key><string>cafe.prism.ikbrew.helper</string>
+    <key>CFBundleName</key><string>BrewHelper</string>
+    <key>CFBundleDisplayName</key><string>Brew Helper</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleShortVersionString</key><string>0.1</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>MinimumOSVersion</key><string>16.0</string>
+    <key>UIDeviceFamily</key><array><integer>1</integer></array>
+    <key>NSExtension</key>
+    <dict>
+        <key>NSExtensionPointIdentifier</key><string>com.apple.ar.viewer</string>
+        <key>NSExtensionPrincipalClass</key><string>BrewHelper</string>
+        <key>NSExtensionAttributes</key>
+        <dict>
+            <key>NSExtensionActivationRule</key><string>FALSEPREDICATE</string>
+        </dict>
+    </dict>
+</dict>
+</plist>
