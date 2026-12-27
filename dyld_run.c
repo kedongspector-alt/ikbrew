@@ -262,7 +262,8 @@ static const char *host_path(const char *guest) {
     // launchd reads its configuration, Metal its driver. These are iOS's own files,
     // opened only for reading and only as far as the app's sandbox allows.
     if (P->sees_system && !strstr(guest, "..") &&
-        (strncmp(guest, "/System/Library/", 16) == 0 || strncmp(guest, "/etc/", 5) == 0 ||
+        (strncmp(guest, "/System/Library/", 16) == 0 || strcmp(guest, "/System") == 0 || strcmp(guest, "/System/Library") == 0 ||
+         strcmp(guest, "/Applications") == 0 || strncmp(guest, "/Applications/", 14) == 0 || strncmp(guest, "/etc/", 5) == 0 ||
          strncmp(guest, "/private/etc/", 13) == 0 || strncmp(guest, "/usr/share/", 11) == 0))
         return guest;
     if (strcmp(guest, TRAMPOLINES) == 0) return trampolines_file();
@@ -2735,6 +2736,17 @@ static void handle_syscall(ik_frame *f) {
         else done(f, 0);
         return;
     }
+    case 347: { // getfsstat64(list, size, flags): the disks; without a list, how many
+        static struct statfs disks[64];
+        if (!P->managed || P->first_process) break;
+        uint64_t room = a ? b : 0;
+        if (room > sizeof disks) room = sizeof disks;
+        int n = getfsstat(a ? disks : NULL, (int)room, MNT_NOWAIT);
+        if (n < 0) fail(f, errno);
+        else if (a && n && !copy_out(a, disks, (size_t)n * sizeof disks[0])) fail(f, EFAULT);
+        else done(f, (uint64_t)n);
+        return;
+    }
     case 286: fail(f, ESRCH); return; // pthread_getugid_np: this thread has no user of its own
     case 89: if (!P->managed) break; done(f, MAX_FDS); return; // getdtablesize
     case 116: { // gettimeofday(time, zone, *mach_time)
@@ -3089,6 +3101,50 @@ static void load_service_list(uint64_t desc_at) {
     ik_log("  service list: %lld of %lld bytes read in (map %d)\n", (long long)got, (long long)st.st_size, kr);
 }
 
+// iOS's users, whose groups have the same names and numbers, and their folders in
+// /var: from Apple's own list, "files" in its open source, master.passwd.iPhone.
+static const struct { const char *name; uint32_t id; const char *home; } g_users[] = {
+    { "root", 0, "root" }, { "daemon", 1, "root" }, { "mobile", 501, "mobile" },
+    { "_networkd", 24, "networkd" }, { "_wireless", 25, "wireless" },
+    { "_installd", 33, "installd" }, { "_neagent", 34, "empty" },
+    { "_ifccd", 35, "empty" }, { "_securityd", 64, "empty" },
+    { "_mdnsresponder", 65, "empty" }, { "_sshd", 75, "empty" },
+    { "_unknown", 99, "empty" }, { "_usbmuxd", 213, "db/lockdown" },
+    { "_distnote", 241, "empty" }, { "_astris", 245, "db/astris" },
+    { "_ondemand", 249, "db/ondemand" }, { "_findmydevice", 254, "db/findmydevice" },
+    { "_datadetectors", 257, "db/datadetectors" }, { "_captiveagent", 258, "empty" },
+    { "_analyticsd", 263, "db/analyticsd" }, { "_fpsd", 265, "db/fpsd" },
+    { "_timed", 266, "db/timed" }, { "_gpsd", 267, "db/gpsd" },
+    { "_reportmemoryexception", 269, "empty" }, { "_driverkit", 270, "empty" },
+    { "_diskimagesiod", 271, "db/diskimagesiod" }, { "_logd", 272, "db/diagnostics" },
+    { "_iconservices", 276, "empty" }, { "_rmd", 277, "db/rmd" },
+    { "_accessoryupdater", 278, "db/accessoryupdater" }, { "_knowledgegraphd", 279, "db/knowledgegraphd" },
+    { "_coreml", 280, "db/coreml" }, { "_sntpd", 281, "empty" },
+    { "_trustd", 282, "empty" }, { "_mmaintenanced", 283, "db/mmaintenanced" },
+    { "_darwindaemon", 284, "db/darwindaemon" }, { "_notification_proxy", 285, "empty" },
+    { "_backboardd", 287, "empty" }, { "_avphidbridge", 288, "empty" },
+    { "_launchservices", 290, "empty" }, { "_mobilegestalthelper", 293, "empty" },
+    { "_eligibilityd", 297, "db/eligibilityd" }, { "_systemstatusd", 298, "empty" },
+    { "_aonsensed", 300, "db/aonsensed" }, { "_modelmanagerd", 301, "db/modelmanagerd" },
+    { "_reportsystemmemory", 302, "empty" }, { "_swtransparencyd", 303, "db/swtransparencyd" },
+    { "_naturallanguaged", 304, "db/com.apple.naturallanguaged" }, { "_diagnosticservicesd", 307, "empty" },
+};
+
+static void write_users(void) {
+    static const char *const files[] = { "/data/etc-master.passwd", "/data/etc-passwd", "/data/etc-group" };
+    for (int kind = 0; kind < 3; kind++) {
+        FILE *out = fopen(host_path(files[kind]), "w");
+        if (!out) continue;
+        for (size_t i = 0; i < sizeof g_users / sizeof g_users[0]; i++) {
+            const char *name = g_users[i].name, *shell = name[0] == '_' || !strcmp(name, "daemon") ? "/usr/bin/false" : "/bin/sh";
+            unsigned id = g_users[i].id;
+            if (kind == 2) fprintf(out, "%s:*:%u:%s\n", id ? name : "wheel", id, id ? "" : "root");
+            else fprintf(out, "%s:*:%u:%u:%s%s:/var/%s:%s\n", name, id, id, kind ? "" : ":0:0:", name, g_users[i].home, shell);
+        }
+        fclose(out);
+    }
+}
+
 static bool is_text(CFTypeRef value, CFStringRef text) {
     return value && CFGetTypeID(value) == CFStringGetTypeID() && CFEqual(value, text);
 }
@@ -3130,7 +3186,8 @@ static bool describe_service(const char *label, process *p) {
             }
         char user[64] = "";
         copy_text(CFDictionaryGetValue(plist, CFSTR("UserName")), user, sizeof user);
-        if (strcmp(user, "mobile") == 0) p->uid = 501; // the only one besides root in our list of users
+        for (size_t i = 0; i < sizeof g_users / sizeof g_users[0]; i++)
+            if (strcmp(user, g_users[i].name) == 0) p->uid = g_users[i].id;
         ik_log("  described by iOS: %s, user %s, for the %s\n", p->exec_path, user[0] ? user : "not given",
                p->for_system && p->for_user ? "system and the user" : p->for_system ? "system" : p->for_user ? "user" : "?");
     }
@@ -3458,19 +3515,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     ik_fault_hook = on_guest_fault;
     mkdir(host_path("/data"), 0700);
     if (service.first_process) {
-        static const struct { const char *path, *text; } lists[] = {
-            { "/data/etc-master.passwd", "root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
-                                         "mobile:*:501:501::0:0:Mobile User:/var/mobile:/bin/sh\n" },
-            { "/data/etc-passwd", "root:*:0:0:System Administrator:/var/root:/bin/sh\n"
-                                  "mobile:*:501:501:Mobile User:/var/mobile:/bin/sh\n" },
-            { "/data/etc-group", "wheel:*:0:root\nmobile:*:501:\n" },
-        };
-        for (size_t i = 0; i < sizeof lists / sizeof lists[0]; i++) {
-            int fd = open(host_path(lists[i].path), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-            if (fd < 0) continue;
-            write(fd, lists[i].text, strlen(lists[i].text));
-            close(fd);
-        }
+        write_users();
         mkdir(host_path("/data/programs"), 0700);
         static const char *const folders[] = { "/private", "/private/var", "/private/var/tmp", "/private/var/run",
                                                "/private/var/db", "/private/var/db/launchd.db",
@@ -3480,6 +3525,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
                                                "/private/var/root", "/private/var/root/Library",
                                                "/private/var/root/Library/Preferences", "/private/var/preferences",
                                                "/private/var/keybags", "/private/var/logs",
+                                               "/private/var/installd", "/private/var/empty", "/private/var/db/lsd",
                                                "/private/var/mobile/Library/Caches", "/private/var/root/Library/Caches",
                                                // Where apps and services keep their data: there from the factory.
                                                "/private/var/mobile/Containers", "/private/var/mobile/Containers/Data",
