@@ -4,7 +4,7 @@ on:
     paths-ignore: [".github/workflows/firmware.yml", ".github/workflows/disasm.yml", ".github/workflows/cachedis.yml", ".github/workflows/programs.yml", "tools/**"]
   workflow_dispatch:
 
-# Side by side, each on a Mac of its own, so that they do not disturb each other's timing.
+# Two Macs: free ones are scarce, and the launchd tests must not be disturbed in their timing.
 jobs:
   ipa:
     runs-on: macos-latest
@@ -51,14 +51,9 @@ jobs:
         with:
           name: Brew-ipa
           path: Brew.ipa
-
-  loader:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
       - name: Build the guests
         run: |
-          bash build_test_host.sh parent child notify
+          bash build_test_host.sh parent child notify metal
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
             -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -O1 -Wall \
             -Wl,-e,_start guest.c -o guest.macho
@@ -72,52 +67,6 @@ jobs:
           cp /usr/sbin/notifyd mac/notifyd
           xcrun -sdk macosx clang -arch arm64 -O1 -Wall shared.c shared_test.c -o shared_test && ./shared_test
           ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho || { echo "--- dyld"; tail -700 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
-
-  launchd:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash build_test_host.sh 
-      - name: Try this Mac's launchd
-        continue-on-error: true
-        timeout-minutes: 3
-        run: |
-          cp /sbin/launchd mac/launchd
-          # Timing bugs do not show every time: two short runs, then the logged one.
-          for run in 1 2; do
-            rm -rf mac/data
-            ./test_host launchd mac/launchd > launchd.log 2>&1 && echo "launchd run $run: ok" || {
-              echo "launchd run $run: FAILED"; tail -150 launchd.log; }
-          done
-          rm -rf mac/data
-          ./test_host launchd mac/launchd || { echo "--- trace"; tail -500 trace.txt; sleep 8; python3 tools/crash_report.py; exit 1; }
-
-  through:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash build_test_host.sh notify
-      - name: Notify through this Mac's launchd
-        if: always()
-        continue-on-error: true
-        timeout-minutes: 3
-        run: |
-          cp /sbin/launchd /usr/sbin/notifyd mac/
-          ./test_host launchd mac/launchd mac/notify.macho > through.log 2>&1 && echo "through launchd: PASS" || echo "through launchd: FAILED"
-          sleep 6; python3 tools/crash_report.py || true
-          cp trace.txt through.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: through-launchd
-          path: through.txt
-          if-no-files-found: ignore
-
-  metal:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash build_test_host.sh metal
       - name: Draw with this Mac's GPU
         if: always()
         continue-on-error: true
@@ -131,4 +80,39 @@ jobs:
         with:
           name: metal
           path: trace.txt
+          if-no-files-found: ignore
+
+  launchd:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash build_test_host.sh notify
+      - name: Try this Mac's launchd
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          cp /sbin/launchd mac/launchd
+          # Timing bugs do not show every time: two short runs, then the logged one.
+          for run in 1 2; do
+            rm -rf mac/data
+            ./test_host launchd mac/launchd > launchd.log 2>&1 && echo "launchd run $run: ok" || {
+              echo "launchd run $run: FAILED"; tail -150 launchd.log; }
+          done
+          rm -rf mac/data
+          ./test_host launchd mac/launchd || { echo "--- trace"; tail -500 trace.txt; sleep 8; python3 tools/crash_report.py; exit 1; }
+      - name: Notify through this Mac's launchd
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          rm -rf mac/data
+          cp /sbin/launchd /usr/sbin/notifyd mac/
+          ./test_host launchd mac/launchd mac/notify.macho > through.log 2>&1 && echo "through launchd: PASS" || echo "through launchd: FAILED"
+          sleep 6; python3 tools/crash_report.py || true
+          cp trace.txt through.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: through-launchd
+          path: through.txt
           if-no-files-found: ignore
