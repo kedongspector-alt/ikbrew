@@ -71,7 +71,7 @@ static void put(sh_state *s, uint64_t key, uint64_t identity, bool once) {
         known = &set[0];
         for (int i = 0; i < SH_WAYS; i++) {
             if (!set[i].key) { known = &set[i]; break; }
-            if (set[i].age < known->age) known = &set[i]; // full: the oldest goes
+            if ((int32_t)(set[i].age - known->age) < 0) known = &set[i]; // full: the one unused for longest goes
         }
     }
     *known = (sh_name){ key, identity, once, ++s->age };
@@ -82,6 +82,7 @@ static uint64_t identity(sh_state *s, uint64_t key, bool spend) {
     sh_name *known = find(s, key);
     if (!known) return key;
     uint64_t found = known->identity;
+    known->age = ++s->age; // in use, so it stays
     if (spend && known->once) known->key = 0;
     return found;
 }

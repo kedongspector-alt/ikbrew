@@ -72,10 +72,6 @@ int main(void) {
     CHECK("home again", sh_receive(s, 10, &(sh_message){ .to = 0x503, .id = 9, .size = 24, .count = 1, .ports = { 0x1203 } }), 1022);
     CHECK("still the helper's", sh_identity(s, 10, 0x1203), sh_identity(s, 20, 0x1103));
 
-    // More names than there is room for: the newest must survive.
-    for (uint32_t i = 1; i <= 100000; i++) sh_set_identity(s, 20, 0x100000 + i, i);
-    CHECK("the newest name", sh_identity(s, 20, 0x100000 + 100000), 100000);
-
     sh_member *m = sh_add_member(s, 1094);
     m->uid = 33;
     CHECK("member", sh_member_with(s, 1094)->uid, 33);
@@ -94,6 +90,16 @@ int main(void) {
     for (uint32_t i = 0; i < 10000; i++) sh_send(s, 10, 1022, &(sh_message){ .to = 0x9903, .id = i, .size = 24 });
     sh_send(s, 10, 1022, &(sh_message){ .to = 0x503, .id = 79, .size = 24 });
     CHECK("when full", sh_receive(s, 10, &(sh_message){ .to = 0x503, .id = 79, .size = 24 }), 1022);
+
+    // More names than there is room for: the newest survive, and the one in use.
+    uint64_t service = sh_identity(s, 20, 0xb03);
+    for (uint32_t i = 1; i <= 100000; i++) {
+        sh_set_identity(s, 20, 0x100000 + i, i);
+        if (i % 1000 == 0) sh_identity(s, 20, 0xb03);
+    }
+    CHECK("the newest name", sh_identity(s, 20, 0x100000 + 100000), 100000);
+    CHECK("a name in use", sh_identity(s, 20, 0xb03), service);
+    CHECK("which is launchd's to give", service, sh_identity(s, 10, 0x703));
 
     pthread_t threads[4];
     int who[4] = { 11, 12, 13, 14 };
