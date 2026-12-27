@@ -4,8 +4,9 @@ on:
     paths-ignore: [".github/workflows/firmware.yml", ".github/workflows/disasm.yml", ".github/workflows/cachedis.yml", ".github/workflows/programs.yml", "tools/**"]
   workflow_dispatch:
 
+# Side by side, each on a Mac of its own, so that they do not disturb each other's timing.
 jobs:
-  build:
+  ipa:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,70 +21,13 @@ jobs:
             -framework Foundation app.m -o app.macho
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall \
             -framework CoreGraphics gfx.c -o gfx.macho
-          xcrun -sdk macosx clang -arch arm64 -O1 -Wall -framework CoreGraphics gfx.c -o gfx_mac.macho
-          mkdir -p mac
           for p in parent child notify; do
             xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall $p.c -o $p.macho
-            xcrun -sdk macosx clang -arch arm64 -O1 -Wall $p.c -o mac/$p.macho
           done
-          # The Mac test needs a Mac build: framework paths differ.
-          xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation app.m -o app_mac.macho
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O1 -Wall \
             -framework Foundation -framework Metal metal.m -o metal.macho
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall \
             -framework CoreFoundation prefs.m -o prefs.macho
-          xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation -framework Metal \
-            metal.m -o mac/metal.macho
-      - name: Test the loader on this Mac
-        timeout-minutes: 3
-        run: |
-          xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
-            ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S test_host.c -framework CoreFoundation -o test_host
-          cp /usr/sbin/notifyd mac/notifyd
-          xcrun -sdk macosx clang -arch arm64 -O1 -Wall shared.c shared_test.c -o shared_test && ./shared_test
-          ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho || { echo "--- dyld"; tail -700 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
-      - name: Try this Mac's launchd
-        continue-on-error: true
-        timeout-minutes: 3
-        run: |
-          cp /sbin/launchd mac/launchd
-          # Timing bugs do not show every time: two short runs, then the logged one.
-          for run in 1 2; do
-            rm -rf mac/data
-            ./test_host launchd mac/launchd > launchd.log 2>&1 && echo "launchd run $run: ok" || {
-              echo "launchd run $run: FAILED"; tail -150 launchd.log; }
-          done
-          rm -rf mac/data
-          ./test_host launchd mac/launchd || { echo "--- trace"; tail -500 trace.txt; sleep 8; python3 tools/crash_report.py; exit 1; }
-      - name: Notify through this Mac's launchd
-        if: always()
-        continue-on-error: true
-        timeout-minutes: 3
-        run: |
-          rm -rf mac/data
-          ./test_host launchd mac/launchd mac/notify.macho > through.log 2>&1 && echo "through launchd: PASS" || echo "through launchd: FAILED"
-          sleep 6; python3 tools/crash_report.py || true
-          cp trace.txt through.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: through-launchd
-          path: through.txt
-          if-no-files-found: ignore
-      - name: Draw with this Mac's GPU
-        if: always()
-        continue-on-error: true
-        timeout-minutes: 2
-        run: |
-          rm -f trace.txt
-          ./test_host metal mac/metal.macho > metal.log 2>&1 && echo "metal: PASS" || { echo "metal: FAILED"; sleep 6; python3 tools/crash_report.py || true; }
-          grep -E 'metal: |frames|FAULT|is cache|from cache|ended with' trace.txt metal.log | sort -u | head -60
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: metal
-          path: trace.txt
-          if-no-files-found: ignore
       - name: Compile
         run: |
           mkdir -p Payload/Brew.app
@@ -107,3 +51,84 @@ jobs:
         with:
           name: Brew-ipa
           path: Brew.ipa
+
+  loader:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the guests
+        run: |
+          bash build_test_host.sh parent child notify
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -O1 -Wall \
+            -Wl,-e,_start guest.c -o guest.macho
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall hello.c -o hello.macho
+          xcrun -sdk macosx clang -arch arm64 -O1 -Wall -framework CoreGraphics gfx.c -o gfx_mac.macho
+          # The Mac test needs a Mac build: framework paths differ.
+          xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation app.m -o app_mac.macho
+      - name: Test the loader on this Mac
+        timeout-minutes: 3
+        run: |
+          cp /usr/sbin/notifyd mac/notifyd
+          xcrun -sdk macosx clang -arch arm64 -O1 -Wall shared.c shared_test.c -o shared_test && ./shared_test
+          ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho || { echo "--- dyld"; tail -700 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
+
+  launchd:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash build_test_host.sh 
+      - name: Try this Mac's launchd
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          cp /sbin/launchd mac/launchd
+          # Timing bugs do not show every time: two short runs, then the logged one.
+          for run in 1 2; do
+            rm -rf mac/data
+            ./test_host launchd mac/launchd > launchd.log 2>&1 && echo "launchd run $run: ok" || {
+              echo "launchd run $run: FAILED"; tail -150 launchd.log; }
+          done
+          rm -rf mac/data
+          ./test_host launchd mac/launchd || { echo "--- trace"; tail -500 trace.txt; sleep 8; python3 tools/crash_report.py; exit 1; }
+
+  through:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash build_test_host.sh notify
+      - name: Notify through this Mac's launchd
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          cp /sbin/launchd /usr/sbin/notifyd mac/
+          ./test_host launchd mac/launchd mac/notify.macho > through.log 2>&1 && echo "through launchd: PASS" || echo "through launchd: FAILED"
+          sleep 6; python3 tools/crash_report.py || true
+          cp trace.txt through.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: through-launchd
+          path: through.txt
+          if-no-files-found: ignore
+
+  metal:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash build_test_host.sh metal
+      - name: Draw with this Mac's GPU
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          rm -f trace.txt
+          ./test_host metal mac/metal.macho > metal.log 2>&1 && echo "metal: PASS" || { echo "metal: FAILED"; sleep 6; python3 tools/crash_report.py || true; }
+          grep -E 'metal: |frames|FAULT|is cache|from cache|ended with' trace.txt metal.log | sort -u | head -60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metal
+          path: trace.txt
+          if-no-files-found: ignore

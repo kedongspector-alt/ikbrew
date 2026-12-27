@@ -1712,27 +1712,112 @@ static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
     ik_log("  process %d says to 0x%x, id 0x%x:%s\n", P->number, to, id, text);
 }
 
-// Services that a program waits for without need, and that Brew does not run. Their
-// stand-ins would keep it waiting forever, so launchd is asked for a name it does
-// not know instead, and says so itself. Returns where in the request the name ends.
-static uint64_t unserved_name(uint64_t at, size_t size) {
-    static const char *const names[] = {
-        "com.apple.online-auth-agent.xpc", // approves apps of companies that manage the phone
-        "com.apple.commcenter.coretelephony.xpc", // the modem's service: lsd asks it about the phone
+// The names that programs find services by, from iOS's own descriptions, and whether
+// the program behind each is in Brew's folder. Filled in before launchd starts.
+static void copy_text(CFTypeRef value, char *to, size_t room);
+typedef struct { char *name; bool runs; } offered;
+static offered *g_offered;
+static size_t g_offered_count;
+
+static int by_name(const void *a, const void *b) {
+    const offered *one = a, *other = b;
+    int order = strcmp(one->name, other->name);
+    return order ? order : other->runs - one->runs; // one that runs comes first
+}
+
+static void list_offered(void) {
+    DIR *folder = opendir("/System/Library/LaunchDaemons");
+    const char *slash = strrchr(g_main_path, '/');
+    size_t stem = slash ? (size_t)(slash + 1 - g_main_path) : 0, room = 0, count = 0;
+    static uint8_t bytes[1u << 16];
+    for (struct dirent *entry; folder && (entry = readdir(folder));) {
+        char path[1100], program[256] = "";
+        snprintf(path, sizeof path, "/System/Library/LaunchDaemons/%s", entry->d_name);
+        int fd = strstr(entry->d_name, ".plist") ? open(path, O_RDONLY) : -1;
+        ssize_t n = fd < 0 ? -1 : read(fd, bytes, sizeof bytes);
+        if (fd >= 0) close(fd);
+        if (n <= 0 || n == (ssize_t)sizeof bytes) continue;
+        CFDataRef data = CFDataCreate(NULL, bytes, n);
+        CFPropertyListRef plist = data ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
+        CFDictionaryRef names = NULL;
+        if (plist && CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
+            CFArrayRef list = CFDictionaryGetValue(plist, CFSTR("ProgramArguments"));
+            copy_text(CFDictionaryGetValue(plist, CFSTR("Program")), program, sizeof program);
+            if (!program[0] && list && CFGetTypeID(list) == CFArrayGetTypeID() && CFArrayGetCount(list))
+                copy_text(CFArrayGetValueAtIndex(list, 0), program, sizeof program);
+            names = CFDictionaryGetValue(plist, CFSTR("MachServices"));
+            if (names && CFGetTypeID(names) != CFDictionaryGetTypeID()) names = NULL;
+        }
+        CFIndex more = names ? CFDictionaryGetCount(names) : 0;
+        const void **keys = more ? calloc((size_t)more, sizeof *keys) : NULL;
+        if (count + (size_t)more > room) {
+            offered *larger = realloc(g_offered, (room = 2 * (count + (size_t)more)) * sizeof *larger);
+            if (!larger) { free(keys); keys = NULL; room = count; } else g_offered = larger;
+        }
+        if (keys && program[0] == '/') {
+            snprintf(path, sizeof path, "%.*s%s", (int)stem, g_main_path, strrchr(program, '/') + 1);
+            bool runs = access(path, R_OK) == 0;
+            CFDictionaryGetKeysAndValues(names, keys, NULL);
+            for (CFIndex i = 0; i < more; i++) {
+                char name[256];
+                copy_text(keys[i], name, sizeof name);
+                char *copy = name[0] ? strdup(name) : NULL;
+                if (copy) g_offered[count++] = (offered){ copy, runs };
+            }
+        }
+        free(keys);
+        if (plist) CFRelease(plist);
+        if (data) CFRelease(data);
+    }
+    if (folder) closedir(folder);
+    if (count) qsort(g_offered, count, sizeof *g_offered, by_name);
+    size_t kept = 0, run = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (kept && strcmp(g_offered[kept - 1].name, g_offered[i].name) == 0) { free(g_offered[i].name); continue; }
+        run += g_offered[i].runs;
+        g_offered[kept++] = g_offered[i];
+    }
+    g_offered_count = kept;
+    ik_log("services: iOS lists %zu names, programs in Brew's folder offer %zu of them\n", kept, run);
+}
+
+// Whether a program that looks for `name` would wait forever for an answer: the
+// service is one of iOS's, and Brew has only a stand-in for it.
+static bool is_unserved(const char *name) {
+    // Looked for by programs that carry on while there is no answer.
+    static const char *const quiet[] = {
+        "com.apple.FSEvents", "com.apple.distributed_notifications@1v3", "com.apple.nehelper",
+        "com.apple.networkd_privileged", "com.apple.mobile.keybagd.UserManager.xpc",
+        "com.apple.logd", "com.apple.logd.events", "com.apple.diagnosticd",
     };
+    for (size_t i = 0; i < sizeof quiet / sizeof quiet[0]; i++) if (strcmp(name, quiet[i]) == 0) return false;
+    const offered key = { (char *)name, true };
+    for (size_t low = 0, high = g_offered_count; low < high;) {
+        size_t middle = (low + high) / 2;
+        int order = strcmp(key.name, g_offered[middle].name);
+        if (!order) return !g_offered[middle].runs;
+        if (order < 0) high = middle; else low = middle + 1;
+    }
+    return false;
+}
+
+// A stand-in never answers. So for a service that Brew does not run, launchd is asked
+// for a name it does not know instead, and says so itself. Returns where in the
+// request the name ends.
+static uint64_t unserved_name(uint64_t at, size_t size) {
     static const uint8_t key[8] = { 'n', 'a', 'm', 'e', 0, 0, 0, 0 };
     uint8_t bytes[512];
     if (size > sizeof bytes || !copy_in(bytes, at, size)) return 0;
     for (size_t i = 0; i + 16 < size; i += 4) {
         if (memcmp(bytes + i, key, sizeof key) != 0) continue;
-        const char *name = (const char *)bytes + i + 16;
-        size_t length = strnlen(name, size - i - 16);
-        for (size_t n = 0; n < sizeof names / sizeof names[0]; n++)
-            if (length == strlen(names[n]) && memcmp(name, names[n], length) == 0) {
-                ik_log("  %s is not offered here\n", names[n]);
-                return at + i + 16 + length - 1;
-            }
-        return 0;
+        const char *found = (const char *)bytes + i + 16;
+        size_t length = strnlen(found, size - i - 16);
+        char name[256];
+        if (!length || length >= sizeof name || length == size - i - 16) return 0;
+        memcpy(name, found, length + 1);
+        if (!is_unserved(name)) return 0;
+        ik_log("  %s is not offered here\n", name);
+        return at + i + 16 + length - 1;
     }
     return 0;
 }
@@ -3679,6 +3764,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     mkdir(host_path("/data"), 0700);
     if (service.first_process) {
         write_users();
+        list_offered();
         mkdir(host_path("/data/programs"), 0700);
         static const char *const folders[] = { "/private", "/private/var", "/private/var/tmp", "/private/var/run",
                                                "/private/var/db", "/private/var/db/launchd.db",
