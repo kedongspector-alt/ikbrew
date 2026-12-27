@@ -4,8 +4,6 @@
 #include "helper.h"
 #include "ikernel.h"
 
-#include <dlfcn.h>
-
 @interface NSExtension : NSObject // private, looked up at run time
 + (instancetype)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
 - (void)beginExtensionRequestWithInputItems:(NSArray *)items completion:(void (^)(NSUUID *request))completion;
@@ -24,9 +22,9 @@
     NSMutableString *_text;
     NSMutableArray *_extensions;
     NSXPCListener *_listener;
-    NSUInteger _shown[3]; // how much of each helper's file has been taken over
-    BOOL _over[3];
-    int _pids[3], _seconds;
+    NSUInteger _shown[HELPER_COUNT + 1]; // how much of each helper's file has been taken over
+    BOOL _second, _over[HELPER_COUNT + 1];
+    int _pids[HELPER_COUNT + 1], _seconds;
 }
 
 - (void)say:(NSString *)text { // main thread only
@@ -57,7 +55,7 @@
     _listener = [NSXPCListener anonymousListener];
     _listener.delegate = self;
     [_listener resume];
-    for (int number = 1; number <= 2; number++) [self startHelper:number named:name];
+    for (int number = 1; number <= HELPER_COUNT; number++) [self startHelper:number named:name];
     [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
 }
 
@@ -77,6 +75,7 @@
             [self takeOver:number];
             [self say:[NSString stringWithFormat:@"helper %d: %@", number, why]];
             self->_over[number] = YES;
+            if (number == 1) [self secondTurn];
         });
     };
     [extension setRequestCompletionBlock:^(NSUUID *request, NSArray *items) {
@@ -93,15 +92,15 @@
     }];
     [extension setRequestInterruptionBlock:^(NSUUID *request) { over(@"was ended by iOS or crashed"); }];
 
-    NSMutableDictionary *info = [@{ HELPER_NUMBER: @(number), HELPER_FOLDER: _folder, HELPER_WAITS: @(number == 1) } mutableCopy];
-    char *(*issue)(const char *, const char *, uint32_t) =
-        (char *(*)(const char *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "sandbox_extension_issue_file");
-    char *pass = issue ? issue("com.apple.app-sandbox.read-write", _folder.fileSystemRepresentation, 0) : NULL;
-    if (pass) { info[HELPER_PASS] = @(pass); free(pass); }
-    else [self say:@"iOS gives no pass to Brew's folder"];
-    // Only the second one gets a line back to Brew: should iOS refuse to send
-    // that along, the first still runs.
-    if (number == 2) info[HELPER_ENDPOINT] = _listener.endpoint;
+    NSMutableDictionary *info = [@{ HELPER_NUMBER: @(number), HELPER_WAITS: @(number <= 2) } mutableCopy];
+    // This kind of bookmark carries the right to open the folder with it.
+    NSError *trouble = nil;
+    NSData *folder = [[NSURL fileURLWithPath:_folder isDirectory:YES]
+        bookmarkDataWithOptions:(NSURLBookmarkCreationOptions)(1u << 11) includingResourceValuesForKeys:nil relativeToURL:nil error:&trouble];
+    if (folder) info[HELPER_FOLDER] = folder;
+    else [self say:[NSString stringWithFormat:@"no bookmark of Brew's folder: %@", trouble]];
+    // Only the last one gets a line back to Brew: should that end it, the others still run.
+    if (number == HELPER_COUNT) info[HELPER_ENDPOINT] = _listener.endpoint;
     NSExtensionItem *item = [NSExtensionItem new];
     item.userInfo = info;
     @try {
@@ -112,7 +111,7 @@
                 [self say:[NSString stringWithFormat:@"helper %d: %@", number,
                            request ? [NSString stringWithFormat:@"iOS started process %d", pid] : @"iOS did not start it"]];
                 if (!request) self->_over[number] = YES;
-                else if (number == 1 && pid > 0) [self askForJIT:pid];
+                else if (number == 1 && pid > 0) [self askForJIT:number];
             });
         }];
     } @catch (NSException *problem) {
@@ -122,19 +121,26 @@
 }
 
 // JIT is given to one process at a time. StikDebug takes the process number in a link.
-- (void)askForJIT:(int)pid {
+- (void)askForJIT:(int)number {
     NSURL *link = [NSURL URLWithString:[NSString stringWithFormat:@"stikjit://enable-jit?bundle-id=%@&pid=%d",
-                                        NSBundle.mainBundle.bundleIdentifier, pid]];
+                                        NSBundle.mainBundle.bundleIdentifier, _pids[number]]];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         __block UIBackgroundTaskIdentifier task = [UIApplication.sharedApplication beginBackgroundTaskWithExpirationHandler:^{
             [UIApplication.sharedApplication endBackgroundTask:task];
             task = UIBackgroundTaskInvalid;
         }];
         [UIApplication.sharedApplication openURL:link options:@{} completionHandler:^(BOOL opened) {
-            [self say:opened ? @"StikDebug was asked for JIT for helper 1. Come back to Brew when it is done."
-                             : @"StikDebug did not open; helper 1 stays without JIT"];
+            [self say:[NSString stringWithFormat:opened ? @"StikDebug was asked for JIT for helper %d. Come back to Brew when it is done."
+                                                        : @"StikDebug did not open; helper %d stays without JIT", number]];
         }];
     });
+}
+
+// Helper 2 gets JIT once helper 1 is through with its program.
+- (void)secondTurn {
+    if (_second || _pids[2] <= 0 || _over[2]) return;
+    _second = YES;
+    [self askForJIT:2];
 }
 
 - (NSString *)fileOf:(int)number {
@@ -148,20 +154,26 @@
                                             encoding:NSUTF8StringEncoding];
     if (!fresh) return; // in the middle of a letter
     _shown[number] = all.length;
-    for (NSString *line in [fresh componentsSeparatedByString:@"\n"]) if (line.length) [self say:line];
+    for (NSString *line in [fresh componentsSeparatedByString:@"\n"]) {
+        if (line.length) [self say:line];
+        if (number == 1 && [line hasPrefix:@"helper 1: done"]) [self secondTurn];
+    }
 }
 
 - (void)tick:(NSTimer *)timer {
-    for (int number = 1; number <= 2; number++) [self takeOver:number];
-    if (!(_over[1] && _over[2]) && ++_seconds < 150) return;
+    for (int number = 1; number <= HELPER_COUNT; number++) [self takeOver:number];
+    BOOL all = YES;
+    for (int number = 1; number <= HELPER_COUNT; number++) all &= _over[number];
+    if (!all && ++_seconds < 260) return;
     [timer invalidate];
-    if (_seconds >= 150) [self say:@"no more waiting"];
+    if (_seconds >= 260) [self say:@"no more waiting"];
     [self finish];
 }
 
 - (void)finish {
-    if (_pids[1] > 0 && _pids[2] > 0)
-        [self say:_pids[1] == _pids[2] ? @"both requests went to ONE process" : @"two helpers, two processes"];
+    NSMutableSet *different = [NSMutableSet new];
+    for (int number = 1; number <= HELPER_COUNT; number++) if (_pids[number] > 0) [different addObject:@(_pids[number])];
+    [self say:[NSString stringWithFormat:@"%lu helper processes at once", (unsigned long)different.count]];
     [self say:@"helper test over"];
     [_listener invalidate];
     _update([_text copy], YES);

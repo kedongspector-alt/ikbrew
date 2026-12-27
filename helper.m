@@ -5,15 +5,28 @@
 #include "helper.h"
 #include "ikernel.h"
 
-#include <dlfcn.h>
-#include <errno.h>
 #include <mach/mach.h>
+#import <objc/runtime.h>
 #include <os/proc.h>
 #include <string.h>
 #include <unistd.h>
 
 extern const uint8_t hello_blob[], hello_blob_end[];
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+
+// iOS takes only a few kinds of objects out of a request; anything else ends the
+// helper. Brew sends one more on purpose: the endpoint it can be called on.
+static BOOL (*g_validate)(id, SEL, Class, NSString *, BOOL);
+static BOOL validate(id self, SEL name, Class kind, NSString *key, BOOL invocations) {
+    if (kind == NSXPCListenerEndpoint.class) return YES;
+    return g_validate(self, name, kind, key, invocations);
+}
+
+__attribute__((constructor)) static void allow_endpoints(void) {
+    Method check = class_getInstanceMethod(NSClassFromString(@"NSXPCDecoder"),
+                                           NSSelectorFromString(@"_validateAllowedClass:forKey:allowingInvocations:"));
+    if (check) g_validate = (BOOL (*)(id, SEL, Class, NSString *, BOOL))method_setImplementation(check, (IMP)validate);
+}
 
 @interface BrewHelper : NSObject <NSExtensionRequestHandling>
 @end
@@ -50,21 +63,23 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 }
 
 - (void)examine:(NSDictionary *)info {
-    // Brew hands over a pass to its folder; without it a helper sees only its own.
-    NSString *folder = info[HELPER_FOLDER], *pass = info[HELPER_PASS];
+    // Brew hands over a bookmark of its folder; without it a helper sees only its own.
     int number = [info[HELPER_NUMBER] intValue];
-    int64_t (*consume)(const char *) = (int64_t (*)(const char *))dlsym(RTLD_DEFAULT, "sandbox_extension_consume");
-    int64_t taken = consume && pass ? consume(pass.UTF8String) : -1;
-    int error = errno;
+    NSError *problem = nil;
+    BOOL stale = NO;
+    NSURL *place = info[HELPER_FOLDER] ? [NSURL URLByResolvingBookmarkData:info[HELPER_FOLDER] options:0 relativeToURL:nil
+                                                       bookmarkDataIsStale:&stale error:&problem] : nil;
+    BOOL opened = [place startAccessingSecurityScopedResource];
+    NSString *folder = place.path;
     NSString *file = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"helper-%d.txt", number]];
     if (file && [NSData.data writeToFile:file atomically:NO]) _file = file;
 
     [self say:@"helper %d: started as process %d", number, getpid()];
     [self say:@"  can write in Brew's folder: %@", _file ? @"yes"
-        : [NSString stringWithFormat:@"no (pass %lld, %s)", taken, strerror(error)]];
+        : [NSString stringWithFormat:@"no (folder %@, opened %d, %@)", folder ?: @"unknown", opened, problem ?: @"no error"]];
     NSArray *names = folder ? [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:nil] : nil;
     int readable = 0;
-    for (NSString *name in @[@"launchd", @"notifyd", @"cfprefsd", @"configd", @"runningboardd", @"lsd", @"containermanagerd", @"usermanagerd"])
+    for (NSString *name in @[@"launchd", @"notifyd", @"cfprefsd", @"configd", @"runningboardd", @"lsd", @"containermanagerd", @"usermanagerd", @"containermanagerd_system"])
         if ([names containsObject:name] && access([folder stringByAppendingPathComponent:name].fileSystemRepresentation, R_OK) == 0) readable++;
     [self say:@"  Apple programs it can read there: %d", readable];
 
@@ -107,13 +122,13 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
     if ([info[HELPER_WAITS] boolValue]) {
         // Half seconds in which it really runs: it may be paused with Brew.
         int waited = 0;
-        while (!ik_jit_ready() && waited < 180) { usleep(500000); waited++; }
+        while (!ik_jit_ready() && waited < 400) { usleep(500000); waited++; }
         [self say:@"  JIT after %d s: %@", waited / 2, ik_jit_ready() ? @"READY" : @"still off"];
         if (ik_jit_ready()) {
             sleep(2); // let StikDebug let go
             [self runProgram];
         }
-    } else sleep(20); // stay, so both helpers are there at once
+    } else sleep(20); // stay, so all helpers are there at once
     [self say:@"helper %d: done", number];
 }
 
