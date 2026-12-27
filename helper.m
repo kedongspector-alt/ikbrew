@@ -33,7 +33,8 @@ __attribute__((constructor)) static void allow_endpoints(void) {
 
 @implementation BrewHelper {
     NSMutableString *_report;
-    NSString *_file; // in Brew's folder, nil if that is out of reach
+    NSXPCConnection *_line; // to Brew
+    int _number;
 }
 
 - (void)say:(NSString *)format, ... NS_FORMAT_FUNCTION(1, 2) {
@@ -42,10 +43,8 @@ __attribute__((constructor)) static void allow_endpoints(void) {
     NSString *line = [[[NSString alloc] initWithFormat:format arguments:list] stringByAppendingString:@"\n"];
     va_end(list);
     [_report appendString:line];
-    FILE *out = _file ? fopen(_file.fileSystemRepresentation, "a") : NULL;
-    if (!out) return;
-    fputs(line.UTF8String, out);
-    fclose(out);
+    line = [line stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    [[_line remoteObjectProxyWithErrorHandler:^(NSError *problem) { (void)problem; }] say:line from:_number];
 }
 
 - (void)beginRequestWithExtensionContext:(NSExtensionContext *)context {
@@ -62,26 +61,61 @@ __attribute__((constructor)) static void allow_endpoints(void) {
     });
 }
 
-- (void)examine:(NSDictionary *)info {
-    // Brew hands over a bookmark of its folder; without it a helper sees only its own.
-    int number = [info[HELPER_NUMBER] intValue];
-    NSError *problem = nil;
-    BOOL stale = NO;
-    NSURL *place = info[HELPER_FOLDER] ? [NSURL URLByResolvingBookmarkData:info[HELPER_FOLDER] options:0 relativeToURL:nil
-                                                       bookmarkDataIsStale:&stale error:&problem] : nil;
-    BOOL opened = [place startAccessingSecurityScopedResource];
-    NSString *folder = place.path;
-    NSString *file = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"helper-%d.txt", number]];
-    if (file && [NSData.data writeToFile:file atomically:NO]) _file = file;
+// Calls Brew and waits for its answer, nil if none comes.
+- (id)ask:(void (^)(id<BrewLink> brew, void (^reply)(id answer)))question {
+    dispatch_semaphore_t answered = dispatch_semaphore_create(0);
+    __block id got = nil;
+    void (^reply)(id) = ^(id answer) {
+        got = answer;
+        dispatch_semaphore_signal(answered);
+    };
+    question([_line remoteObjectProxyWithErrorHandler:^(NSError *problem) { (void)problem; reply(nil); }], reply);
+    return dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) ? nil : got;
+}
 
-    [self say:@"helper %d: started as process %d", number, getpid()];
-    [self say:@"  can write in Brew's folder: %@", _file ? @"yes"
-        : [NSString stringWithFormat:@"no (folder %@, opened %d, %@)", folder ?: @"unknown", opened, problem ?: @"no error"]];
-    NSArray *names = folder ? [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:nil] : nil;
-    int readable = 0;
-    for (NSString *name in @[@"launchd", @"notifyd", @"cfprefsd", @"configd", @"runningboardd", @"lsd", @"containermanagerd", @"usermanagerd", @"containermanagerd_system"])
-        if ([names containsObject:name] && access([folder stringByAppendingPathComponent:name].fileSystemRepresentation, R_OK) == 0) readable++;
-    [self say:@"  Apple programs it can read there: %d", readable];
+// Hands Brew a port, gets a Mach message on it with a port of Brew's, answers there.
+- (void)tryPorts:(NSXPCListenerEndpoint *)place {
+    xpc_endpoint_t plain = [place respondsToSelector:@selector(_endpoint)] ? [place _endpoint] : nil;
+    mach_port_t mine = MACH_PORT_NULL;
+    if (!plain || mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &mine) != KERN_SUCCESS ||
+        mach_port_insert_right(mach_task_self(), mine, mine, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) {
+        [self say:@"  Mach ports: no way to send one"];
+        return;
+    }
+    xpc_connection_t way = xpc_connection_create_from_endpoint(plain);
+    xpc_connection_set_event_handler(way, ^(xpc_object_t event) { (void)event; });
+    xpc_connection_resume(way);
+    xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
+    brew_put_port(message, mine);
+    xpc_connection_send_message(way, message);
+    brew_note_received note;
+    int from = 0;
+    kern_return_t result = brew_receive(mine, &note, &from);
+    if (result) [self say:@"  Mach message from Brew: none (0x%x)", result];
+    else {
+        kern_return_t sent = brew_send(note.note.back.name, MACH_PORT_NULL, note.note.word + 1);
+        [self say:@"  Mach message from Brew: %u, from process %d; answered: %s", note.note.word, from, sent ? "FAILED" : "yes"];
+    }
+    xpc_connection_cancel(way);
+}
+
+- (void)examine:(NSDictionary *)info {
+    _number = [info[HELPER_NUMBER] intValue];
+    if (info[HELPER_ENDPOINT]) {
+        _line = [[NSXPCConnection alloc] initWithListenerEndpoint:info[HELPER_ENDPOINT]];
+        _line.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(BrewLink)];
+        [_line resume];
+    }
+    [self say:@"helper %d: started as process %d", _number, getpid()];
+    NSString *words = [self ask:^(id<BrewLink> brew, void (^reply)(id)) { [brew hello:getpid() reply:reply]; }];
+    [self say:@"  a call to Brew: %@", words ?: @"no answer"];
+
+    // Files come from Brew already open.
+    NSFileHandle *file = [self ask:^(id<BrewLink> brew, void (^reply)(id)) { [brew open:@"launchd" reply:reply]; }];
+    uint32_t start = 0;
+    ssize_t n = file ? pread(file.fileDescriptor, &start, sizeof start, 0) : -1;
+    [self say:@"  Brew's launchd file, opened for it: %@", n == 4 ? (start == 0xFEEDFACF ? @"readable" : @"readable, but odd") : @"no"];
+    if (info[HELPER_PORTS]) [self tryPorts:info[HELPER_PORTS]];
 
     // What it was signed with, out of its own signature.
     static char blob[1 << 16];
@@ -98,26 +132,6 @@ __attribute__((constructor)) static void allow_endpoints(void) {
     task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&memory, &count);
     [self say:@"  memory: uses %llu MB, may use %zu MB more", memory.phys_footprint >> 20, os_proc_available_memory() >> 20];
 
-    NSXPCListenerEndpoint *back = info[HELPER_ENDPOINT];
-    if (back) {
-        NSXPCConnection *line = [[NSXPCConnection alloc] initWithListenerEndpoint:back];
-        line.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(BrewLink)];
-        [line resume];
-        dispatch_semaphore_t answered = dispatch_semaphore_create(0);
-        __block NSString *said = nil;
-        id<BrewLink> brew = [line remoteObjectProxyWithErrorHandler:^(NSError *problem) {
-            said = problem.localizedDescription;
-            dispatch_semaphore_signal(answered);
-        }];
-        [brew hello:getpid() reply:^(NSString *words) {
-            said = words;
-            dispatch_semaphore_signal(answered);
-        }];
-        bool late = dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0;
-        [self say:@"  a call to Brew: %@", late ? @"no answer" : said];
-        [line invalidate];
-    }
-
     [self say:@"  JIT at the start: %@", ik_jit_ready() ? @"ready" : @"off"];
     if ([info[HELPER_WAITS] boolValue]) {
         // Half seconds in which it really runs: it may be paused with Brew.
@@ -128,8 +142,9 @@ __attribute__((constructor)) static void allow_endpoints(void) {
             sleep(2); // let StikDebug let go
             [self runProgram];
         }
-    } else sleep(20); // stay, so all helpers are there at once
-    [self say:@"helper %d: done", number];
+    } else sleep(60); // stay, so all helpers are there at once
+    [self say:@"helper %d: done", _number];
+    [self ask:^(id<BrewLink> brew, void (^reply)(id)) { [brew hello:0 reply:reply]; }]; // all said has arrived
 }
 
 // The decisive one: a small program under iOS's own dyld, inside this process.

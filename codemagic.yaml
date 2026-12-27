@@ -79,14 +79,14 @@ workflows:
           mkdir -p Payload/Brew.app
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
             -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreFoundation \
-            main.m helper_host.m ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
+            main.m helper_host.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
           cp Info.plist Payload/Brew.app/
           # The helper: a second process of Brew, as an app extension.
           HELPER=Payload/Brew.app/PlugIns/BrewHelper.appex
           mkdir -p $HELPER
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
             -fobjc-arc -O1 -Wall -fapplication-extension -e _NSExtensionMain -framework Foundation -framework CoreFoundation \
-            helper.m ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S guest_blob.S -o $HELPER/BrewHelper
+            helper.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c trampoline.S guest_blob.S -o $HELPER/BrewHelper
           cp helper-Info.plist $HELPER/Info.plist
           plutil -lint $HELPER/Info.plist Payload/Brew.app/Info.plist
           codesign -f -s - --entitlements Brew.entitlements $HELPER

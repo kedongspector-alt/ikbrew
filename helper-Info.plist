@@ -11,6 +11,14 @@
     <key>CFBundleVersion</key><string>1</string>
     <key>MinimumOSVersion</key><string>16.0</string>
     <key>UIDeviceFamily</key><array><integer>1</integer></array>
+    <!-- launchd starts one process for all requests unless told that several may run,
+         which it allows for services of the kind "Application" only. -->
+    <key>XPCService</key>
+    <dict>
+        <key>ServiceType</key><string>Application</string>
+        <key>_MultipleInstances</key><true/>
+        <key>_ProcessType</key><string>App</string>
+    </dict>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionPointIdentifier</key><string>com.apple.ar.viewer</string>

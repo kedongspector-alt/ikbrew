@@ -22,7 +22,8 @@
     NSMutableString *_text;
     NSMutableArray *_extensions;
     NSXPCListener *_listener;
-    NSUInteger _shown[HELPER_COUNT + 1]; // how much of each helper's file has been taken over
+    xpc_connection_t _ports; // where the helpers hand in Mach ports
+    BOOL _heard[HELPER_COUNT + 1];
     BOOL _second, _over[HELPER_COUNT + 1];
     int _pids[HELPER_COUNT + 1], _seconds;
 }
@@ -55,12 +56,12 @@
     _listener = [NSXPCListener anonymousListener];
     _listener.delegate = self;
     [_listener resume];
+    [self takePorts];
     for (int number = 1; number <= HELPER_COUNT; number++) [self startHelper:number named:name];
     [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
 }
 
 - (void)startHelper:(int)number named:(NSString *)name {
-    [NSFileManager.defaultManager removeItemAtPath:[self fileOf:number] error:nil];
     Class kind = NSClassFromString(@"NSExtension");
     NSError *problem = nil;
     NSExtension *extension = [kind extensionWithIdentifier:name error:&problem];
@@ -72,7 +73,6 @@
     [_extensions addObject:extension];
     void (^over)(NSString *) = ^(NSString *why) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self takeOver:number];
             [self say:[NSString stringWithFormat:@"helper %d: %@", number, why]];
             self->_over[number] = YES;
             if (number == 1) [self secondTurn];
@@ -81,9 +81,8 @@
     [extension setRequestCompletionBlock:^(NSUUID *request, NSArray *items) {
         NSExtensionItem *item = items.firstObject;
         NSString *report = [item isKindOfClass:NSExtensionItem.class] ? item.userInfo[HELPER_REPORT] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{ // its file is enough, if it could write one
-            if (report && !self->_shown[number] && ![NSFileManager.defaultManager fileExistsAtPath:[self fileOf:number]])
-                [self say:report];
+        dispatch_async(dispatch_get_main_queue(), ^{ // only if the line to Brew did not work
+            if (report && !self->_heard[number]) [self say:report];
         });
         over(@"answered and ended");
     }];
@@ -93,14 +92,12 @@
     [extension setRequestInterruptionBlock:^(NSUUID *request) { over(@"was ended by iOS or crashed"); }];
 
     NSMutableDictionary *info = [@{ HELPER_NUMBER: @(number), HELPER_WAITS: @(number <= 2) } mutableCopy];
-    // This kind of bookmark carries the right to open the folder with it.
-    NSError *trouble = nil;
-    NSData *folder = [[NSURL fileURLWithPath:_folder isDirectory:YES]
-        bookmarkDataWithOptions:(NSURLBookmarkCreationOptions)(1u << 11) includingResourceValuesForKeys:nil relativeToURL:nil error:&trouble];
-    if (folder) info[HELPER_FOLDER] = folder;
-    else [self say:[NSString stringWithFormat:@"no bookmark of Brew's folder: %@", trouble]];
-    // Only the last one gets a line back to Brew: should that end it, the others still run.
-    if (number == HELPER_COUNT) info[HELPER_ENDPOINT] = _listener.endpoint;
+    info[HELPER_ENDPOINT] = _listener.endpoint;
+    NSXPCListenerEndpoint *ports = [NSXPCListenerEndpoint new];
+    if ([ports respondsToSelector:@selector(_setEndpoint:)]) {
+        [ports _setEndpoint:xpc_endpoint_create(_ports)];
+        info[HELPER_PORTS] = ports;
+    }
     NSExtensionItem *item = [NSExtensionItem new];
     item.userInfo = info;
     @try {
@@ -143,25 +140,36 @@
     [self askForJIT:2];
 }
 
-- (NSString *)fileOf:(int)number {
-    return [_folder stringByAppendingPathComponent:[NSString stringWithFormat:@"helper-%d.txt", number]];
-}
-
-- (void)takeOver:(int)number {
-    NSData *all = [NSData dataWithContentsOfFile:[self fileOf:number]];
-    if (all.length <= _shown[number]) return;
-    NSString *fresh = [[NSString alloc] initWithData:[all subdataWithRange:NSMakeRange(_shown[number], all.length - _shown[number])]
-                                            encoding:NSUTF8StringEncoding];
-    if (!fresh) return; // in the middle of a letter
-    _shown[number] = all.length;
-    for (NSString *line in [fresh componentsSeparatedByString:@"\n"]) {
-        if (line.length) [self say:line];
-        if (number == 1 && [line hasPrefix:@"helper 1: done"]) [self secondTurn];
-    }
+// A helper sends the right to a port of its own. Brew answers with a Mach message
+// that carries one of Brew's, and waits for the helper's reply there.
+- (void)takePorts {
+    _ports = xpc_connection_create(NULL, dispatch_get_main_queue());
+    xpc_connection_set_event_handler(_ports, ^(xpc_object_t peer) {
+        if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
+        xpc_connection_set_event_handler((xpc_connection_t)peer, ^(xpc_object_t message) {
+            if (xpc_get_type(message) != XPC_TYPE_DICTIONARY) return;
+            mach_port_t theirs = brew_take_port(message), mine = MACH_PORT_NULL;
+            if (!theirs || mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &mine)) {
+                [self say:@"Brew: got no port from the helper"];
+                return;
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                kern_return_t sent = brew_send(theirs, mine, 1000);
+                brew_note_received note;
+                int from = 0;
+                kern_return_t got = sent ? sent : brew_receive(mine, &note, &from);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self say:got ? [NSString stringWithFormat:@"Brew: Mach messages with a helper FAILED (0x%x)", got]
+                                  : [NSString stringWithFormat:@"Brew: Mach message back from process %d: %u", from, note.note.word]];
+                });
+            });
+        });
+        xpc_connection_resume((xpc_connection_t)peer);
+    });
+    xpc_connection_resume(_ports);
 }
 
 - (void)tick:(NSTimer *)timer {
-    for (int number = 1; number <= HELPER_COUNT; number++) [self takeOver:number];
     BOOL all = YES;
     for (int number = 1; number <= HELPER_COUNT; number++) all &= _over[number];
     if (!all && ++_seconds < 260) return;
@@ -184,6 +192,19 @@
     line.exportedObject = self;
     [line resume];
     return YES;
+}
+
+- (void)say:(NSString *)line from:(int)number {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (number >= 1 && number <= HELPER_COUNT) self->_heard[number] = YES;
+        [self say:line];
+        if (number == 1 && [line hasPrefix:@"helper 1: done"]) [self secondTurn];
+    });
+}
+
+- (void)open:(NSString *)name reply:(void (^)(NSFileHandle *))reply {
+    // Names only, no way out of the folder.
+    reply([name containsString:@"/"] ? nil : [NSFileHandle fileHandleForReadingAtPath:[_folder stringByAppendingPathComponent:name]]);
 }
 
 - (void)hello:(int)pid reply:(void (^)(NSString *))reply {
