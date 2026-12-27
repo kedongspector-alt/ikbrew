@@ -93,3 +93,30 @@ workflows:
       - test.log
       - metal-trace.txt
       - metal.log
+
+  # Takes a few of iOS's own programs out of the 26.2 firmware for the owner's
+  # phone. Start it by hand. The result is an artifact of the private Codemagic
+  # account; it must never be committed or uploaded from GitHub.
+  apple-programs:
+    name: apple-programs
+    instance_type: mac_mini_m2
+    max_build_duration: 15
+    environment:
+      xcode: 26.2
+    scripts:
+      - name: Install ipsw
+        script: brew install blacktop/tap/ipsw
+      - name: Extract
+        script: |
+          #!/bin/bash
+          set -e
+          OUT=$(mktemp -d)
+          URL=$(ipsw download ipsw --device iPhone13,4 --version 26.2 --urls | grep -m1 '^https://.*\.ipsw')
+          ipsw extract --files --remote "$URL" --output "$OUT" \
+            --pattern '^/?(usr/libexec/(logd|configd|lsd|runningboardd|containermanagerd|backboardd|installd|usermanagerd)|usr/sbin/distnoted|System/Library/CoreServices/SpringBoard\.app/SpringBoard)$'
+          mkdir -p programs
+          find "$OUT" -type f -exec cp {} programs/ \;
+          ls -l programs
+          zip -rj apple-programs.zip programs
+    artifacts:
+      - apple-programs.zip
