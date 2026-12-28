@@ -71,6 +71,15 @@ static void answer(xpc_connection_t helper, xpc_object_t message) {
             close(file);
         } else xpc_dictionary_set_int64(reply, "error", -file);
         xpc_connection_send_message(helper, reply);
+    } else if (strcmp(op, "file") == 0) {
+        xpc_object_t reply = xpc_dictionary_create_reply(message);
+        static ik_file_answer found; // one request at a time
+        memset(&found, 0, sizeof found);
+        int result = ik_on_shared_file((int)xpc_dictionary_get_int64(message, "what"), xpc_dictionary_get_string(message, "path") ?: "",
+                                       xpc_dictionary_get_string(message, "other") ?: "", (uint32_t)xpc_dictionary_get_int64(message, "how"), &found);
+        xpc_dictionary_set_int64(reply, "result", result);
+        if (!result) xpc_dictionary_set_data(reply, "answer", &found, sizeof found);
+        xpc_connection_send_message(helper, reply);
     } else if (strcmp(op, "ended") == 0) {
         ik_remote_ended((int)xpc_dictionary_get_int64(message, "pid"), (int)xpc_dictionary_get_int64(message, "code"));
     } else if (strcmp(op, "failed") == 0) {

@@ -6,6 +6,7 @@
 #include "ikernel.h"
 #include "iokit.h"
 #import <IOSurface/IOSurfaceRef.h>
+#import <Metal/Metal.h>
 
 extern const uint8_t guest_blob[], guest_blob_end[];
 extern const uint8_t hello_blob[], hello_blob_end[];
@@ -21,6 +22,7 @@ extern const uint8_t screen_blob[], screen_blob_end[];
 static UIImageView *gScreen;
 static UIView *gPanel; // the display of a guest that uses iOS's own way to it
 static _Atomic int gShown;
+static BOOL gServices; // the pictures come from a service, among others whose log matters
 static _Atomic int gTap, gQuit;
 static _Atomic int32_t gTapX, gTapY;
 
@@ -41,7 +43,9 @@ static void presentFrame(const uint32_t *pixels, int width, int height) {
 
 // A guest gave the display a new picture.
 static void showSurface(uint32_t surface) {
-    if (++gShown == 5) { ik_log("drawing goes on; not logged from here\n"); ik_mute_log(true); }
+    int shown = ++gShown;
+    if (gServices) { if (shown == 1 || shown % 300 == 0) ik_log("  display: %d pictures so far\n", shown); }
+    else if (shown == 5) { ik_log("drawing goes on; not logged from here\n"); ik_mute_log(true); }
     IOSurfaceRef picture = IOSurfaceLookup(surface);
     if (!picture) { ik_log("  display: there is no surface 0x%x\n", surface); return; }
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -49,6 +53,20 @@ static void showSurface(uint32_t surface) {
         gPanel.layer.contents = (__bridge id)picture;
         CFRelease(picture);
     });
+}
+
+// iOS starts Brew's own shader compiler at the first use of Metal. The guests share it.
+static BOOL startShaderCompiler(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    MTLRenderPipelineDescriptor *plan = [MTLRenderPipelineDescriptor new];
+    id<MTLLibrary> library = [device newLibraryWithSource:@
+        "#include <metal_stdlib>\n"
+        "vertex float4 corner(uint i [[vertex_id]]) { return float4(float(i % 2), float(i / 2), 0, 1); }\n"
+        "fragment float4 fill() { return float4(1); }\n" options:nil error:nil];
+    plan.vertexFunction = [library newFunctionWithName:@"corner"];
+    plan.fragmentFunction = [library newFunctionWithName:@"fill"];
+    plan.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    return library && [device newRenderPipelineStateWithDescriptor:plan error:nil];
 }
 
 static int readInput(int32_t point[2]) {
@@ -189,11 +207,15 @@ static BOOL running; // one guest run at a time; main thread only
     [all setTitle:@"All services, with a helper" forState:UIControlStateNormal];
     [all addTarget:self action:@selector(runAllWithHelper) forControlEvents:UIControlEventTouchUpInside];
 
+    UIButton *back = [UIButton buttonWithType:UIButtonTypeSystem];
+    [back setTitle:@"backboardd on Brew's screen" forState:UIControlStateNormal];
+    [back addTarget:self action:@selector(runBackboard) forControlEvents:UIControlEventTouchUpInside];
+
     UIButton *helpers = [UIButton buttonWithType:UIButtonTypeSystem];
     [helpers setTitle:@"Test helpers" forState:UIControlStateNormal];
     [helpers addTarget:self action:@selector(testHelpers) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, screen, two, apple, notify, first, both, settings, far, all, helpers, self.output]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, screen, two, apple, notify, first, both, settings, far, all, back, helpers, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -213,6 +235,27 @@ static BOOL running; // one guest run at a time; main thread only
 
 // Without the test program, which leaves a place in Brew for one more service.
 - (void)runAllWithHelper { [self withHelper:^{ [self runLaunchd]; }]; }
+
+// The same with a display of the phone's own size, for Apple's backboardd.
+- (void)runBackboard {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (![NSFileManager.defaultManager fileExistsAtPath:[docs stringByAppendingPathComponent:@"backboardd"]]) {
+        self.output.text = @"backboardd is not in Brew's folder yet. Put it there with the other files.";
+        return;
+    }
+    [self withHelper:^{
+        CGSize pixels = UIScreen.mainScreen.nativeBounds.size;
+        ik_panel panel = { (uint32_t)pixels.width, (uint32_t)pixels.height, 458, showSurface };
+        BOOL compiler = startShaderCompiler();
+        gShown = 0;
+        gServices = YES;
+        ik_set_panel(&panel);
+        ScreenController *screen = [ScreenController new];
+        screen.modalPresentationStyle = UIModalPresentationFullScreen;
+        [self presentViewController:screen animated:YES completion:^{ [self runLaunchd]; }];
+        if (!compiler) NSLog(@"no shader compiler");
+    }];
+}
 
 - (void)withHelper:(void (^)(void))then {
     if (running) return;
@@ -255,6 +298,7 @@ static BOOL running; // one guest run at a time; main thread only
     CGSize pixels = UIScreen.mainScreen.nativeBounds.size;
     ik_panel panel = { (uint32_t)pixels.width, (uint32_t)pixels.height, 458, showSurface }; // 458: iPhone 12 Pro Max
     gShown = 0;
+    gServices = NO;
     ik_set_panel(&panel);
     [self draw:screen_blob length:(NSUInteger)(screen_blob_end - screen_blob) name:@"screen.macho"];
 }
@@ -303,7 +347,7 @@ static BOOL running; // one guest run at a time; main thread only
     NSString *program = [docs stringByAppendingPathComponent:name];
     if (running) return;
     running = YES;
-    int seconds = client ? 30 : strcmp(path, "/sbin/launchd") == 0 ? 40 : 10; // with a client it ends as soon as that does
+    int seconds = client ? 30 : strcmp(path, "/sbin/launchd") == 0 ? (gServices ? 60 : 40) : 10; // with a client it ends as soon as that does
     NSDate *start = [NSDate date];
     int limit = seconds + (client ? 40 : 0); // a client waits for the service first
     self.output.text = [NSString stringWithFormat:@"running %@...", name];
@@ -323,6 +367,8 @@ static BOOL running; // one guest run at a time; main thread only
         dispatch_async(dispatch_get_main_queue(), ^{
             self.output.text = text;
             running = NO;
+            // The services go on, so a screen they draw on stays until Stop is tapped.
+            if (self.presentedViewController && !gShown) [self dismissViewControllerAnimated:YES completion:nil];
         });
     });
 }

@@ -4,9 +4,11 @@
 #include "display.h"
 #include "ikernel.h"
 #include "iokit.h"
+#include "remote.h"
 #include <IOSurface/IOSurfaceRef.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -75,6 +77,10 @@ int main(int argc, char **argv) {
         _exit(drew ? 0 : 1);
     }
     if (argc >= 3 && strcmp(argv[1], "launchd") == 0) { // on its own: it cannot be torn down
+        // As in a helper: every file of the guest's own by way of the calls Brew answers.
+        const char *forward = getenv("IK_FORWARD");
+        if (forward && strcmp(forward, "1") == 0)
+            ik_set_remote(&(ik_remote){ .open_file = ik_open_shared_file, .on_file = ik_on_shared_file });
         static char big[1 << 20];
         setvbuf(stdout, NULL, _IOLBF, 0);
         ik_set_trace_path("trace.txt");

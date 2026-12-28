@@ -35,7 +35,7 @@ jobs:
           mkdir -p Payload/Brew.app
           xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 -std=c++20 -O1 -Wall -c iokit.cpp -o iokit.o
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
-            -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreFoundation -framework QuartzCore -framework IOSurface -lc++ \
+            -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreFoundation -framework QuartzCore -framework IOSurface -framework Metal -lc++ \
             main.m helper_host.m helper_link.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S guest_blob.S iokit.o -o Payload/Brew.app/Brew
           cp Info.plist Payload/Brew.app/
           # The helper: a second process of Brew, as an app extension.
@@ -105,9 +105,10 @@ jobs:
         run: |
           cp /sbin/launchd mac/launchd
           # Timing bugs do not show every time: two short runs, then the logged one.
+          # The second handles files as a helper does.
           for run in 1 2; do
             rm -rf mac/data
-            ./test_host launchd mac/launchd > launchd.log 2>&1 && echo "launchd run $run: ok" || {
+            IK_FORWARD=$((run - 1)) ./test_host launchd mac/launchd > launchd.log 2>&1 && echo "launchd run $run: ok" || {
               echo "launchd run $run: FAILED"; tail -150 launchd.log; }
           done
           rm -rf mac/data

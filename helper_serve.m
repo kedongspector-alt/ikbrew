@@ -45,6 +45,20 @@ static int open_file(const char *path, int flags, int mode) {
     return -(error ? error : EIO);
 }
 
+static int on_file(int what, const char *path, const char *other, uint32_t how, ik_file_answer *answer) {
+    xpc_object_t message = question("file");
+    xpc_dictionary_set_int64(message, "what", what);
+    xpc_dictionary_set_string(message, "path", path);
+    xpc_dictionary_set_string(message, "other", other ?: "");
+    xpc_dictionary_set_int64(message, "how", how);
+    xpc_object_t reply = ask(message);
+    if (!reply) return -EIO;
+    size_t size = 0;
+    const void *data = xpc_dictionary_get_data(reply, "answer", &size);
+    if (data && size == sizeof *answer) memcpy(answer, data, sizeof *answer);
+    return (int)xpc_dictionary_get_int64(reply, "result");
+}
+
 static void ended(int pid, int code) {
     xpc_object_t message = question("ended");
     xpc_dictionary_set_int64(message, "pid", pid);
@@ -113,7 +127,7 @@ void brew_serve(NSXPCListenerEndpoint *line) {
     ik_begin_log(log, sizeof log);
     ik_set_trace_fd(xpc_dictionary_dup_fd(joined, "trace"));
     ik_join(shared);
-    const ik_remote remote = { .open_file = open_file, .ended = ended };
+    const ik_remote remote = { .open_file = open_file, .on_file = on_file, .ended = ended };
     ik_set_remote(&remote);
     // Half seconds in which it really runs: it may be paused with Brew.
     for (int i = 0; i < 400 && !ik_jit_ready(); i++) usleep(500000);

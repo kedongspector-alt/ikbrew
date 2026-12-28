@@ -381,6 +381,53 @@ static void guest_write(ik_frame *f, uint64_t fd, const uint8_t *bytes, size_t l
     if (wrote < 0) fail(f, errno); else done(f, (uint64_t)wrote);
 }
 
+// ---- Files by name. A helper's guests keep their data where only Brew may go, so there
+// Brew is asked to do it. Names given here must not lie in guest_string's own buffer if
+// there are two of them.
+static bool is_brews(const char *path) { return is_data(path) || strncmp(path, "/etc/", 5) == 0; }
+
+static int on_own_file(int what, const char *path, const char *other, uint32_t how, ik_file_answer *answer) {
+    const bool two = what == IK_RENAME || what == IK_LINK || what == IK_CLONE;
+    char real[1024], second[1024];
+    const char *found = host_path(path);
+    if (!found) return -ENOENT;
+    strlcpy(real, found, sizeof real);
+    if (two) {
+        if (!(found = host_path(other))) return -ENOENT;
+        strlcpy(second, found, sizeof second);
+    }
+    int result;
+    switch (what) {
+    case IK_STAT: result = stat(real, &answer->st); break;
+    case IK_ACCESS: result = access(real, (int)how); break;
+    case IK_MKDIR: result = mkdir(real, (mode_t)how); break;
+    case IK_RMDIR: result = rmdir(real); break;
+    case IK_UNLINK: result = unlink(real); break;
+    case IK_RENAME: result = how ? renamex_np(real, second, how) : rename(real, second); break;
+    case IK_LINK: result = link(real, second); break;
+    case IK_CLONE: result = clonefile(real, second, how); break;
+    case IK_SYMLINK: result = symlink(other, real); break;
+    case IK_READLINK: result = answer->length = (int)readlink(real, answer->text, sizeof answer->text); break;
+    default: return -EINVAL;
+    }
+    return result < 0 ? -errno : 0;
+}
+
+static int on_file(int what, const char *path, const char *other, uint32_t how, ik_file_answer *answer) {
+    static ik_file_answer unused;
+    if (!answer) answer = &unused;
+    const bool brews = is_brews(path) || ((what == IK_LINK || what == IK_CLONE) && is_data(other));
+    return g_remote.on_file && brews ? g_remote.on_file(what, path, other, how, answer)
+                                     : on_own_file(what, path, other, how, answer);
+}
+
+// What cannot be asked for by name is asked of the file itself. A descriptor to close, or
+// an error below zero; LENT_NONE if the name will do.
+#define LENT_NONE (-100000)
+static int lent_file(const char *path) {
+    return g_remote.open_file && is_brews(path) ? g_remote.open_file(path, O_RDONLY, 0) : LENT_NONE;
+}
+
 static const char *without_our_folder(const char *path) {
     const char *home = g_main_path, *slash = strrchr(home, '/'), *at = path;
     if (!P->managed || !slash) return path;
@@ -1910,6 +1957,35 @@ static bool lent_service(ik_frame *f, uint64_t into) { // `into`: where the answ
     return true;
 }
 
+// Where a whole number is stored under `key` in a request or an answer, or 0.
+static uint64_t number_at(uint64_t message, size_t size, const char key[8]) {
+    uint8_t bytes[512];
+    const uint32_t number = 0x4000;
+    if (size > sizeof bytes) size = sizeof bytes;
+    if (size < 40 || !copy_in(bytes, message, size)) return 0;
+    for (size_t i = 24; i + 20 <= size; i += 4)
+        if (memcmp(bytes + i, key, 8) == 0 && memcmp(bytes + i + 8, &number, 4) == 0) return message + i + 12;
+    return 0;
+}
+
+// Metal has its shaders compiled by a service that belongs to the framework, one for each
+// app. iOS runs Brew's own (main.m has it started), and the guests may use that: the
+// question goes to iOS's launchd, about Brew instead of the guest. Returns where the guest's
+// number was replaced.
+static uint64_t lend_compiler(uint64_t message, size_t size, uint64_t *guest) {
+    static const uint8_t key[8] = { 'h', 'a', 'n', 'd', 'l', 'e', 0, 0 };
+    uint8_t bytes[512];
+    char name[64];
+    if (g_remote.on_file || size < 40 || size > sizeof bytes || !copy_in(bytes, message, size) ||
+        !service_name(bytes, size, name, sizeof name) || strcmp(name, "com.apple.MTLCompilerService") != 0) return 0;
+    uint64_t at = number_at(message, size, (const char *)key), brew = (uint64_t)getpid();
+    if (!at || !copy_in(guest, at, sizeof *guest) || *guest != (uint64_t)P->pid || !copy_out(at, &brew, sizeof brew)) return 0;
+    const bool hushed = ik_hush(false);
+    ik_log("  process %d is lent iOS's shader compiler\n", P->number);
+    ik_hush(hushed);
+    return at;
+}
+
 // Guest services never reach the real launchd: we give each its own port. A
 // look-up of a name no guest offers is left to the real one, which applies the
 // app's own sandbox to it.
@@ -2157,6 +2233,10 @@ static bool file_call(ik_frame *f, int64_t num) {
         if (!path || (by_fd && !owns_fd(a))) { fail(f, EBADF); return true; }
         if (!by_fd && !(real = host_path(path))) { fail(f, ENOENT); return true; }
         if ((sets || removes) && !is_data(path)) { fail(f, EPERM); return true; }
+        const int lent = by_fd ? LENT_NONE : lent_file(path);
+        if (lent < 0 && lent != LENT_NONE) { fail(f, -lent); return true; }
+        const int file = lent >= 0 ? lent : (int)a;
+        if (lent >= 0) by_fd = true;
         static uint8_t value[1u << 16];
         char name[256] = "";
         if (!lists) { strlcpy(name, guest_string(b), sizeof name); ik_log("  attribute %s\n", name); }
@@ -2164,13 +2244,15 @@ static bool file_call(ik_frame *f, int64_t num) {
         size_t size = room < sizeof value ? (size_t)room : sizeof value;
         int options = (int)(lists ? d : removes ? c : f->x[5]);
         ssize_t n;
-        if (sets && (size != room || !copy_in(value, at, size))) { fail(f, EINVAL); return true; }
-        if (sets) n = by_fd ? fsetxattr((int)a, name, value, size, 0, options) : setxattr(real, name, value, size, 0, options);
-        else if (removes) n = by_fd ? fremovexattr((int)a, name, options) : removexattr(real, name, options);
-        else if (lists) n = by_fd ? flistxattr((int)a, at ? (char *)value : NULL, size, options)
+        if (lent >= 0) options &= ~XATTR_NOFOLLOW; // means nothing for an open file
+        if (sets && (size != room || !copy_in(value, at, size))) { n = -1; errno = EINVAL; }
+        else if (sets) n = by_fd ? fsetxattr(file, name, value, size, 0, options) : setxattr(real, name, value, size, 0, options);
+        else if (removes) n = by_fd ? fremovexattr(file, name, options) : removexattr(real, name, options);
+        else if (lists) n = by_fd ? flistxattr(file, at ? (char *)value : NULL, size, options)
                                   : listxattr(real, at ? (char *)value : NULL, size, options);
-        else n = by_fd ? fgetxattr((int)a, name, at ? value : NULL, size, 0, options)
+        else n = by_fd ? fgetxattr(file, name, at ? value : NULL, size, 0, options)
                        : getxattr(real, name, at ? value : NULL, size, 0, options);
+        if (lent >= 0) { int error = errno; close(lent); errno = error; }
         if (n < 0) fail(f, errno);
         else if (!sets && !removes && at && n && !copy_out(at, value, (size_t)n)) fail(f, EFAULT);
         else done(f, (uint64_t)n);
@@ -2181,9 +2263,8 @@ static bool file_call(ik_frame *f, int64_t num) {
         const char *path = path_at(a, b);
         ik_log("  path: %s\n", path);
         if (!is_data(path)) { fail(f, EPERM); return true; }
-        const char *real = host_path(path);
-        int result = num == 475 ? mkdir(real, (mode_t)c) : (c & 0x80 /* AT_REMOVEDIR */) ? rmdir(real) : unlink(real);
-        if (result) fail(f, errno); else done(f, 0);
+        int error = on_file(num == 475 ? IK_MKDIR : (c & 0x80 /* AT_REMOVEDIR */) ? IK_RMDIR : IK_UNLINK, path, NULL, (uint32_t)c, NULL);
+        if (error) fail(f, -error); else done(f, 0);
         return true;
     }
     case 9: case 57: { // link(from, to), symlink(what it says, path)
@@ -2192,19 +2273,21 @@ static bool file_call(ik_frame *f, int64_t num) {
         const char *to = guest_string(b);
         ik_log("  path: %s, for %s\n", to, first);
         if (!is_data(to) || (num == 9 && !is_data(first))) { fail(f, EPERM); return true; }
-        const char *real_to = host_path(to);
-        if (num == 57 ? symlink(first, real_to) : link(host_path(first), real_to)) fail(f, errno); else done(f, 0);
+        int error = num == 57 ? on_file(IK_SYMLINK, to, first, 0, NULL) : on_file(IK_LINK, first, to, 0, NULL);
+        if (error) fail(f, -error); else done(f, 0);
         return true;
     }
     case 58: case 473: { // readlink(path, buffer, size), readlinkat(folder, path, buffer, size)
-        const char *path = num == 58 ? guest_string(a) : path_at(a, b), *real = host_path(path);
-        char text[1024];
+        const char *path = num == 58 ? guest_string(a) : path_at(a, b);
+        ik_file_answer found;
         uint64_t to = num == 58 ? b : c, room = num == 58 ? c : d;
         ik_log("  path: %s\n", path);
-        ssize_t n = real ? readlink(real, text, room < sizeof text ? (size_t)room : sizeof text) : -1;
-        if (n < 0) fail(f, real ? errno : ENOENT);
-        else if (!copy_out(to, text, (size_t)n)) fail(f, EFAULT);
-        else done(f, (uint64_t)n);
+        int error = on_file(IK_READLINK, path, NULL, 0, &found);
+        size_t n = error || found.length < 0 ? 0 : (size_t)found.length;
+        if (n > room) n = (size_t)room;
+        if (error) fail(f, -error);
+        else if (n && !copy_out(to, found.text, n)) fail(f, EFAULT);
+        else done(f, n);
         return true;
     }
     case 462: { // clonefileat(folder, from, folder, to, flags)
@@ -2212,12 +2295,9 @@ static bool file_call(ik_frame *f, int64_t num) {
         strlcpy(from, path_at(a, b), sizeof from);
         const char *to = path_at(c, d);
         ik_log("  path: %s, copy of %s\n", to, from);
-        const char *real_from = host_path(from);
         if (!is_data(to)) { fail(f, EPERM); return true; }
-        if (!real_from) { fail(f, ENOENT); return true; }
-        char kept[1024];
-        strlcpy(kept, real_from, sizeof kept);
-        if (clonefile(kept, host_path(to), (uint32_t)f->x[4])) fail(f, errno); else done(f, 0);
+        int error = on_file(IK_CLONE, from, to, (uint32_t)f->x[4], NULL);
+        if (error) fail(f, -error); else done(f, 0);
         return true;
     }
     case 138: case 139: case 187: case 221: case 222: // utimes, futimes, fdatasync, setattrlist, fsetattrlist
@@ -2469,20 +2549,25 @@ static void handle_syscall(ik_frame *f) {
             int note = -1;
             uint64_t receives_at = 0, renamed = 0;
             char last = 0; // the letter that was changed
+            uint64_t lent = 0, guest_pid = 0, own_port = f->x[3];
             if (num == -47 && P->managed) {
                 bool kernel = f->x[1] & 0x200000000ull; // to iOS's kernel, not to a program
                 // MACH64_MSG_VECTOR: the message is described by an entry of
                 // its own, {send from, receive into, send size, receive room}.
                 struct { uint64_t from, into; uint32_t size, room; } vector = { message, 0, (uint32_t)(f->x[2] >> 32), 0 };
                 bool vectored = (f->x[1] & 0x100000000ull) && copy_in(&vector, message, sizeof vector);
-                if ((f->x[1] & 1) && !P->first_process && (request_id == XPC_FIND || request_id == XPC_LOOK_UP) &&
+                if ((f->x[1] & 1) && !P->first_process && request_id == XPC_FIND &&
+                    (lent = lend_compiler(vector.from, vector.size, &guest_pid))) {
+                    f->x[3] = (own_port & ~0xFFFFFFFFull) | bootstrap_port;
+                    kernel = true; // to nobody we keep notes about
+                } else if ((f->x[1] & 1) && !P->first_process && (request_id == XPC_FIND || request_id == XPC_LOOK_UP) &&
                     (renamed = unserved_name(vector.from, vector.size)) && copy_in(&last, renamed, 1)) copy_out(renamed, "?", 1);
                 if ((f->x[1] & 1) && !kernel && !P->first_process) log_request(vector.from, vector.size, (uint32_t)f->x[3], request_id);
                 if ((f->x[1] & 1) && !kernel)
                     note = note_send((uint32_t)f->x[2], (uint32_t)f->x[3], (uint32_t)(f->x[3] >> 32),
                                      (uint32_t)(f->x[4] >> 32), vector.size, vector.from);
                 if ((f->x[1] & 1) && request_id == 3409) copy_in(&which, message + 32, sizeof which);
-                if ((f->x[1] & 2) && !kernel) {
+                if ((f->x[1] & 2) && (!kernel || lent)) {
                     receives_at = !vectored ? message : vector.into ? vector.into : vector.from;
                 }
                 if (request_id >= XPC_CHECK_IN && request_id <= XPC_LOOK_UP && !P->first_process)
@@ -2495,6 +2580,14 @@ static void handle_syscall(ik_frame *f) {
                 ik_log("  reserves 0x%llx at 0x%llx\n", (unsigned long long)span[1], (unsigned long long)span[0]);
             }
             f->x[0] = ik_raw_trap(f->x, num);
+            if (lent) {
+                uint64_t there = 0, brew = (uint64_t)getpid(), at;
+                f->x[3] = own_port;
+                if (copy_in(&there, lent, sizeof there) && there == brew) copy_out(lent, &guest_pid, sizeof guest_pid);
+                if (!f->x[0] && (at = number_at(receives_at, 512, "req_pid")) && copy_in(&there, at, sizeof there) && there == brew)
+                    copy_out(at, &guest_pid, sizeof guest_pid); // the answer says whom it is for
+                ik_log("  the shader compiler: 0x%llx\n", (unsigned long long)f->x[0]);
+            }
             char now = 0;
             if (renamed && copy_in(&now, renamed, 1) && now == '?') copy_out(renamed, &last, 1); // unless the answer is there
             if (note >= 0 && f->x[0] >= 0x10000001 && f->x[0] < 0x10004000) forget_send(note); // not sent
@@ -2620,12 +2713,13 @@ static void handle_syscall(ik_frame *f) {
     case 33: case 338: case 340: {
         const char *path = guest_string(a);
         ik_log("  path: %s\n", path);
-        const char *real = host_path(path);
-        struct stat st;
-        if (!real) fail(f, ENOENT);
-        else if (num == 33 && P->sees_system) { if (access(real, (int)b & (R_OK | W_OK))) fail(f, errno); else done(f, 0); }
+        ik_file_answer found;
+        if (num == 33 && !P->sees_system) { if (host_path(path)) done(f, 0); else fail(f, ENOENT); return; }
+        int error = num == 33 ? on_file(IK_ACCESS, path, NULL, (uint32_t)b & (R_OK | W_OK), &found)
+                              : on_file(IK_STAT, path, NULL, 0, &found);
+        if (error) fail(f, -error);
         else if (num == 33) done(f, 0);
-        else guest_stat(f, stat(real, &st), &st, b);
+        else guest_stat(f, 0, &found.st, b);
         return;
     }
     case 339: {
@@ -2895,11 +2989,12 @@ static void handle_syscall(ik_frame *f) {
     case 466: case 470: { // faccessat, fstatat64
         const char *full = path_at(a, b);
         ik_log("  path: %s\n", full);
-        const char *real = host_path(full);
-        struct stat st;
-        if (!real) fail(f, ENOENT);
-        else if (num == 466) { if (access(real, (int)c & R_OK)) fail(f, errno); else done(f, 0); }
-        else guest_stat(f, stat(real, &st), &st, c);
+        ik_file_answer found;
+        int error = num == 466 ? on_file(IK_ACCESS, full, NULL, (uint32_t)c & R_OK, &found)
+                               : on_file(IK_STAT, full, NULL, 0, &found);
+        if (error) fail(f, -error);
+        else if (num == 466) done(f, 0);
+        else guest_stat(f, 0, &found.st, c);
         return;
     }
     // What only process 1 asks for. There is one app underneath, so its memory
@@ -2954,11 +3049,15 @@ static void handle_syscall(ik_frame *f) {
         ik_log("  path: %s\n", path ? path : "?");
         if (num == 220 && !(real = host_path(path))) { fail(f, ENOENT); return; }
         if (num != 220 && !owns_fd(a)) { fail(f, EBADF); return; }
+        const int lent = num == 220 ? lent_file(path) : LENT_NONE;
+        if (lent < 0 && lent != LENT_NONE) { fail(f, -lent); return; }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        int result = num == 220 ? (int)syscall(220, real, list, details, size, f->x[4])
-                                : (int)syscall((int)num, (int)a, list, details, size, f->x[4]);
+        int result = lent >= 0 ? (int)syscall(228, lent, list, details, size, f->x[4])
+                     : num == 220 ? (int)syscall(220, real, list, details, size, f->x[4])
+                                  : (int)syscall((int)num, (int)a, list, details, size, f->x[4]);
 #pragma clang diagnostic pop
+        if (lent >= 0) { int error = errno; close(lent); errno = error; }
         if (result < 0) fail(f, errno);
         else if (size && !copy_out(c, details, size)) fail(f, EFAULT);
         else done(f, (uint64_t)result);
@@ -2972,8 +3071,13 @@ static void handle_syscall(ik_frame *f) {
             ik_log("  path: %s\n", path);
             real = strcmp(path, "/") == 0 ? "/" : host_path(path);
         }
+        const int lent = real && num == 345 ? lent_file(path) : LENT_NONE;
+        int result = !real ? -1 : lent >= 0 ? fstatfs(lent, &st) : lent != LENT_NONE ? -1 : statfs(real, &st);
+        int error = errno;
+        if (lent >= 0) close(lent);
         if (!real) fail(f, num == 345 ? ENOENT : EBADF);
-        else if (statfs(real, &st)) fail(f, errno);
+        else if (lent < 0 && lent != LENT_NONE) fail(f, -lent);
+        else if (result) fail(f, error);
         else if (!copy_out(b, &st, sizeof st)) fail(f, EFAULT);
         else done(f, 0);
         return;
@@ -3017,8 +3121,10 @@ static void handle_syscall(ik_frame *f) {
         name[at] = 0;
         ik_log("  shared memory %s\n", name);
         if (num == 266) guest_open(f, name, (int)b, (int)c | 0600);
-        else if (unlink(host_path(name))) fail(f, errno);
-        else done(f, 0);
+        else {
+            int error = on_file(IK_UNLINK, name, NULL, 0, NULL);
+            if (error) fail(f, -error); else done(f, 0);
+        }
         return;
     }
     case 294: { // shared_region_check_np(uint64_t *base): "already mapped, here"
@@ -3051,9 +3157,8 @@ static void handle_syscall(ik_frame *f) {
         const char *path = guest_string(a);
         ik_log("  path: %s\n", path);
         if (!is_data(path)) { fail(f, EPERM); return; }
-        const char *real = host_path(path);
-        int result = num == 10 ? unlink(real) : num == 137 ? rmdir(real) : mkdir(real, (mode_t)b);
-        if (result) fail(f, errno); else done(f, 0);
+        int error = on_file(num == 10 ? IK_UNLINK : num == 137 ? IK_RMDIR : IK_MKDIR, path, NULL, (uint32_t)b, NULL);
+        if (error) fail(f, -error); else done(f, 0);
         return;
     }
     case 128: case 465: case 488: { // rename, renameat, renameatx_np(folder, from, folder, to, flags): in our data
@@ -3063,10 +3168,9 @@ static void handle_syscall(ik_frame *f) {
         strlcpy(from, num == 128 ? guest_string(a) : path_at(a, b), sizeof from);
         const char *to = num == 128 ? guest_string(b) : path_at(c, f->x[3]);
         if (!is_data(from) || !is_data(to)) { fail(f, EPERM); return; }
-        const char *real_from = host_path(from), *real_to = host_path(to);
-        int result = how ? renamex_np(real_from, real_to, how) : rename(real_from, real_to), error = errno;
-        ik_log("  path: %s, was %s: %s\n", to, from, result ? strerror(error) : "ok");
-        if (result) fail(f, error); else done(f, 0);
+        int error = -on_file(IK_RENAME, from, to, how, NULL);
+        ik_log("  path: %s, was %s: %s\n", to, from, error ? strerror(error) : "ok");
+        if (error) fail(f, error); else done(f, 0);
         return;
     }
     case 201: // ftruncate
@@ -3482,7 +3586,9 @@ static bool launch(process *p, int pid, mach_port_t bootstrap) {
 
 // The services that run in a helper when there is one.
 static bool lives_elsewhere(const char *label) {
-    return strcmp(label, "com.apple.notifyd") == 0;
+    // runningboardd hardly has files of its own, and leaves its place in Brew to backboardd,
+    // whose pictures are shown here.
+    return strcmp(label, "com.apple.notifyd") == 0 || strcmp(label, "com.apple.runningboardd") == 0;
 }
 
 // Hands a service to the helper instead of running it here. Frees `p`.
@@ -3575,6 +3681,18 @@ int ik_open_shared_file(const char *path, int flags, int mode) {
 // launchd starts every service through xpcproxy, which becomes the service.
 // Brew does xpcproxy's part and starts it directly, if its file is in Brew's
 // folder. False if it is not there or does not start.
+int ik_on_shared_file(int what, const char *path, const char *other, uint32_t how, ik_file_answer *answer) {
+    if (!g_process_count) return -ENOENT;
+    pthread_mutex_lock(&g_syscall_lock);
+    process *was = P;
+    P = g_processes[0]; // whose folder it is
+    const bool two = what == IK_RENAME || what == IK_LINK || what == IK_CLONE;
+    int result = (is_brews(path) || what == IK_CLONE) && (!two || is_data(other)) ? on_own_file(what, path, other, how, answer) : -EPERM;
+    P = was;
+    pthread_mutex_unlock(&g_syscall_lock);
+    return result;
+}
+
 static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
     bool elsewhere = g_remote.start && lives_elsewhere(label);
     if (g_process_count == MAX_PROCS && !elsewhere) return false;
