@@ -303,7 +303,7 @@ static BOOL running; // one guest run at a time; main thread only
     NSString *program = [docs stringByAppendingPathComponent:name];
     if (running) return;
     running = YES;
-    int seconds = client ? 30 : strcmp(path, "/sbin/launchd") == 0 ? 20 : 10; // with a client it ends as soon as that does
+    int seconds = client ? 30 : strcmp(path, "/sbin/launchd") == 0 ? 40 : 10; // with a client it ends as soon as that does
     NSDate *start = [NSDate date];
     int limit = seconds + (client ? 40 : 0); // a client waits for the service first
     self.output.text = [NSString stringWithFormat:@"running %@...", name];

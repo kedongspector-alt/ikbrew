@@ -224,6 +224,7 @@ int main() {
     for (uint32_t p : a.ports)
       if (p && p != display) mach_port_deallocate(mach_task_self(), p);
   }
+  CHECK(!parse_matching("</>", &v) && !parse_matching("<dict></></dict>", &v));
   for (int i = 0; i < 20000; ++i) {  // and property lists with a byte or two wrong
     std::string s = i % 2 ? std::string(binary.begin(), binary.end()) : xml_for("IOMobileFramebuffer");
     for (int n = 0; n < 2; ++n) s[random() % s.size()] = static_cast<char>(random());

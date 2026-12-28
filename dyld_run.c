@@ -43,7 +43,8 @@
 #include <uuid/uuid.h>
 
 #define STACK_BYTES (8u << 20)
-#define MAX_CALLS   60000
+#define MAX_CALLS   60000  // of a test program; for services, how many are logged
+#define FILE_CALLS  4000   // calls of a service after which its file calls are not logged
 #define PLATFORM    0x80000000u
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
@@ -98,6 +99,7 @@ typedef struct process {
     struct event_queue *events; // guarded by wq_lock
     // Set up by whoever launches the process.
     int number, argc;
+    _Atomic int calls;
     char args[MAX_ARGS][128];
     char env[2][160];
     uint8_t *stack;
@@ -541,10 +543,27 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
 
 // dyld checks the disk for a replacement of every library in the cache, and
 // protects memory constantly. Both are counted instead of logged.
+// Protection matters for the cache's data, and for memory a program reserved without
+// access to open it later. Apple's guard malloc does so for each block it hands out, and
+// iOS turns that on in a few programs at random. Closing memory again is not followed.
+static void guest_protect(uint64_t at, uint64_t size, int prot) {
+    const int open = VM_PROT_READ | VM_PROT_WRITE;
+    if (cache_protect(at, size, prot) || (prot & (open | VM_PROT_EXECUTE)) != open) return;
+    vm_address_t found = (vm_address_t)at;
+    vm_size_t length = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t words = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (vm_region_64(mach_task_self(), &found, &length, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                     &words, &object) != KERN_SUCCESS || found > at || info.protection != VM_PROT_NONE) return;
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)at, (vm_size_t)size, FALSE, open);
+    if (kr != KERN_SUCCESS) ik_log("  could not open 0x%llx for the program: %d\n", (unsigned long long)at, kr);
+}
+
 static bool routine(ik_frame *f) {
     int32_t num = (int32_t)f->x[16];
     if (num == -14) {
-        if (!f->x[3]) cache_protect(f->x[1], f->x[2], (int)f->x[4]);
+        if (!f->x[3]) guest_protect(f->x[1], f->x[2], (int)f->x[4]);
         f->x[0] = KERN_SUCCESS;
     } else if (num == 75) { // madvise: malloc returning memory, every frame
         if (madvise((void *)f->x[0], (size_t)f->x[1], (int)f->x[2])) fail(f, errno);
@@ -783,6 +802,7 @@ static _Thread_local bool t_locked; // this thread is inside a call that holds t
 // and the jump out of it must not leave everyone else waiting for the lock.
 static int run_guest(const void *entry, void *sp, const uint64_t regs[6]) {
     int code = ik_execute(dyld_syscall, entry, sp, regs);
+    ik_hush(false);
     if (t_locked) {
         t_locked = false;
         pthread_mutex_unlock(&g_syscall_lock);
@@ -1729,7 +1749,9 @@ static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
         i += run + 1;
     }
     text[n] = 0;
+    const bool hushed = ik_hush(false); // this much is always worth knowing
     ik_log("  process %d says to 0x%x, id 0x%x:%s\n", P->number, to, id, text);
+    ik_hush(hushed);
 }
 
 // The names that programs find services by, from iOS's own descriptions, and whether
@@ -1836,7 +1858,9 @@ static uint64_t unserved_name(uint64_t at, size_t size) {
         if (!length || length >= sizeof name || length == size - i - 16) return 0;
         memcpy(name, found, length + 1);
         if (!is_unserved(name)) return 0;
+        const bool hushed = ik_hush(false);
         ik_log("  %s is not offered here\n", name);
+        ik_hush(hushed);
         return at + i + 16 + length - 1;
     }
     return 0;
@@ -1967,7 +1991,36 @@ static bool launchd_answers(ik_frame *f, uint32_t id) {
 static void handle_syscall(ik_frame *f);
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc_at, uint64_t argv_at);
 
+// The log is for finding out where a program stops. A service can make tens of thousands
+// of file calls (lsd does, to get to know every app), and logging them all only slows it.
+static bool too_much_to_log(int64_t num) {
+    if (!P->managed) return false;
+    const int calls = ++P->calls;
+    if (calls == FILE_CALLS) ik_log("[%d] %s: its file calls are not logged from here\n", P->number, P->exec_path);
+    if (calls % 20000 == 0) { ik_hush(false); ik_log("[%d] %s: %d calls so far\n", P->number, P->exec_path, calls); }
+    if (g_calls > MAX_CALLS) return true;
+    if (calls < FILE_CALLS) return false;
+    switch (num) {
+    case 3: case 5: case 6: case 33: case 58: case 73: case 74: case 153: case 189: case 190: case 197: case 199:
+    case 220: case 234: case 235: case 242: case 322: case 338: case 339: case 340: case 344: case 345: case 346:
+    case 347: case 396: case 398: case 399: case 414: case 461: case 463: case 464: case 466: case 469: case 470:
+    case 24: case 25: case 202: case 286: case 327: // and what goes with them: whose files, how to open them
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void guest_syscall(ik_frame *f);
+
 static void dyld_syscall(ik_frame *f) {
+    if ((uint32_t)f->x[16] == PLATFORM) { guest_syscall(f); return; }
+    const bool hushed = ik_hush(too_much_to_log((int32_t)f->x[16]));
+    guest_syscall(f);
+    ik_hush(hushed);
+}
+
+static void guest_syscall(ik_frame *f) {
     int64_t num = (int32_t)f->x[16];
     if ((uint32_t)f->x[16] != PLATFORM) {
         if (display_syscall(f, num) || service_syscall(f, num) || thread_syscall(f, num)) return;
@@ -2298,7 +2351,12 @@ static void persona_call(ik_frame *f) { // (operation, flags, info, *id, *count,
 static void handle_syscall(ik_frame *f) {
     if (routine(f)) return;
     // A program that draws runs until it is stopped, and is no longer logged.
-    if (!ik_log_muted() && ++g_calls > MAX_CALLS) {
+    // Services run for as long as they are given, so only their log ends there.
+    if (P->managed) {
+        const bool hushed = ik_hush(false);
+        if (!hushed && ++g_calls == MAX_CALLS) ik_log("%d calls logged; from here on only what matters most\n", MAX_CALLS);
+        ik_hush(hushed);
+    } else if (!ik_log_muted() && ++g_calls > MAX_CALLS) {
         ik_log("stopping: %d calls made\n", MAX_CALLS);
         ik_exit_guest(-2);
     }
@@ -2593,7 +2651,7 @@ static void handle_syscall(ik_frame *f) {
     }
     case 95: done(f, 0); return; // fsync: the guest only writes to sinks
     case 73: done(f, 0); return; // munmap: left in place
-    case 74: cache_protect(a, b, (int)c); done(f, 0); return; // only cache data is changed
+    case 74: guest_protect(a, b, (int)c); done(f, 0); return;
     case 197: { // mmap(addr, len, prot, flags, fd, offset): data only, as a copy
         uint64_t fd = f->x[4], offset = f->x[5];
         if ((f->x[3] & MAP_FIXED) && !(f->x[3] & MAP_ANON) && owns_fd(fd) && strcmp(fd_path(fd), TRAMPOLINES) == 0 &&
@@ -3174,6 +3232,7 @@ static void write_empty_personas(void) {
 
 static void process_ended(process *p, int code) {
     ik_mute_log(false);
+    ik_hush(false);
     ik_log("process %d ended with code %d\n", p->number, code);
     pthread_mutex_lock(&g_exit_lock);
     p->exit_code = code;
@@ -3562,6 +3621,7 @@ static bool start_boot_task(int pid) {
 }
 
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc_at, uint64_t argv_at) {
+    ik_hush(false); // always logged; dyld_syscall puts it back
     const char *path = guest_string(path_at);
     ik_log("  spawn: %s\n", path);
     if (P->first_process) {
@@ -3874,7 +3934,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     if (!client_path) for (int i = 0; i < seconds * 10 && !service.finished; i++) usleep(100000);
     if (service.finished) ik_log("%s exited with code %d", exec_path, service.exit_code);
     else ik_log("%s is still running after %d s", exec_path, seconds);
-    ik_log(", %d calls (+%d routine)\n", g_calls, g_quiet);
+    ik_log(", %d calls logged (+%d routine)\n", g_calls, g_quiet);
     if (service.managed)
         for (int i = 1; i < g_process_count; i++) {
             const process *p = g_processes[i];

@@ -67,9 +67,12 @@ static volatile bool g_muted;
 void ik_mute_log(bool muted) { g_muted = muted; }
 bool ik_log_muted(void) { return g_muted; }
 
+static _Thread_local volatile bool g_hushed;
+bool ik_hush(bool hushed) { bool was = g_hushed; g_hushed = hushed; return was; }
+
 void ik_log(const char *fmt, ...) {
     char line[1024];
-    if (g_muted) return;
+    if (g_muted || g_hushed) return;
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(line, sizeof line, fmt, ap);
@@ -155,7 +158,7 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
     uint64_t lr = uc->uc_mcontext->__ss.__lr;
-    g_muted = false;
+    g_muted = g_hushed = false;
     ik_log("FAULT sig %d addr %p pc 0x%llx lr 0x%llx\n", sig, info->si_addr,
            (unsigned long long)pc, (unsigned long long)lr);
     log_address("pc is", pc);

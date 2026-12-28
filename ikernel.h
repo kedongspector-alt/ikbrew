@@ -21,6 +21,9 @@ void ik_set_trace_path(const char *path);
 void ik_mute_log(bool muted);
 bool ik_log_muted(void);
 
+// The same for the calling thread only. Returns what it was before.
+bool ik_hush(bool hushed);
+
 // Appends to the current run's log.
 void ik_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 

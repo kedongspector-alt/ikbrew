@@ -11,6 +11,7 @@
 // - An object is a real Mach port of the app's, given to the guest as a send right.
 // - The display shows an IOSurface by its id, without a compositor or timing of its own.
 // - The place of the swap id in the swap's state is looked for, as it moves between versions.
+// - The XML reader no longer writes before its buffer at the tag "</>".
 // - Left out: the device tree, input, storage, power, keys, audio, network and the Mac's parts.
 #include "iokit.h"
 
@@ -332,7 +333,7 @@ class XmlParser {
     *close = !t.empty() && t[0] == '/';
     *empty = !t.empty() && t.back() == '/';
     if (*close) t = t.substr(1);
-    if (*empty) t.pop_back();
+    if (*empty && !t.empty()) t.pop_back();  // "</>" is both, and has one slash
     size_t sp = t.find_first_of(" \t");
     *name = sp == std::string::npos ? t : t.substr(0, sp);
     return true;

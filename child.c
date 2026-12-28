@@ -8,9 +8,24 @@ static int shared_name = 1;
 
 static void say(const char *text) { write(1, text, strlen(text)); }
 
+// Memory reserved without access and opened later, as Apple's guard malloc does it.
+static int opens_reserved_memory(void) {
+    vm_address_t at = 0;
+    const vm_size_t size = 3 * vm_page_size;
+    if (vm_map(mach_task_self(), &at, size, 0, VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE,
+               VM_PROT_DEFAULT, VM_INHERIT_DEFAULT) != KERN_SUCCESS) return 0;
+    if (vm_protect(mach_task_self(), at + vm_page_size, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS)
+        return 0;
+    volatile char *last = (volatile char *)(at + 2 * vm_page_size - 1);
+    *last = 7;
+    return *last == 7;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) { say("child: no arguments\n"); return 1; }
     shared_name = 2;
+    if (!opens_reserved_memory()) { say("child: reserved memory stays closed\n"); return 6; }
+    say("child: reserved memory opened\n");
     int in = atoi(argv[1]), out = atoi(argv[2]);
     char message[64] = { 0 };
     if (read(in, message, sizeof message - 1) <= 0) { say("child: nothing to read\n"); return 2; }
