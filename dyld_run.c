@@ -362,6 +362,25 @@ static int g_calls, g_quiet;
 
 // iOS tells a program the full path of a file, which for one in its /var leads
 // through Brew's own folder. Coming back from the program it is /var again.
+// `bytes` is a copy. Text for a terminal goes to the log.
+static void guest_write(ik_frame *f, uint64_t fd, const uint8_t *bytes, size_t len) {
+    const int shown = (int)(len < 400 ? len : 400);
+    if (!owns_fd(fd) || !(is_data(fd_path(fd)) || is_pipe(fd))) {
+        ik_log("  output[%d]: %.*s\n", P->number, (int)(len < 511 ? len : 511), (const char *)bytes);
+        done(f, len);
+        return;
+    }
+    if (strstr(fd_path(fd), "/launchd.log")) // what launchd thinks is going on
+        ik_log("  launchd.log: %.*s\n", shown, (const char *)bytes);
+    else if (strstr(fd_path(fd), "/var/logs/") || strstr(fd_path(fd), "/Library/Logs/")) { // and services
+        const bool hushed = ik_hush(false);
+        ik_log("  %s: %.*s\n", strrchr(fd_path(fd), '/') + 1, shown, (const char *)bytes);
+        ik_hush(hushed);
+    }
+    ssize_t wrote = write((int)fd, bytes, len);
+    if (wrote < 0) fail(f, errno); else done(f, (uint64_t)wrote);
+}
+
 static const char *without_our_folder(const char *path) {
     const char *home = g_main_path, *slash = strrchr(home, '/'), *at = path;
     if (!P->managed || !slash) return path;
@@ -2551,24 +2570,23 @@ static void handle_syscall(ik_frame *f) {
         P->exit_called = true;
         ik_exit_guest((int)a);
     case 4: case 397: {
-        if (owns_fd(a) && (is_data(fd_path(a)) || is_pipe(a))) { // a real descriptor
-            static uint8_t chunk[1u << 16];
-            size_t len = c < sizeof chunk ? (size_t)c : sizeof chunk;
-            if (!copy_in(chunk, b, len)) { fail(f, EFAULT); return; }
-            if (strstr(fd_path(a), "/launchd.log")) // what launchd thinks is going on
-                ik_log("  launchd.log: %.*s\n", (int)(len < 400 ? len : 400), (const char *)chunk);
-            else if (strstr(fd_path(a), "/var/logs/")) // and usermanagerd
-                ik_log("  %s: %.*s\n", strrchr(fd_path(a), '/') + 1, (int)(len < 400 ? len : 400), (const char *)chunk);
-            ssize_t wrote = write((int)a, chunk, len);
-            if (wrote < 0) fail(f, errno); else done(f, (uint64_t)wrote);
-            return;
+        static uint8_t chunk[1u << 16];
+        size_t len = c < sizeof chunk ? (size_t)c : sizeof chunk;
+        if (len && !copy_in(chunk, b, len)) { fail(f, EFAULT); return; }
+        guest_write(f, a, chunk, len);
+        return;
+    }
+    case 121: case 412: { // writev(fd, parts, count). What does not fit counts as not written yet.
+        struct { uint64_t from, size; } parts[16];
+        static uint8_t whole[1u << 16];
+        size_t count = c < 16 ? (size_t)c : 16, len = 0;
+        if (!count || !copy_in(parts, b, count * sizeof parts[0])) { fail(f, count ? EFAULT : EINVAL); return; }
+        for (size_t i = 0; i < count && len < sizeof whole; i++) {
+            size_t part = parts[i].size < sizeof whole - len ? (size_t)parts[i].size : sizeof whole - len;
+            if (part && !copy_in(whole + len, parts[i].from, part)) { fail(f, EFAULT); return; }
+            len += part;
         }
-        char text[512];
-        size_t n = c < sizeof text - 1 ? (size_t)c : sizeof text - 1;
-        if (!copy_in(text, b, n)) { fail(f, EFAULT); return; }
-        text[n] = 0;
-        ik_log("  output[%d]: %s\n", P->number, text);
-        done(f, c);
+        guest_write(f, a, whole, len);
         return;
     }
     case 520: case 521: // (namespace, code, payload, size, reason string)
@@ -3767,6 +3785,9 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
     strlcpy(first.main_path, main_path, sizeof first.main_path);
     const char *program = strrchr(main_path, '/');
     first.sees_system = program && strcmp(program, "/metal.macho") == 0;
+#ifdef IK_HOST_TEST
+    first.sees_system |= program && strcmp(program, "/screen.macho") == 0; // a Mac's IOSurface wants an app's folder
+#endif
     strlcpy(g_dyld_path, dyld_path, sizeof g_dyld_path);
     g_processes[0] = &first;
     g_process_count = 1;

@@ -1123,7 +1123,9 @@ bool ik_iokit_message(const ik_iokit_request* message, uint64_t* result) {
   std::lock_guard<std::mutex> hold(g_lock);
   const auto it = g_objects.find(message->to);
   const bool ours = it != g_objects.end();
-  if (!ours && (!g_panel.width || !g_main_port || message->to != g_main_port)) return false;
+  // The display's framework also asks what is above our display, which is nothing.
+  const bool nothing = !ours && !message->to && g_panel.width && (message->id == 2879 || message->id == 2889);
+  if (!ours && !nothing && (!g_panel.width || !g_main_port || message->to != g_main_port)) return false;
 
   std::vector<uint8_t> bytes;
   Request rq;
@@ -1133,6 +1135,14 @@ bool ik_iokit_message(const ik_iokit_request* message, uint64_t* result) {
   if (readable) {
     bytes.resize(message->size);
     readable = ik_copy_in(bytes.data(), message->from, bytes.size()) && parse(bytes, rq);
+  }
+  if (nothing) {
+    if (readable) {
+      Reader rd(rq);
+      rd.cstr();
+      ik_log("  IOKit property %s of nothing\n", rd.cstr().c_str());
+    }
+    return false;
   }
   if (ours) {
     if (readable) serve(it->first, it->second, rq, out);
