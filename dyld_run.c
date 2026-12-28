@@ -2512,6 +2512,21 @@ static void handle_syscall(ik_frame *f) {
             f->x[0] = (uint64_t)kr;
             return;
         }
+        case -44: { // task_name_for_pid(task, pid, *name): a right that stands for a program
+            // runningboardd wants one of everybody it deals with. The guests are parts of
+            // Brew's processes, so it is the right that stands for the one they are in.
+            const sh_member *m = P->managed ? sh_member_with(S, (int)b) : NULL;
+            mach_port_t name = MACH_PORT_NULL;
+            kern_return_t kr = KERN_FAILURE;
+            if (m && !m->finished) {
+                kr = task_name_for_pid(mach_task_self(), m->real ? m->real : getpid(), &name);
+                if (kr != KERN_SUCCESS) kr = task_get_special_port(mach_task_self(), TASK_NAME_PORT, &name);
+            }
+            if (kr == KERN_SUCCESS && !copy_out(c, &name, sizeof name)) kr = KERN_INVALID_ADDRESS;
+            ik_log("  a name for %d: 0x%x (%d)\n", (int)b, name, kr);
+            f->x[0] = (uint64_t)kr;
+            return;
+        }
         default:
             if (!passes_to_kernel(num)) {
                 ik_log("  unimplemented trap\n");
@@ -4070,7 +4085,10 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
         for (int i = 0; i < seconds * 10 && !service.finished && !client->finished; i++) usleep(100000);
     }
     pthread_attr_destroy(&attr);
-    if (!client_path) for (int i = 0; i < seconds * 10 && !service.finished; i++) usleep(100000);
+    if (!client_path) for (int i = 0; i < seconds * 10 && !service.finished; i++) {
+        if (i && i % 100 == 0) ik_log("---- %d s of %d ----\n", i / 10, seconds); // tells a cut off run from a quiet one
+        usleep(100000);
+    }
     if (service.finished) ik_log("%s exited with code %d", exec_path, service.exit_code);
     else ik_log("%s is still running after %d s", exec_path, seconds);
     ik_log(", %d calls logged (+%d routine)\n", g_calls, g_quiet);

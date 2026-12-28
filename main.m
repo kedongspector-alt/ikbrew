@@ -22,6 +22,7 @@ extern const uint8_t screen_blob[], screen_blob_end[];
 static UIImageView *gScreen;
 static UIView *gPanel; // the display of a guest that uses iOS's own way to it
 static _Atomic int gShown;
+static UILabel *gStatus; // under the picture: how long a run still takes
 static BOOL gServices; // the pictures come from a service, among others whose log matters
 static _Atomic int gTap, gQuit;
 static _Atomic int32_t gTapX, gTapY;
@@ -98,6 +99,14 @@ static int readInput(int32_t point[2]) {
     gPanel.userInteractionEnabled = NO;
     gPanel.hidden = YES;
     [self.view addSubview:gPanel];
+
+    gStatus = [[UILabel alloc] initWithFrame:CGRectMake(16, self.view.bounds.size.height - 70, self.view.bounds.size.width - 32, 40)];
+    gStatus.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    gStatus.textColor = UIColor.lightGrayColor;
+    gStatus.font = [UIFont systemFontOfSize:13];
+    gStatus.numberOfLines = 2;
+    gStatus.textAlignment = NSTextAlignmentCenter;
+    [self.view addSubview:gStatus];
 
     UIButton *stop = [UIButton buttonWithType:UIButtonTypeSystem];
     [stop setTitle:@"Stop" forState:UIControlStateNormal];
@@ -352,7 +361,8 @@ static BOOL running; // one guest run at a time; main thread only
     int limit = seconds + (client ? 40 : 0); // a client waits for the service first
     self.output.text = [NSString stringWithFormat:@"running %@...", name];
     [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {
-        if (!running) { [timer invalidate]; return; }
+        if (!running) { [timer invalidate]; gStatus.text = @"The run is over. Tap Stop, then send trace.txt."; return; }
+        gStatus.text = [NSString stringWithFormat:@"%.0f s to go. Please leave Brew open.", MAX(0, limit + start.timeIntervalSinceNow)];
         self.output.text = [NSString stringWithFormat:@"running %@: %.0f s (up to about %d s)\nThe log appears here when it ends.",
             name, -start.timeIntervalSinceNow, limit];
     }];
