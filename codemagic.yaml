@@ -84,6 +84,10 @@ workflows:
           #!/bin/bash
           set -e
           cp /sbin/launchd mac/launchd
+          # First with files handled as a helper does.
+          IK_FORWARD=1 ./test_host launchd mac/launchd > forward.log 2>&1 && echo "launchd, files through Brew: ok" || {
+            echo "launchd, files through Brew: FAILED"; tail -150 forward.log; }
+          rm -rf mac/data
           ./test_host launchd mac/launchd || { echo "--- trace"; tail -500 trace.txt; sleep 8; python3 tools/crash_report.py; exit 1; }
       - name: Compile
         script: |
@@ -117,6 +121,7 @@ workflows:
       - metal-trace.txt
       - metal.log
       - screen.log
+      - forward.log
 
   # Takes a few of iOS's own programs out of the 26.2 firmware for the owner's
   # phone. Start it by hand. The result is an artifact of the private Codemagic
