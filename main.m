@@ -156,8 +156,8 @@ static BOOL running; // one guest run at a time; main thread only
     NSString *trace = [docs stringByAppendingPathComponent:@"trace.txt"];
     ik_set_trace_path(trace.fileSystemRepresentation);
     NSString *last = [NSString stringWithContentsOfFile:trace encoding:NSUTF8StringEncoding error:nil];
-    self.output.text = [NSString stringWithFormat:@"%@\n%@\n\nLast run:\n%@",
-        ik_jit_ready() ? @"JIT: ready" : @"JIT: off (enable with StikDebug)",
+    self.output.text = [NSString stringWithFormat:@"Brew build %s, version %@\n%@\n%@\n\nLast run:\n%@", IK_BUILD,
+        [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"], ik_jit_ready() ? @"JIT: ready" : @"JIT: off (enable with StikDebug)",
         ik_large_addresses() ? @"Address space: large" : @"Address space: small (one program at a time)", last ?: @"(none)"];
 
     UIButton *probe = [UIButton buttonWithType:UIButtonTypeSystem];

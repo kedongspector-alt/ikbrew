@@ -3,6 +3,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#ifndef IK_BUILD
+#define IK_BUILD "of unknown origin" // the build scripts say which commit it is
+#endif
+
 // True once a debugger has attached (CS_DEBUGGED), which is what JIT needs here.
 bool ik_jit_ready(void);
 

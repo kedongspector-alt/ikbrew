@@ -306,6 +306,7 @@ void ik_begin_log(char *log, size_t log_size) {
 
     if (g_trace_fd >= 0) close(g_trace_fd);
     g_trace_fd = g_trace_path[0] ? open(g_trace_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644) : -1;
+    ik_log("Brew build %s\n", IK_BUILD);
 }
 
 // Helpers write to the same file: with O_APPEND no line lands on another.
