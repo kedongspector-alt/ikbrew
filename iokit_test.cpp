@@ -57,7 +57,7 @@ struct Answer {
 
 static Answer ask_raw(uint32_t to, uint32_t id, std::vector<uint8_t> request, uint32_t room = 8192) {
   std::vector<uint8_t> into(room + 4);
-  ik_message m = {reinterpret_cast<uint64_t>(request.data()), reinterpret_cast<uint64_t>(into.data()),
+  ik_iokit_request m = {reinterpret_cast<uint64_t>(request.data()), reinterpret_cast<uint64_t>(into.data()),
                   static_cast<uint32_t>(request.size()), room, to, 0x1234, id};
   Answer a;
   a.ours = ik_iokit_message(&m, &a.result);

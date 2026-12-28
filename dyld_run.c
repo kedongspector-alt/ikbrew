@@ -653,7 +653,7 @@ static bool iokit_answers(ik_frame *f, uint32_t id) {
     struct { uint64_t from, into; uint32_t size, room; } where =
         { f->x[0], 0, (uint32_t)(f->x[2] >> 32), (uint32_t)f->x[6] };
     if ((f->x[1] & 0x100000000ull) && !copy_in(&where, f->x[0], sizeof where)) return false;
-    ik_message message = { .from = where.from, .size = where.size, .room = where.room,
+    ik_iokit_request message = { .from = where.from, .size = where.size, .room = where.room,
                            .to = (uint32_t)f->x[3], .reply = (uint32_t)(f->x[3] >> 32), .id = id };
     if (f->x[1] & 2 /* receive */) message.into = where.into ? where.into : where.from;
     uint64_t result;

@@ -26,11 +26,11 @@ typedef struct { // a message a guest sends, and where it waits for the answer
     uint64_t from, into;
     uint32_t size, room; // of the message, and for the answer
     uint32_t to, reply, id;
-} ik_message;
+} ik_iokit_request;
 
 // Answers a request to IOKit if it is about a service of ours. `result` is what the
 // message call then returns. False: it is for iOS.
-bool ik_iokit_message(const ik_message *message, uint64_t *result);
+bool ik_iokit_message(const ik_iokit_request *message, uint64_t *result);
 
 // The same for iokit_user_client_trap, a call without a message.
 bool ik_iokit_trap(uint32_t connection, uint64_t *result);

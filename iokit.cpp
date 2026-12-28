@@ -1117,7 +1117,7 @@ int ik_panel_frames(void) {
   return g_frames;
 }
 
-bool ik_iokit_message(const ik_message* message, uint64_t* result) {
+bool ik_iokit_message(const ik_iokit_request* message, uint64_t* result) {
   if (message->id < 2800 || message->id > 2899) return false;
   std::lock_guard<std::mutex> hold(g_lock);
   const auto it = g_objects.find(message->to);
