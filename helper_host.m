@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Starts Brew's helpers. iOS lets an app start its own extensions by name through
 // NSExtension, a private part of Foundation; each request gets its own process.
 #import <UIKit/UIKit.h>

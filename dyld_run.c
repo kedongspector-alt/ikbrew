@@ -1,9 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Runs a real dyld as the guest and records what it asks the kernel for. Only
 // enough calls are answered to keep it moving; the rest return an error and
 // show up in the log as the to-do list.
 #include "cache.h"
 #include "display.h"
 #include "ikernel.h"
+#include "iokit.h"
 #include "kernel_internal.h"
 #include "loader.h"
 #include "remote.h"
@@ -60,6 +62,9 @@ static bool copy_out(uint64_t to, const void *from, size_t len) {
     return vm_write(mach_task_self(), (vm_address_t)to, (vm_offset_t)from,
                     (mach_msg_type_number_t)len) == KERN_SUCCESS;
 }
+
+bool ik_copy_in(void *to, uint64_t from, size_t size) { return copy_in(to, from, size); }
+bool ik_copy_out(uint64_t to, const void *from, size_t size) { return copy_out(to, from, size); }
 
 static void done(ik_frame *f, uint64_t value) { f->x[0] = value; f->nzcv &= ~IK_CARRY; }
 static void fail(ik_frame *f, int err)       { f->x[0] = (uint64_t)err; f->nzcv |= IK_CARRY; }
@@ -640,6 +645,21 @@ static bool answered_locally(uint64_t message) {
     reply.ndr[4] = 1; // little endian integers, as in NDR_record
     reply.result = answer;
     return copy_out(message, &reply, sizeof reply);
+}
+
+// A request to IOKit about a service that Brew plays itself, such as the display.
+static bool iokit_answers(ik_frame *f, uint32_t id) {
+    // With MACH64_MSG_VECTOR the first argument describes the message instead.
+    struct { uint64_t from, into; uint32_t size, room; } where =
+        { f->x[0], 0, (uint32_t)(f->x[2] >> 32), (uint32_t)f->x[6] };
+    if ((f->x[1] & 0x100000000ull) && !copy_in(&where, f->x[0], sizeof where)) return false;
+    ik_message message = { .from = where.from, .size = where.size, .room = where.room,
+                           .to = (uint32_t)f->x[3], .reply = (uint32_t)(f->x[3] >> 32), .id = id };
+    if (f->x[1] & 2 /* receive */) message.into = where.into ? where.into : where.from;
+    uint64_t result;
+    if (!ik_iokit_message(&message, &result)) return false;
+    f->x[0] = result;
+    return true;
 }
 
 // host_get_exception_ports: who handles crashes of the whole system. The reply
@@ -2346,6 +2366,9 @@ static void handle_syscall(ik_frame *f) {
             // For mach_msg2 the send size is the upper half of the third argument.
             if (num == -47 && kept_reply(f)) return;
             uint32_t request_id = num == -47 && (f->x[1] & 1) ? (uint32_t)(f->x[4] >> 32) : 0;
+            if (request_id >= 2800 && request_id < 2900 && iokit_answers(f, request_id)) return;
+            uint64_t refusal;
+            if (num == -100 && ik_iokit_trap((uint32_t)a, &refusal)) { f->x[0] = refusal; return; }
             if ((request_id == XPC_CHECK_IN || request_id == XPC_LOOK_UP || request_id == XPC_EVENT_LIST ||
                  request_id == XPC_EVENT_POLL) && !P->managed && launchd_answers(f, request_id))
                 return;

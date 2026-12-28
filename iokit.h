@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// IOKit services that Brew plays for its guests. Everything iOS lets an app use, the
+// GPU above all, stays iOS's own: only what it refuses is answered here. The first
+// such service is the display (iokit.cpp).
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    uint32_t width, height, ppi;
+    void (*show)(uint32_t surface); // an IOSurface's id: it is on the screen from now on
+} ik_panel;
+
+// The guest's display. Without one there is no such service, and guests see iOS's own.
+void ik_set_panel(const ik_panel *panel);
+
+// How often `show` was called for this panel.
+int ik_panel_frames(void);
+
+typedef struct { // a message a guest sends, and where it waits for the answer
+    uint64_t from, into;
+    uint32_t size, room; // of the message, and for the answer
+    uint32_t to, reply, id;
+} ik_message;
+
+// Answers a request to IOKit if it is about a service of ours. `result` is what the
+// message call then returns. False: it is for iOS.
+bool ik_iokit_message(const ik_message *message, uint64_t *result);
+
+// The same for iokit_user_client_trap, a call without a message.
+bool ik_iokit_trap(uint32_t connection, uint64_t *result);
+
+// Guest memory, from dyld_run.c.
+bool ik_copy_in(void *to, uint64_t from, size_t size);
+bool ik_copy_out(uint64_t to, const void *from, size_t size);
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Milestones 11 and 12: launch a second program, talk to it over pipes, then
 // serve a Mach message sent to a name it looks up.
 #include <spawn.h>

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Milestone 12 probe: which of iOS's own programs could we try to run? Looks
 // for launchd, its service descriptions and a few small system programs.
 #include "ikernel.h"

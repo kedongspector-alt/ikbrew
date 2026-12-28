@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // What Brew and its helpers say to each other.
 #pragma once
 #import <Foundation/Foundation.h>

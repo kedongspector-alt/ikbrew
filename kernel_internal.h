@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Shared between the trap core (ikernel.c) and the dyld personality (dyld_run.c).
 #pragma once
 #include <stdbool.h>

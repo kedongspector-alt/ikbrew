@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The helper's side: joins Brew's bookkeeping, waits for JIT, then runs the guest
 // services Brew hands over. Files of the guest's own data are opened by Brew.
 #import <Foundation/Foundation.h>

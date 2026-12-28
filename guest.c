@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The test guest: a freestanding static executable with no libc and no dyld.
 // Exit code 0 only if every check passes; otherwise it names the failed check.
 typedef unsigned long u64;

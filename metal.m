@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Milestone 18 guest: a turning triangle drawn by the GPU with Apple's Metal.
 // It renders into a texture and copies that to the guest's screen. Every step is
 // announced, so a log shows how far the driver came.

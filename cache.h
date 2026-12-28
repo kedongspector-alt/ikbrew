@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The guest's shared cache: built from this system's cache files at a free
 // address, filled page by page on first touch.
 #pragma once

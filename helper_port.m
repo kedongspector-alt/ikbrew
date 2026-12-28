@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Mach messages between Brew and its helpers, the way Apple's services talk.
 #import "helper.h"
 #include <dlfcn.h>

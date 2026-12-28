@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The milestone 8 guest: Foundation objects, files in the guest's own folder,
 // and a second thread. Plain write() for output, so each step is visible.
 #import <Foundation/Foundation.h>

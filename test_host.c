@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Build-machine test: the sample guest must pass, and a dynamic binary must be
 // rejected rather than run.
 #include "display.h"
 #include "ikernel.h"
+#include "iokit.h"
+#include <IOSurface/IOSurfaceRef.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,8 +24,46 @@ static int scripted_input(int32_t point[2]) {
     return g_frames >= 30 ? IK_INPUT_QUIT : IK_INPUT_NONE;
 }
 
+// The display of the "screen" test. Every picture must be a whole one of ours.
+static ik_panel g_panel = { .width = 390, .height = 844, .ppi = 153 };
+static int g_bad;
+
+static void check_surface(uint32_t surface) {
+    if (++g_frames == 5) ik_mute_log(true);
+    IOSurfaceRef picture = IOSurfaceLookup(surface);
+    if (!picture || IOSurfaceGetWidth(picture) != g_panel.width || IOSurfaceGetHeight(picture) != g_panel.height) {
+        g_bad++;
+    } else {
+        IOSurfaceLock(picture, kIOSurfaceLockReadOnly, NULL);
+        const uint8_t *base = IOSurfaceGetBaseAddress(picture);
+        int sun = 0;
+        for (size_t y = 0; y < g_panel.height; y++) {
+            const uint32_t *row = (const uint32_t *)(base + y * IOSurfaceGetBytesPerRow(picture));
+            for (size_t x = 0; x < g_panel.width; x++) sun += row[x] == 0xFFFFD060u;
+        }
+        if (*(const uint32_t *)base != 0xFF1C1740u || sun < 1000) g_bad++;
+        if (sun > g_lit) g_lit = sun;
+        IOSurfaceUnlock(picture, kIOSurfaceLockReadOnly, NULL);
+    }
+    if (picture) CFRelease(picture);
+}
+
 int main(int argc, char **argv) {
     static char log[8192];
+    if (argc == 3 && strcmp(argv[1], "screen") == 0) {
+        static char big[1 << 20];
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        g_panel.show = check_surface;
+        ik_set_panel(&g_panel);
+        ik_set_display(&(ik_display){ count_frame, scripted_input });
+        ik_set_trace_path("trace.txt");
+        bool ended = ik_run_dyld("/usr/lib/dyld", argv[2], big, sizeof big);
+        bool good = ended && g_frames >= 30 && !g_bad && ik_panel_frames() == g_frames;
+        printf("--- screen\n%s\nscreen: %d pictures, %d bad, %d pixels of sun: %s\n", big, g_frames, g_bad, g_lit,
+               good ? "PASS" : "FAILED");
+        fflush(stdout);
+        _exit(good ? 0 : 1);
+    }
     if (argc == 3 && strcmp(argv[1], "metal") == 0) {
         static char big[1 << 20];
         setvbuf(stdout, NULL, _IOLBF, 0);

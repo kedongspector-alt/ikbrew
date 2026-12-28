@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Static Mach-O loader. Code is written through a RW alias and run from the RX
 // view (the only method that works on the test phone). No dyld and no rebasing:
 // the guest must be position independent with no absolute pointers in its data.

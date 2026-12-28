@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Follows made-up messages between two processes, 10 (Brew) and 20 (a helper),
 // whose names for the same port differ, and checks who is taken for the sender.
 #include "shared.h"

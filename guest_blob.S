@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Carries the built guest inside the app binary, so the sideload signer never
 // sees it as a second Mach-O. The app writes it out to a file and loads that.
 .section __DATA,__const
@@ -63,3 +64,10 @@ _metal_blob_end:
 _prefs_blob:
     .incbin "prefs.macho"
 _prefs_blob_end:
+
+.globl _screen_blob
+.globl _screen_blob_end
+.p2align 3
+_screen_blob:
+    .incbin "screen.macho"
+_screen_blob_end:

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Milestone 19: use iOS's settings service. Run once to store a setting and,
 // as another program, once more to read it back ("read" as its argument).
 #include <CoreFoundation/CoreFoundation.h>

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Milestone 15: use one of iOS's own services. Finds notifyd by name, keeps a
 // value in it, then posts a notification and waits for it to come back.
 #include <dispatch/dispatch.h>

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The mini kernel: runs a loaded guest and answers its system calls.
 #include "ikernel.h"
 #include "loader.h"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Brew's side of a helper that runs guest services: starts it, has JIT switched on
 // for it, shares the bookkeeping, hands services over and opens files for it.
 #import <UIKit/UIKit.h>

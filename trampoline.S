@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Saves the guest's caller-saved state (a syscall must preserve it), calls
 // ik_dispatch(frame), restores. Frame: x0-x17, lr, nzcv, q0-q31 = 672 bytes.
 .text

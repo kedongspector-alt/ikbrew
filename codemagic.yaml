@@ -33,17 +33,21 @@ workflows:
             -framework Foundation -framework Metal metal.m -o metal.macho
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall \
             -framework CoreFoundation prefs.m -o prefs.macho
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall \
+            -framework CoreFoundation -framework IOSurface screen.c -o screen.macho
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation -framework Metal \
             metal.m -o mac/metal.macho
+          xcrun -sdk macosx clang -arch arm64 -O1 -Wall -framework CoreFoundation -framework IOSurface \
+            screen.c -o mac/screen.macho
       - name: Test the loader on this Mac
         ignore_failure: true # notifyd's malloc aborts here; Brew.ipa is still wanted
         script: |
           #!/bin/bash
           set -e
-          xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
-            ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S test_host.c -framework CoreFoundation -o test_host
+          bash build_test_host.sh
           cp /usr/sbin/notifyd mac/notifyd
           xcrun -sdk macosx clang -arch arm64 -O1 -Wall shared.c shared_test.c -o shared_test && ./shared_test
+          xcrun -sdk macosx clang++ -arch arm64 -std=c++20 -g -O1 -Wall -fsanitize=address,undefined iokit_test.cpp -o iokit_test && ./iokit_test
           # The full log is an artifact; only the results are shown here.
           code=0
           ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho > test.log 2>&1 || code=$?
@@ -52,6 +56,14 @@ workflows:
           fi
           grep -E '^--- |^host build|^cache: |FAULT|^(pc|lr) is|ended with code|client|gfx frames|^exception' test.log || true
           echo "tests exited with code $code"
+          exit $code
+      - name: Show pictures on the display
+        ignore_failure: true
+        script: |
+          #!/bin/bash
+          ./test_host screen mac/screen.macho > screen.log 2>&1
+          code=$?
+          grep -E '^screen: |IOKit|disp0 call|display: |FAULT|ended with' screen.log | head -80 || true
           exit $code
       - name: Draw with this Mac's GPU
         ignore_failure: true
@@ -78,16 +90,17 @@ workflows:
           #!/bin/bash
           set -e
           mkdir -p Payload/Brew.app
+          xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 -std=c++20 -O1 -Wall -c iokit.cpp -o iokit.o
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
-            -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreFoundation \
-            main.m helper_host.m helper_link.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S guest_blob.S -o Payload/Brew.app/Brew
+            -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreFoundation -framework QuartzCore -framework IOSurface -lc++ \
+            main.m helper_host.m helper_link.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S guest_blob.S iokit.o -o Payload/Brew.app/Brew
           cp Info.plist Payload/Brew.app/
           # The helper: a second process of Brew, as an app extension.
           HELPER=Payload/Brew.app/PlugIns/BrewHelper.appex
           mkdir -p $HELPER
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
-            -fobjc-arc -O1 -Wall -fapplication-extension -e _NSExtensionMain -framework Foundation -framework CoreFoundation \
-            helper.m helper_serve.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S guest_blob.S -o $HELPER/BrewHelper
+            -fobjc-arc -O1 -Wall -fapplication-extension -e _NSExtensionMain -framework Foundation -framework CoreFoundation -lc++ \
+            helper.m helper_serve.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S guest_blob.S iokit.o -o $HELPER/BrewHelper
           cp helper-Info.plist $HELPER/Info.plist
           plutil -lint $HELPER/Info.plist Payload/Brew.app/Info.plist
           codesign -f -s - --entitlements Brew.entitlements $HELPER
@@ -103,6 +116,7 @@ workflows:
       - test.log
       - metal-trace.txt
       - metal.log
+      - screen.log
 
   # Takes a few of iOS's own programs out of the 26.2 firmware for the owner's
   # phone. Start it by hand. The result is an artifact of the private Codemagic

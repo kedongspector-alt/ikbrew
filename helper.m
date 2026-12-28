@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Brew's helper: an app extension, so a process of its own with addresses of its
 // own. For now it only reports what iOS gives it: JIT, addresses, memory, and
 // whether it can reach Brew's folder and Brew itself. See helper_host.m.

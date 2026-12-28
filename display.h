@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The guest's screen: a framebuffer it draws into and three calls of our own.
 // This is ikbrew's channel, not an iOS interface.
 #pragma once

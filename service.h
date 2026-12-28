@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ikbrew's stand-in for launchd's name lookup. These are our own calls, not the
 // bootstrap_* interface Apple's programs use. All guest processes live in one
 // host process, so a Mach port name means the same thing in each of them.

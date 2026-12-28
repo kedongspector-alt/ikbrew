@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #import <UIKit/UIKit.h>
 #include "display.h"
 #include "helper.h"
 #include <stdatomic.h>
 #include "ikernel.h"
+#include "iokit.h"
+#import <IOSurface/IOSurfaceRef.h>
 
 extern const uint8_t guest_blob[], guest_blob_end[];
 extern const uint8_t hello_blob[], hello_blob_end[];
@@ -12,9 +15,12 @@ extern const uint8_t parent_blob[], parent_blob_end[], child_blob[], child_blob_
 extern const uint8_t notify_blob[], notify_blob_end[];
 extern const uint8_t metal_blob[], metal_blob_end[];
 extern const uint8_t prefs_blob[], prefs_blob_end[];
+extern const uint8_t screen_blob[], screen_blob_end[];
 
 // Shared between the UI thread and the guest's thread.
 static UIImageView *gScreen;
+static UIView *gPanel; // the display of a guest that uses iOS's own way to it
+static _Atomic int gShown;
 static _Atomic int gTap, gQuit;
 static _Atomic int32_t gTapX, gTapY;
 
@@ -30,6 +36,18 @@ static void presentFrame(const uint32_t *pixels, int width, int height) {
         CGImageRelease(image);
         CGDataProviderRelease(provider);
         CGColorSpaceRelease(space);
+    });
+}
+
+// A guest gave the display a new picture.
+static void showSurface(uint32_t surface) {
+    if (++gShown == 5) { ik_log("drawing goes on; not logged from here\n"); ik_mute_log(true); }
+    IOSurfaceRef picture = IOSurfaceLookup(surface);
+    if (!picture) { ik_log("  display: there is no surface 0x%x\n", surface); return; }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gPanel.hidden = NO;
+        gPanel.layer.contents = (__bridge id)picture;
+        CFRelease(picture);
     });
 }
 
@@ -55,6 +73,13 @@ static int readInput(int32_t point[2]) {
     gScreen.userInteractionEnabled = YES;
     [gScreen addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapped:)]];
     [self.view addSubview:gScreen];
+
+    gPanel = [[UIView alloc] initWithFrame:self.view.bounds];
+    gPanel.autoresizingMask = gScreen.autoresizingMask;
+    gPanel.layer.contentsGravity = kCAGravityResizeAspect;
+    gPanel.userInteractionEnabled = NO;
+    gPanel.hidden = YES;
+    [self.view addSubview:gPanel];
 
     UIButton *stop = [UIButton buttonWithType:UIButtonTypeSystem];
     [stop setTitle:@"Stop" forState:UIControlStateNormal];
@@ -148,6 +173,10 @@ static BOOL running; // one guest run at a time; main thread only
     [metal setTitle:@"Run Metal" forState:UIControlStateNormal];
     [metal addTarget:self action:@selector(runMetal) forControlEvents:UIControlEventTouchUpInside];
 
+    UIButton *screen = [UIButton buttonWithType:UIButtonTypeSystem];
+    [screen setTitle:@"Test the screen (IOKit)" forState:UIControlStateNormal];
+    [screen addTarget:self action:@selector(runScreen) forControlEvents:UIControlEventTouchUpInside];
+
     UIButton *settings = [UIButton buttonWithType:UIButtonTypeSystem];
     [settings setTitle:@"Settings through cfprefsd" forState:UIControlStateNormal];
     [settings addTarget:self action:@selector(runSettings) forControlEvents:UIControlEventTouchUpInside];
@@ -164,7 +193,7 @@ static BOOL running; // one guest run at a time; main thread only
     [helpers setTitle:@"Test helpers" forState:UIControlStateNormal];
     [helpers addTarget:self action:@selector(testHelpers) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, two, apple, notify, first, both, settings, far, all, helpers, self.output]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, screen, two, apple, notify, first, both, settings, far, all, helpers, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -218,6 +247,16 @@ static BOOL running; // one guest run at a time; main thread only
 
 - (void)runMetal {
     [self draw:metal_blob length:(NSUInteger)(metal_blob_end - metal_blob) name:@"metal.macho"];
+}
+
+// The guest sees a display of the phone's own size, through IOKit.
+- (void)runScreen {
+    if (running) return;
+    CGSize pixels = UIScreen.mainScreen.nativeBounds.size;
+    ik_panel panel = { (uint32_t)pixels.width, (uint32_t)pixels.height, 458, showSurface }; // 458: iPhone 12 Pro Max
+    gShown = 0;
+    ik_set_panel(&panel);
+    [self draw:screen_blob length:(NSUInteger)(screen_blob_end - screen_blob) name:@"screen.macho"];
 }
 
 - (void)draw:(const uint8_t *)blob length:(NSUInteger)length name:(NSString *)name {
@@ -316,6 +355,7 @@ static BOOL running; // one guest run at a time; main thread only
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         static char log[1 << 20];
         ik_run_dyld(dyld.fileSystemRepresentation, program.fileSystemRepresentation, log, sizeof log);
+        ik_set_panel(NULL);
         dispatch_async(dispatch_get_main_queue(), ^{ // nothing left to watch
             if (self.presentedViewController) [self dismissViewControllerAnimated:YES completion:nil];
         });

@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Build-machine test of iokit.cpp on its own: requests as IOKitLib writes them, and a
+// good many broken ones.
+#include "iokit.cpp"
+
+#include <cstdarg>
+#include <random>
+
+static bool g_loud = true;
+void ik_log(const char* format, ...) {
+  if (!g_loud) return;
+  va_list args;
+  va_start(args, format);
+  vprintf(format, args);
+  va_end(args);
+}
+bool ik_copy_in(void* to, uint64_t from, size_t size) {
+  vm_size_t got = 0;
+  return vm_read_overwrite(mach_task_self(), from, size, reinterpret_cast<vm_address_t>(to), &got) == KERN_SUCCESS;
+}
+bool ik_copy_out(uint64_t to, const void* from, size_t size) {
+  return vm_write(mach_task_self(), to, reinterpret_cast<vm_offset_t>(from),
+                  static_cast<mach_msg_type_number_t>(size)) == KERN_SUCCESS;
+}
+
+static int g_failed = 0;
+#define CHECK(what) do { if (!(what)) { printf("FAILED line %d: %s\n", __LINE__, #what); ++g_failed; } } while (0)
+
+static uint32_t g_shown = 0;
+static int g_shows = 0;
+static void show(uint32_t surface) { g_shown = surface; ++g_shows; }
+
+struct Data {  // a request's data
+  std::vector<uint8_t> b;
+  Data& raw(const void* p, size_t n) {
+    const auto* from = static_cast<const uint8_t*>(p);
+    if (n) b.insert(b.end(), from, from + n);
+    while (b.size() & 3) b.push_back(0);
+    return *this;
+  }
+  Data& u32(uint32_t v) { return raw(&v, 4); }
+  Data& u64(uint64_t v) { return raw(&v, 8); }
+  Data& bytes(const std::string& s) { return u32(static_cast<uint32_t>(s.size())).raw(s.data(), s.size()); }
+  Data& cstr(const std::string& s) { return u32(0).bytes(s + '\0'); }
+};
+
+struct Answer {
+  bool ours = false;
+  uint64_t result = 0;
+  int32_t ret = 0;
+  std::vector<uint32_t> ports;
+  std::string memory;  // of a memory descriptor
+  std::vector<uint8_t> data;
+  uint32_t u32(size_t at) const { uint32_t v = 0; if (at + 4 <= data.size()) memcpy(&v, data.data() + at, 4); return v; }
+  uint64_t u64(size_t at) const { uint64_t v = 0; if (at + 8 <= data.size()) memcpy(&v, data.data() + at, 8); return v; }
+};
+
+static Answer ask_raw(uint32_t to, uint32_t id, std::vector<uint8_t> request, uint32_t room = 8192) {
+  std::vector<uint8_t> into(room + 4);
+  ik_message m = {reinterpret_cast<uint64_t>(request.data()), reinterpret_cast<uint64_t>(into.data()),
+                  static_cast<uint32_t>(request.size()), room, to, 0x1234, id};
+  Answer a;
+  a.ours = ik_iokit_message(&m, &a.result);
+  if (!a.ours || a.result) return a;
+  mach_msg_header_t head;
+  memcpy(&head, into.data(), sizeof head);
+  CHECK(head.msgh_id == static_cast<int>(id + 100) && head.msgh_size <= room && head.msgh_local_port == 0x1234);
+  size_t at = sizeof head;
+  if (head.msgh_bits & MACH_MSGH_BITS_COMPLEX) {
+    uint32_t count;
+    memcpy(&count, &into[at], 4);
+    at += 4;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (into[at + 11] == MACH_MSG_PORT_DESCRIPTOR) {
+        uint32_t name;
+        memcpy(&name, &into[at], 4);
+        a.ports.push_back(name);
+        at += 12;
+      } else {
+        uint64_t address;
+        uint32_t size;
+        memcpy(&address, &into[at], 8);
+        memcpy(&size, &into[at + 12], 4);
+        if (size) {
+          a.memory.assign(reinterpret_cast<const char*>(address), size);
+          vm_deallocate(mach_task_self(), address, size);
+        }
+        at += 16;
+      }
+    }
+    at += 8;
+  } else {
+    memcpy(&a.ret, &into[at + 8], 4);
+    at += 12;
+  }
+  if (at < head.msgh_size) a.data.assign(into.begin() + static_cast<long>(at), into.begin() + head.msgh_size);
+  return a;
+}
+
+static Answer ask(uint32_t to, uint32_t id, const Data& data = {}, const std::vector<uint32_t>& ports = {}) {
+  Data m;
+  m.b.resize(sizeof(mach_msg_header_t));
+  if (!ports.empty()) {
+    m.b[3] = 0x80;  // MACH_MSGH_BITS_COMPLEX
+    m.u32(static_cast<uint32_t>(ports.size()));
+    for (uint32_t p : ports) m.u32(p).u32(0).u32(MACH_MSG_TYPE_COPY_SEND << 16);
+  }
+  if (!data.b.empty()) m.u64(0x100000000).raw(data.b.data(), data.b.size());
+  return ask_raw(to, id, m.b);
+}
+
+static Answer call(uint32_t connection, uint32_t selector, const std::vector<uint64_t>& numbers, const std::string& bytes,
+                   uint32_t numbers_out, uint32_t bytes_out) {
+  Data d;
+  d.u32(selector).u32(static_cast<uint32_t>(numbers.size()));
+  for (uint64_t n : numbers) d.u64(n);
+  d.bytes(bytes).u64(0).u64(0).u32(bytes_out).u32(numbers_out).u64(0).u64(0);
+  return ask(connection, 2865, d);
+}
+
+static std::string xml_for(const char* cls) {
+  return std::string("<dict><key>IOProviderClass</key><string>") + cls + "</string></dict>";
+}
+
+int main() {
+  const uint32_t main_port = find_main_port();
+  CHECK(main_port != 0);
+  CHECK(!ask(main_port, 2873, Data().cstr(xml_for("IOMobileFramebuffer"))).ours);  // no display yet
+
+  ik_panel panel = {390, 844, 153, show};
+  ik_set_panel(&panel);
+  Answer a = ask(main_port, 2873, Data().cstr(xml_for("IOMobileFramebuffer")));
+  CHECK(a.ours && a.ports.size() == 1 && a.ports[0]);
+  const uint32_t display = a.ports.empty() ? 0 : a.ports[0];
+
+  // The same in binary, as newer versions ask.
+  std::vector<uint8_t> binary = serialize(dictionary({{"IOProviderClass", text("IOMobileFramebufferShim")}}));
+  a = ask(main_port, 2880, Data().bytes(std::string(binary.begin(), binary.end())));
+  CHECK(a.ours && a.ports.size() == 1 && a.ports[0] == display);
+
+  // The rest is iOS's.
+  for (const char* cls : {"IOService", "AGXAccelerator", "IOSurfaceRoot", "AppleKeyStore"})
+    CHECK(!ask(main_port, 2873, Data().cstr(xml_for(cls))).ours);
+  CHECK(!ask(main_port, 2809, Data().cstr("IOService:/")).ours);
+  CHECK(!ask(mach_task_self(), 2873, Data().cstr(xml_for("IOMobileFramebuffer"))).ours);
+
+  // An iterator, and news of what is there already.
+  for (uint32_t id : {2804u, 2884u}) {
+    Data d = id == 2804 ? Data().cstr(xml_for("IOMobileFramebuffer"))
+                        : Data().cstr("IOServiceFirstMatch").bytes(std::string(binary.begin(), binary.end()));
+    a = ask(main_port, id, d);
+    CHECK(a.ours && a.ports.size() == 1 && a.ports[0]);
+    const uint32_t all = a.ports.empty() ? 0 : a.ports[0];
+    a = ask(all, 2802);
+    CHECK(a.ports.size() == 1 && a.ports[0] == display);
+    a = ask(all, 2802);
+    CHECK(a.ports.size() == 1 && a.ports[0] == 0);
+  }
+
+  a = ask(display, 2800);
+  CHECK(a.ret == 0 && a.data.size() > 8 && !strcmp(reinterpret_cast<const char*>(&a.data[8]), "IOMobileFramebufferShim"));
+  CHECK(ask(display, 2801, Data().cstr("IOService")).u32(0) == 1);
+  CHECK(ask(display, 2801, Data().cstr("IOHIDSystem")).u32(0) == 0);
+  CHECK(ask(display, 2871).u64(0) == 0x1FFFF0001);
+
+  Value v;
+  a = ask(display, 2879, Data().cstr("IOService").cstr("IOMFBNumLayers").u32(0));
+  CHECK(!a.memory.empty() && a.u32(0) == a.memory.size() && parse_matching(a.memory, &v) &&
+        v.get("MaxNumLayers") && v.get("MaxNumLayers")->num == 1);
+  CHECK(ask(display, 2879, Data().cstr("IOService").cstr("no such thing").u32(0)).ret == kIOReturnNotFound);
+  std::vector<uint8_t> buffer(4096);
+  a = ask(display, 2888, Data().u64(reinterpret_cast<uint64_t>(buffer.data())).u64(buffer.size()));
+  v = {};
+  CHECK(a.u64(0) > 0 && a.u64(0) <= buffer.size() &&
+        parse_matching(std::string(buffer.begin(), buffer.begin() + static_cast<long>(a.u64(0))), &v) && v.dict.size() == 5);
+  a = ask(display, 2811);
+  v = {};
+  CHECK(!a.memory.empty() && parse_matching(a.memory, &v) && v.get("IOMFBDisplayExternal") && !v.get("IOMFBDisplayExternal")->b);
+
+  // The display's client.
+  a = ask(display, 2862, Data().u32(0).u64(0x100000000).u32(0), {mach_task_self()});
+  CHECK(a.ports.size() == 1 && a.ports[0] && a.u32(0) == 0);
+  const uint32_t client = a.ports.empty() ? 0 : a.ports[0];
+  a = call(client, 8, {}, "", 2, 0);
+  CHECK(a.ret == 0 && a.u32(0) == 0 && a.u32(4) == 2 && a.u64(8) == 390 && a.u64(16) == 844 && a.data.size() == 32);
+  a = call(client, 29, {}, "", 0, 8);
+  CHECK(a.ret == 0 && a.u32(0) == 8);
+  for (size_t place : {size_t{0x98}, size_t{0xd8}, size_t{0x120}}) {
+    a = call(client, 4, {}, "", 1, 0);
+    const auto id = static_cast<uint32_t>(a.u64(8));
+    CHECK(id > kFirstSwap);
+    std::string state(0x800, '\0');
+    const uint32_t surface = 0x40 + static_cast<uint32_t>(place);
+    memcpy(&state[place], &id, 4);
+    memcpy(&state[place + 4], &surface, 4);
+    const int before = g_shows;
+    CHECK(call(client, 5, {}, state, 0, 0).ret == 0 && g_shown == surface && g_shows == before + 1);
+    CHECK(call(client, 5, {}, std::string(0x800, '\0'), 0, 0).ret != 0 && g_shows == before + 1);
+  }
+  CHECK(ik_panel_frames() == 3);
+  uint64_t result = 0;
+  CHECK(ik_iokit_trap(client, &result) && result == 0xe00002c7);
+  CHECK(!ik_iokit_trap(mach_task_self(), &result));
+
+  // Objects nobody holds any more are cleared away; the ones in use are not.
+  g_loud = false;
+  for (int i = 0; i < 2000; ++i) {
+    a = ask(display, 2813, Data().cstr("IOService"));
+    CHECK(a.ports.size() == 1 && mach_port_deallocate(mach_task_self(), a.ports[0]) == KERN_SUCCESS);
+  }
+  CHECK(g_objects.size() < 300 && g_objects.count(display) && g_objects.count(client));
+
+  // Too little room for the answer, and requests cut short or full of nonsense.
+  CHECK(ask_raw(display, 2800, std::vector<uint8_t>(24), 30).result == MACH_RCV_TOO_LARGE);
+  std::mt19937 random(1);
+  for (int i = 0; i < 60000; ++i) {
+    std::vector<uint8_t> junk(random() % 200);
+    for (uint8_t& b : junk) b = random() % 3 ? 0 : static_cast<uint8_t>(random());
+    if (junk.size() > 16 && random() % 2) memset(junk.data(), 0, 16);  // more often not complex
+    // Rights named in junk must not be real ones of this process.
+    if (junk.size() > 3) junk[3] &= 0x7f;
+    const uint32_t to[] = {display, client, main_port};
+    a = ask_raw(to[random() % 3], 2800 + random() % 100, junk);
+    for (uint32_t p : a.ports)
+      if (p && p != display) mach_port_deallocate(mach_task_self(), p);
+  }
+  for (int i = 0; i < 20000; ++i) {  // and property lists with a byte or two wrong
+    std::string s = i % 2 ? std::string(binary.begin(), binary.end()) : xml_for("IOMobileFramebuffer");
+    for (int n = 0; n < 2; ++n) s[random() % s.size()] = static_cast<char>(random());
+    s.resize(random() % (s.size() + 1));
+    v = {};
+    parse_matching(s, &v);
+  }
+  CHECK(g_objects.count(display) && g_objects.count(client));
+
+  ik_set_panel(nullptr);
+  CHECK(!ask(main_port, 2873, Data().cstr(xml_for("IOMobileFramebuffer"))).ours);
+  puts(g_failed ? "iokit: FAILED" : "iokit: ok");
+  return g_failed != 0;
+}

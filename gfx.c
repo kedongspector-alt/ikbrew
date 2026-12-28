@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Milestone 10 guest: balls bouncing on a screen, drawn with CoreGraphics.
 // Tap to add one. Runs until the host asks it to quit.
 #include <CoreGraphics/CoreGraphics.h>

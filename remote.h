@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Guest programs in more than one of Brew's processes. launchd stays in Brew; a
 // service it starts can run in a helper. The two sides are joined by the shared
 // state (shared.h) and by what the app fills in here (helper_link.m).

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // What Brew and its helpers know together. It lies in memory all of them map, so
 // it holds no pointers. Guest programs run in several of Brew's processes, but
 // launchd must see one system: one set of process numbers, users and senders.
