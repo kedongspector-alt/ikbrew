@@ -3852,11 +3852,8 @@ static void write_users(void) {
     }
 }
 
-// backboardd takes it that the Apple logo is on the screen since the phone was switched on,
-// and keeps the window server from changing the screen until SpringBoard has started. It has
-// a setting for doing without the logo. The setting's key is in a framework: one of these.
-static void hide_boot_logo(void) {
-    static const char file[] = "/data/private/var/mobile/Library/Preferences/com.apple.backboardd.plist";
+// Adds to one of the guest's settings files, and keeps what else is in it.
+static bool add_settings(const char *file, CFDictionaryRef more) {
     static uint8_t bytes[1u << 16];
     CFMutableDictionaryRef settings = NULL;
     int fd = open(host_path(file), O_RDONLY);
@@ -3864,11 +3861,16 @@ static void hide_boot_logo(void) {
     if (fd >= 0) close(fd);
     CFDataRef data = n > 0 && n < (ssize_t)sizeof bytes ? CFDataCreate(NULL, bytes, n) : NULL;
     CFPropertyListRef old = data ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
-    if (n > 0 && !old) { ik_log("backboardd's settings cannot be read; left alone\n"); if (data) CFRelease(data); return; }
+    if (data) CFRelease(data);
+    if (n > 0 && !old) { ik_log("%s cannot be read; left alone\n", file); return false; }
     if (old && CFGetTypeID(old) == CFDictionaryGetTypeID()) settings = CFDictionaryCreateMutableCopy(NULL, 0, old);
     if (!settings) settings = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(settings, CFSTR("BKHideAppleLogoOnLaunch"), kCFBooleanTrue);
-    CFDictionarySetValue(settings, CFSTR("hideAppleLogoOnLaunch"), kCFBooleanTrue);
+    const CFIndex count = CFDictionaryGetCount(more);
+    const void *keys[16], *values[16];
+    if (count <= 16) {
+        CFDictionaryGetKeysAndValues(more, keys, values);
+        for (CFIndex i = 0; i < count; i++) CFDictionarySetValue(settings, keys[i], values[i]);
+    }
     CFDataRef made = CFPropertyListCreateData(NULL, settings, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
     bool ok = false;
     if (made) {
@@ -3877,10 +3879,81 @@ static void hide_boot_logo(void) {
         if (fd >= 0) close(fd);
         CFRelease(made);
     }
-    ik_log("backboardd is told to do without the Apple logo: %s\n", ok ? "ok" : strerror(errno));
     CFRelease(settings);
     if (old) CFRelease(old);
-    if (data) CFRelease(data);
+    return ok;
+}
+
+#define PREFERENCES "/data/private/var/mobile/Library/Preferences/"
+#define MANAGED     "/data/private/var/Managed Preferences/mobile/" // as from a company's profile: programs do not change these
+
+static CFMutableDictionaryRef new_settings(void) {
+    return CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+}
+
+// backboardd takes it that the Apple logo is on the screen since the phone was switched on,
+// and keeps the window server from changing the screen until SpringBoard has started. It has
+// a setting for doing without the logo. The setting's key is in a framework: one of these.
+static void hide_boot_logo(void) {
+    CFMutableDictionaryRef settings = new_settings();
+    CFDictionarySetValue(settings, CFSTR("BKHideAppleLogoOnLaunch"), kCFBooleanTrue);
+    CFDictionarySetValue(settings, CFSTR("hideAppleLogoOnLaunch"), kCFBooleanTrue);
+    const bool ok = add_settings(PREFERENCES "com.apple.backboardd.plist", settings);
+    ik_log("backboardd is told to do without the Apple logo: %s\n", ok ? "ok" : strerror(errno));
+    CFRelease(settings);
+}
+
+static void put_number(CFMutableDictionaryRef settings, CFStringRef key, int value) {
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &value);
+    CFDictionarySetValue(settings, key, number);
+    CFRelease(number);
+}
+
+// What a phone looks like that has been set up, so that SpringBoard goes to the Home Screen:
+// the first greeting is over, the screen does not lock, pictures have eight bits a color, and
+// nothing is left to move over from an older iOS. The keys are Apple's; which ones it takes
+// is from iDroid (tools/fwprep/data.go).
+static void ready_for_home_screen(void) {
+    CFMutableDictionaryRef greeting = new_settings();
+    static const char *const done[] = { "SetupDone", "SetupFinishedAllSteps", "ForceNoBuddy", "HSA2UpgradeMiniBuddy3Ran", "PaymentMiniBuddy4Ran" };
+    for (size_t i = 0; i < sizeof done / sizeof done[0]; i++) {
+        CFStringRef key = CFStringCreateWithCString(NULL, done[i], kCFStringEncodingUTF8);
+        CFDictionarySetValue(greeting, key, kCFBooleanTrue);
+        CFRelease(key);
+    }
+    CFDictionarySetValue(greeting, CFSTR("SetupState"), CFSTR("SetupUsingAssistant"));
+    CFDictionarySetValue(greeting, CFSTR("Language"), CFSTR("en-US"));
+    CFDictionarySetValue(greeting, CFSTR("Locale"), CFSTR("en_US"));
+    put_number(greeting, CFSTR("SetupVersion"), 11);
+    put_number(greeting, CFSTR("setupMigratorVersion"), 13);
+    CFDateRef day = CFDateCreate(NULL, 800000000.0); // some day in 2026
+    CFDictionarySetValue(greeting, CFSTR("SetupLastExit"), day);
+    bool ok = add_settings(PREFERENCES "com.apple.purplebuddy.plist", greeting);
+
+    CFMutableDictionaryRef home = new_settings(), global = new_settings();
+    CFDictionarySetValue(home, CFSTR("SBDontLockEver"), kCFBooleanTrue);
+    CFDictionarySetValue(global, CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse);
+    ok = add_settings(MANAGED "com.apple.springboard.plist", home) && ok;
+    ok = add_settings(MANAGED ".GlobalPreferences.plist", global) && ok;
+
+    char text[32] = "";
+    size_t length = sizeof text;
+    if (sysctlbyname("kern.osversion", text, &length, NULL, 0) == 0 && text[0]) {
+        CFStringRef build = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
+        CFMutableDictionaryRef moved = new_settings(), result = new_settings(), kept = new_settings();
+        CFDictionarySetValue(result, CFSTR("buildVersion"), build);
+        CFDictionarySetValue(result, CFSTR("success"), kCFBooleanTrue);
+        CFDictionarySetValue(kept, CFSTR("buildVersion"), build);
+        CFDictionarySetValue(kept, CFSTR("EraseIsRapidReturnToService"), kCFBooleanFalse);
+        CFDictionarySetValue(kept, CFSTR("SyntheticDidUpgrade"), kCFBooleanFalse);
+        CFDictionarySetValue(moved, CFSTR("DMLastMigrationResults"), result);
+        CFDictionarySetValue(moved, CFSTR("DMUserDataDisposition"), kept);
+        CFDictionarySetValue(moved, CFSTR("LastSystemVersion"), build);
+        ok = add_settings(PREFERENCES "com.apple.migration.plist", moved) && ok;
+        CFRelease(moved); CFRelease(result); CFRelease(kept); CFRelease(build);
+    } else ok = false;
+    CFRelease(greeting); CFRelease(day); CFRelease(home); CFRelease(global);
+    ik_log("settings of a phone that has been set up: %s\n", ok ? "ok" : "NOT all written");
 }
 
 static bool is_text(CFTypeRef value, CFStringRef text) {
@@ -4457,6 +4530,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     strlcpy(S->wanted, client_file && strcmp(client_file, "/layer.macho") == 0 ? "com.apple.backboard.display.services" : "",
             sizeof S->wanted);
     if (S->wanted[0] || g_with_shell) hide_boot_logo();
+    if (g_with_shell) ready_for_home_screen();
     pthread_t host;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
