@@ -71,6 +71,12 @@ int ik_power_news(uint32_t message);
 // The same for iokit_user_client_trap, a call without a message.
 bool ik_iokit_trap(uint32_t connection, uint64_t *result);
 
+// Whether this thread has given the display a picture.
+bool ik_draws_here(void);
+
+// What kind of thing a port of IOKit's is, "ours" for one of Brew's.
+void ik_iokit_class(uint32_t port, char *name, size_t room);
+
 // Guest memory, from dyld_run.c.
 bool ik_copy_in(void *to, uint64_t from, size_t size);
 bool ik_copy_out(uint64_t to, const void *from, size_t size);

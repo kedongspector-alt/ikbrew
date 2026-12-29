@@ -18,6 +18,7 @@
 
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach/mig_errors.h>
 
 #include <algorithm>
@@ -813,7 +814,16 @@ size_t swap_id_at(const std::string& state, uint32_t id) {
   return std::string::npos;
 }
 
+thread_local bool t_draws = false;
+
+// Puts what a swap says in the log, also after so many calls that others are kept out of it.
+struct Unhushed {
+  bool was = ik_hush(false);
+  ~Unhushed() { ik_hush(was); }
+};
+
 int32_t swap_end(const std::string& state) {
+  const Unhushed loud;
   const size_t at = swap_id_at(state, g_swap);
   if (at == std::string::npos) {
     ik_log("  display: no swap id 0x%x in a state of %zu bytes\n", g_swap, state.size());
@@ -824,15 +834,33 @@ int32_t swap_end(const std::string& state) {
   uint32_t shown = 0;
   for (uint32_t id : layers)
     if (id && !shown) shown = id;
+  if (g_frames < 20 && state.size() >= 56) {
+    // The times it names, the one it wants to be seen at first: how far off they are, in ms.
+    static const double tick = [] {
+      mach_timebase_info_data_t base;
+      mach_timebase_info(&base);
+      return static_cast<double>(base.numer) / base.denom / 1e6;
+    }();
+    const auto now = static_cast<double>(mach_continuous_time());
+    std::string times;
+    for (size_t i = 0; i < 7; ++i) {
+      uint64_t stamp;
+      memcpy(&stamp, state.data() + 8 * i, sizeof stamp);
+      char one[32];
+      snprintf(one, sizeof one, " %.1f", (static_cast<double>(stamp) - now) * tick);
+      times += stamp ? one : " -";
+    }
+    ik_log("  display: swap %u of surface 0x%x, times%s\n", g_swap - kFirstSwap, shown, times.c_str());
+  }
   if (++g_frames <= 3)
     ik_log("  display: swap %u, id at 0x%zx of 0x%zx, layers 0x%x 0x%x 0x%x 0x%x\n", g_swap - kFirstSwap, at,
            state.size(), layers[0], layers[1], layers[2], layers[3]);
   ik_swap swap = {};
   swap.number = g_swap - kFirstSwap;
   swap.surface = shown;
-  // Five slots for events (iDroid's layout): the values to wait for and to signal, then both events' ports.
+  // Slots for events (iDroid's layout): the values to wait for and to signal, then both events' ports.
   if ((at == 0x98 || at == 0xd8) && state.size() >= at + 0x238)
-    for (size_t slot = 0; slot < 5; ++slot) {
+    for (size_t slot = 0; slot < 4; ++slot) {  // one a layer; the fifth holds something else in iOS 26.2
       ik_swap_event wait = {}, signal = {};
       memcpy(&wait.port, state.data() + at + 0x210 + 4 * slot, 4);
       memcpy(&signal.port, state.data() + at + 0x224 + 4 * slot, 4);
@@ -868,6 +896,7 @@ int32_t display_call(uint32_t selector, const std::vector<uint64_t>& scalars, co
   const uint32_t ppi = g_panel.ppi ? g_panel.ppi : 460;
   switch (selector) {
     case 4:  // SwapBegin: the swap's id
+      t_draws = true;
       ++g_swap;
       if (!numbers.empty()) numbers[0] = g_swap;
       return 0;
@@ -1233,6 +1262,15 @@ void ik_set_panel(const ik_panel* panel) {
   g_frames = 0;
   // The ports of an earlier panel stay: a guest that has one may still ask.
   if (panel && g_nodes.empty()) g_nodes = make_nodes();
+}
+
+bool ik_draws_here(void) { return t_draws; }
+
+void ik_iokit_class(uint32_t port, char* name, size_t room) {
+  std::unique_lock<std::mutex> hold(g_lock);
+  const bool ours = g_objects.count(port) != 0;
+  hold.unlock();
+  strlcpy(name, ours ? "ours" : class_of(port).c_str(), room);
 }
 
 int ik_panel_frames(void) {

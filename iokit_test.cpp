@@ -14,6 +14,7 @@ void ik_log(const char* format, ...) {
   vprintf(format, args);
   va_end(args);
 }
+bool ik_hush(bool) { return false; }
 bool ik_copy_in(void* to, uint64_t from, size_t size) {
   vm_size_t got = 0;
   return vm_read_overwrite(mach_task_self(), from, size, reinterpret_cast<vm_address_t>(to), &got) == KERN_SUCCESS;

@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach/exception_types.h>
 #include <mach/thread_status.h>
 #include <pthread.h>
@@ -887,8 +888,10 @@ typedef struct {
     _Atomic uint64_t since;      // when that began
     int number;
     int64_t call;
-    uint64_t x[4], lr, fp;
+    uint64_t x[5], lr, fp;
     mach_port_t thread;
+    bool draws;                  // it gives the display its pictures
+    uint64_t told;               // the `since` of the last wait of its that is in the log
 } whereabouts;
 static whereabouts g_whereabouts[512];
 static _Thread_local whereabouts *t_whereabouts;
@@ -899,35 +902,79 @@ static whereabouts *my_whereabouts(void) {
         if (atomic_exchange(&g_whereabouts[i].taken, true)) continue;
         t_whereabouts = &g_whereabouts[i];
         t_whereabouts->thread = pthread_mach_thread_np(pthread_self());
+        t_whereabouts->draws = false;
     }
     return t_whereabouts;
+}
+
+static void log_whereabout(const whereabouts *w, double seconds) {
+    if (w->inside) {
+        if (w->call == 368) return; // a worker without work
+        ik_log("[%d] waits for %.1f s in call %lld(0x%llx, 0x%llx, 0x%llx, 0x%llx)\n", w->number, seconds, (long long)w->call,
+               (unsigned long long)w->x[0], (unsigned long long)w->x[1], (unsigned long long)w->x[2], (unsigned long long)w->x[3]);
+        ik_log_stack(w->lr, w->fp);
+        return;
+    }
+    arm_thread_state64_t state;
+    mach_msg_type_number_t words = ARM_THREAD_STATE64_COUNT;
+    if (thread_suspend(w->thread) != KERN_SUCCESS) return;
+    kern_return_t kr = thread_get_state(w->thread, ARM_THREAD_STATE64, (thread_state_t)&state, &words);
+    thread_resume(w->thread);
+    if (kr != KERN_SUCCESS) return;
+    ik_log("[%d] has made no call for %.1f s, busy with %s code\n", w->number, seconds,
+           ik_in_guest_image(state.__pc) ? "its own" : "Brew's");
+    ik_log_stack(state.__pc, state.__fp);
 }
 
 static void log_whereabouts(void) {
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), long_time = 5000000000ull;
     for (int number = 2; number < 64; number++)
         for (int i = 0; i < 512; i++) {
-            whereabouts *w = &g_whereabouts[i];
+            const whereabouts *w = &g_whereabouts[i];
             const uint64_t since = w->since;
-            if (!w->taken || w->number != number || !since || now < since + long_time) continue;
-            const int seconds = (int)((now - since) / 1000000000);
-            if (w->inside) {
-                if (w->call == 368) continue; // a worker without work
-                ik_log("[%d] waits for %d s in call %lld(0x%llx, 0x%llx, 0x%llx, 0x%llx)\n", number, seconds, (long long)w->call,
-                       (unsigned long long)w->x[0], (unsigned long long)w->x[1], (unsigned long long)w->x[2], (unsigned long long)w->x[3]);
-                ik_log_stack(w->lr, w->fp);
-                continue;
-            }
-            arm_thread_state64_t state;
-            mach_msg_type_number_t words = ARM_THREAD_STATE64_COUNT;
-            if (thread_suspend(w->thread) != KERN_SUCCESS) continue;
-            kern_return_t kr = thread_get_state(w->thread, ARM_THREAD_STATE64, (thread_state_t)&state, &words);
-            thread_resume(w->thread);
-            if (kr != KERN_SUCCESS) continue;
-            ik_log("[%d] has made no call for %d s, busy with %s code\n", number, seconds,
-                   ik_in_guest_image(state.__pc) ? "its own" : "Brew's");
-            ik_log_stack(state.__pc, state.__fp);
+            if (!w->taken || w->number != number || !since || now < since + (w->draws ? 0 : long_time)) continue;
+            log_whereabout(w, (double)(now - since) / 1e9);
         }
+}
+
+// The thread that draws should be back sixty times a second. Where it stays longer is told
+// while it is there, and each of its calls with the time it took. Both up to a point.
+static void watch_drawing(void) {
+    static int times;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < 512 && times < 40; i++) {
+        whereabouts *w = &g_whereabouts[i];
+        const uint64_t since = w->since;
+        if (!w->taken || !w->draws || !since || w->told == since || now < since + 300000000ull) continue;
+        w->told = since;
+        times++;
+        log_whereabout(w, (double)(now - since) / 1e9);
+    }
+}
+
+static void note_drawing(const whereabouts *w, uint64_t result, uint64_t began, uint64_t now) {
+    static uint64_t first;
+    static int lines;
+    if (!first) first = began;
+    if (lines >= 2500) return;
+    lines++;
+    char more[128] = "";
+    if (w->call == -95 || w->call == -93) {
+        mach_timebase_info_data_t base;
+        mach_timebase_info(&base);
+        const double ticks = (double)w->x[w->call == -95 ? 2 : 1] - (double)mach_absolute_time();
+        snprintf(more, sizeof more, ", up in %.1f ms", ticks * base.numer / base.denom / 1e6);
+    } else if (w->call == -47 && (w->x[1] & 1) && !(w->x[1] & 0x100000000ull)) {
+        const uint32_t id = (uint32_t)(w->x[4] >> 32);
+        char kind[64] = "";
+        if (id == 2865) ik_iokit_class((uint32_t)w->x[3], kind, sizeof kind);
+        snprintf(more, sizeof more, ", message %u %s", id, kind);
+    }
+    const bool hushed = ik_hush(false);
+    ik_log("draw %.1f: %lld(0x%llx, 0x%llx, 0x%llx, 0x%llx) -> 0x%llx in %.1f ms%s\n", (double)(began - first) / 1e6,
+           (long long)w->call, (unsigned long long)w->x[0], (unsigned long long)w->x[1], (unsigned long long)w->x[2],
+           (unsigned long long)w->x[3], (unsigned long long)result, (double)(now - began) / 1e6, more);
+    ik_hush(hushed);
 }
 
 static void dyld_syscall(ik_frame *f);
@@ -2040,6 +2087,7 @@ static uint64_t unserved_name(uint64_t at, size_t size) {
         const bool hushed = ik_hush(times > 20);
         ik_log("  %s is not offered here%s\n", name, times == 20 ? " (asked 20 times; no longer logged)" : "");
         ik_hush(hushed);
+        if (times > 20 && P->managed) usleep(50000); // so that asking does not keep the phone busy
         return at + i + 16 + length - 1;
     }
     return 0;
@@ -2238,8 +2286,11 @@ static void dyld_syscall(ik_frame *f) {
     t_guest_fp = 0;
     guest_syscall(f);
     if (me) {
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        me->draws = me->draws || ik_draws_here();
+        if (me->draws) note_drawing(me, f->x[0], me->since, now);
         me->inside = false;
-        me->since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        me->since = now;
     }
     ik_hush(hushed);
 }
@@ -4305,6 +4356,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     if (!client_path || draws) for (int i = 0; i < seconds * 10 && !service.finished; i++) {
         if (i && i % 100 == 0) ik_log("---- %d s of %d ----\n", i / 10, seconds); // tells a cut off run from a quiet one
         if (i == (seconds - 10) * 10 && service.managed) log_whereabouts();
+        watch_drawing();
         usleep(100000);
     }
     if (service.finished) ik_log("%s exited with code %d", exec_path, service.exit_code);

@@ -92,7 +92,8 @@ void ik_glass_swap(const ik_swap *swap, void (*put)(IOSurfaceRef picture)) {
                 if (![one->event waitUntilSignaledValue:one->value timeoutMS:DRAWN_WITHIN_MS] && late++ < 5)
                     ik_log("  display: swap %u is not drawn after %d ms (%llu of %llu)\n", number, DRAWN_WITHIN_MS,
                            one->event.signaledValue, one->value);
-            wait_total += now_ms() - given;
+            const double drawn_at = now_ms();
+            wait_total += drawn_at - given;
             if (!picture) { signal_all(off); return; } // nothing of it was ever on the glass
             dispatch_sync(dispatch_get_main_queue(), ^{ put((__bridge IOSurfaceRef)picture); });
             id before = shown;
@@ -107,9 +108,16 @@ void ik_glass_swap(const ik_swap *swap, void (*put)(IOSurfaceRef picture)) {
                        now_ms() < put_at + OFF_WITHIN_MS)
                     usleep(500);
                 signal_all(before_off);
-                off_total += now_ms() - put_at;
+                const double took = now_ms() - put_at;
+                off_total += took;
+                static int told;
+                if (before && told++ < 20)
+                    ik_log("  display: the one before swap %u is off after %.1f ms (%llu)\n", number, took,
+                           before_off.count ? before_off[0]->event.signaledValue : 0);
             });
-            if (++count % 300 == 0)
+            if (++count <= 20)
+                ik_log("  display: swap %u is drawn after %.1f ms, up after %.1f ms\n", number, drawn_at - given, put_at - given);
+            if (count % 300 == 0)
                 ik_log("  display: %d swaps; %.1f ms until drawn, %.1f ms until the one before is off, %d late\n", count,
                        wait_total / count, off_total / count, late);
         });
