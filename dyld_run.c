@@ -172,7 +172,7 @@ static void join_family(void) {
     mach_msg_type_number_t words = TASK_AUDIT_TOKEN_COUNT;
     sh_enter(S, getpid());
     if (task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&self, &words) == KERN_SUCCESS)
-        sh_set_version(S, getpid(), self.val[7]);
+        sh_set_token(S, getpid(), self.val);
 }
 
 // Whom the name of a task that this thread was last given stands for.
@@ -2985,10 +2985,9 @@ static void handle_syscall(ik_frame *f) {
                 if (copy_in(&info, message, sizeof info) && info.head.msgh_id == 3505 && info.count == 8 &&
                     info.head.msgh_size == sizeof info && !info.result &&
                     (whose ? sh_is_family(S, (int)info.token[5]) : info.token[5] == (uint32_t)getpid())) {
+                    if (whose) sh_token(S, whose->real, info.token); // the rest as on the messages it sends
                     info.token[1] = info.token[2] = info.token[3] = info.token[4] = whose ? whose->uid : P->uid; // user and group ids
                     info.token[5] = (uint32_t)(whose ? whose->pid : P->pid);
-                    const uint32_t version = whose ? sh_version(S, whose->real) : 0;
-                    if (version) info.token[7] = version; // as on the messages it sends
                     copy_out(message, &info, sizeof info);
                     if (whose) ik_log("  the token of %d\n", whose->pid);
                 }

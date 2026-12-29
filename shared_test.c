@@ -37,10 +37,13 @@ int main(void) {
     CHECK("family", s->family[2], 0);
     CHECK("stranger", sh_is_family(s, 30), false);
 
-    sh_set_version(s, 20, 77);
-    CHECK("version", sh_version(s, 20), 77);
-    CHECK("version not told", sh_version(s, 10), 0);
-    CHECK("version of a stranger", sh_version(s, 30), 0);
+    uint32_t stamp[8] = { 9, 501, 501, 501, 501, 20, 7, 77 }, got[8] = { 0 };
+    sh_set_token(s, 20, stamp);
+    CHECK("token", sh_token(s, 20, got), true);
+    CHECK("its session", got[6], 7);
+    CHECK("its version", got[7], 77);
+    CHECK("token not told", sh_token(s, 10, got), false);
+    CHECK("token of a stranger", sh_token(s, 30, got), false);
 
     // One process: names are the same on both ends.
     sh_message local = { .to = 0x103, .reply = 0x203, .id = 1, .size = 100 };
