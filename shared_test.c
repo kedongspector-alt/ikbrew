@@ -37,6 +37,11 @@ int main(void) {
     CHECK("family", s->family[2], 0);
     CHECK("stranger", sh_is_family(s, 30), false);
 
+    sh_set_version(s, 20, 77);
+    CHECK("version", sh_version(s, 20), 77);
+    CHECK("version not told", sh_version(s, 10), 0);
+    CHECK("version of a stranger", sh_version(s, 30), 0);
+
     // One process: names are the same on both ends.
     sh_message local = { .to = 0x103, .reply = 0x203, .id = 1, .size = 100 };
     sh_send(s, 10, 1022, &local);

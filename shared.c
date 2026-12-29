@@ -41,6 +41,17 @@ void sh_enter(sh_state *s, int me) {
     release(s);
 }
 
+void sh_set_version(sh_state *s, int me, uint32_t version) {
+    for (int i = 0; i < SH_FAMILY; i++)
+        if (me && s->family[i] == me) __atomic_store_n(&s->version[i], version, __ATOMIC_RELEASE);
+}
+
+uint32_t sh_version(const sh_state *s, int real) {
+    for (int i = 0; i < SH_FAMILY; i++)
+        if (real && s->family[i] == real) return __atomic_load_n(&s->version[i], __ATOMIC_ACQUIRE);
+    return 0;
+}
+
 bool sh_is_family(const sh_state *s, int real) {
     for (int i = 0; i < SH_FAMILY; i++)
         if (real && s->family[i] == real) return true;

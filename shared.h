@@ -46,6 +46,7 @@ typedef struct { // a guest program, whichever process it runs in
 typedef struct {
     uint32_t lock, turn, age; // turn: how often the lock was taken
     int32_t family[SH_FAMILY]; // iOS's numbers of Brew's own processes
+    uint32_t version[SH_FAMILY]; // and which use of its number each is: iOS counts them, and stamps messages with it
     uint32_t next_note, sent;
     uint64_t waiting[SH_NOTES]; // the port of each note in use, 0 if free: quick to search
     sh_note notes[SH_NOTES];
@@ -70,6 +71,8 @@ typedef struct {
 } sh_message;
 
 void sh_enter(sh_state *s, int me); // joins the family
+void sh_set_version(sh_state *s, int me, uint32_t version);
+uint32_t sh_version(const sh_state *s, int real); // 0 if unknown
 bool sh_is_family(const sh_state *s, int real);
 
 // Before a send by guest `pid`. Returns the note, for sh_forget should it fail.

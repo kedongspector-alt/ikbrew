@@ -167,12 +167,23 @@ static uint32_t uid_of(uint64_t pid) {
 
 void ik_set_remote(const ik_remote *remote) { g_remote = *remote; }
 
+static void join_family(void) {
+    audit_token_t self = { { 0 } };
+    mach_msg_type_number_t words = TASK_AUDIT_TOKEN_COUNT;
+    sh_enter(S, getpid());
+    if (task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&self, &words) == KERN_SUCCESS)
+        sh_set_version(S, getpid(), self.val[7]);
+}
+
+// Whom the name of a task that this thread was last given stands for.
+static _Thread_local struct { mach_port_t name; int pid; } t_named;
+
 void *ik_shared(size_t *size) {
     if (!S) {
         void *at = mmap(NULL, sizeof *S, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
         if (at == MAP_FAILED) { ik_log("no memory for the shared state: %s\n", strerror(errno)); abort(); }
         S = at;
-        sh_enter(S, getpid());
+        join_family();
     }
     if (size) *size = sizeof *S;
     return S;
@@ -180,7 +191,7 @@ void *ik_shared(size_t *size) {
 
 void ik_join(void *shared) {
     S = shared;
-    sh_enter(S, getpid());
+    join_family();
 }
 static _Thread_local process *P;
 static pthread_mutex_t g_exit_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2818,6 +2829,8 @@ static void handle_syscall(ik_frame *f) {
                 if (kr != KERN_SUCCESS) kr = task_get_special_port(mach_task_self(), TASK_NAME_PORT, &name);
             }
             if (kr == KERN_SUCCESS && !copy_out(c, &name, sizeof name)) kr = KERN_INVALID_ADDRESS;
+            t_named.name = kr == KERN_SUCCESS ? name : MACH_PORT_NULL;
+            t_named.pid = (int)b;
             ik_log("  a name for %d: 0x%x (%d)\n", (int)b, name, kr);
             f->x[0] = (uint64_t)kr;
             return;
@@ -2966,11 +2979,18 @@ static void handle_syscall(ik_frame *f) {
             if (P->managed && (num == -47 || num == -31)) {
                 // task_info's audit token must agree with the pid and user we give.
                 struct { mach_msg_header_t head; uint32_t ndr[2], result, count, token[8]; } info;
+                // And with those of another program, if this is the name it was just given for one:
+                // all guests in a process share its name, and iOS may only have let it have its own.
+                const sh_member *whose = t_named.name && (uint32_t)own_port == t_named.name ? sh_member_with(S, t_named.pid) : NULL;
                 if (copy_in(&info, message, sizeof info) && info.head.msgh_id == 3505 && info.count == 8 &&
-                    info.head.msgh_size == sizeof info && !info.result && info.token[5] == (uint32_t)getpid()) {
-                    info.token[1] = info.token[2] = info.token[3] = info.token[4] = P->uid; // user and group ids
-                    info.token[5] = (uint32_t)P->pid;
+                    info.head.msgh_size == sizeof info && !info.result &&
+                    (whose ? sh_is_family(S, (int)info.token[5]) : info.token[5] == (uint32_t)getpid())) {
+                    info.token[1] = info.token[2] = info.token[3] = info.token[4] = whose ? whose->uid : P->uid; // user and group ids
+                    info.token[5] = (uint32_t)(whose ? whose->pid : P->pid);
+                    const uint32_t version = whose ? sh_version(S, whose->real) : 0;
+                    if (version) info.token[7] = version; // as on the messages it sends
                     copy_out(message, &info, sizeof info);
+                    if (whose) ik_log("  the token of %d\n", whose->pid);
                 }
             }
             if (num == -47 || num == -31) {
