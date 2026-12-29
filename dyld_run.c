@@ -21,6 +21,10 @@
 #include <sys/stat.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <dispatch/dispatch.h>
+#include <poll.h>
+#include <sys/file.h>
+#include <sys/socket.h>
 #include <mach/exception_types.h>
 #include <mach/thread_status.h>
 #include <pthread.h>
@@ -1628,6 +1632,17 @@ static uint64_t raw_syscall(long number, const uint64_t args[8], bool *failed) {
     return x0;
 }
 
+// Named semaphores, for all guests of this process. iOS keeps its own from apps, and a
+// program only ever hands the address back, so it can be any.
+typedef struct { char name[40]; dispatch_semaphore_t count; } named_semaphore;
+static named_semaphore g_semaphores[32]; // under the syscall lock, but for waiting
+
+static named_semaphore *semaphore_at(uint64_t at) {
+    for (int i = 0; i < 32; i++)
+        if (at == (uint64_t)&g_semaphores[i] && g_semaphores[i].count) return &g_semaphores[i];
+    return NULL;
+}
+
 // The thread calls: register, create, terminate, and the address wait/wake pair
 // that joins and locks use. None of them may hold the syscall lock.
 static bool thread_syscall(ik_frame *f, int64_t num) {
@@ -1682,6 +1697,42 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         if (n < 0) fail(f, errno);
         else if (n && !copy_out(b, chunk, (size_t)n)) fail(f, EFAULT);
         else done(f, (uint64_t)n);
+        return true;
+    }
+    case 230: case 417: { // poll(list, count, milliseconds)
+        struct pollfd list[64];
+        int asked[64], strange = 0;
+        if (b > 64) { fail(f, EINVAL); return true; }
+        if (b && !copy_in(list, a, b * sizeof list[0])) { fail(f, EFAULT); return true; }
+        for (size_t i = 0; i < b; i++) {
+            const char *path = list[i].fd < 0 ? NULL : fd_path((uint64_t)list[i].fd);
+            asked[i] = list[i].fd;
+            list[i].revents = 0;
+            if (list[i].fd >= 0 && !path) strange++;
+            if (!path || strcmp(path, "socket") == 0) list[i].fd = -1; // nobody ever calls on a pretend one
+        }
+        int n = poll(list, (nfds_t)b, strange ? 0 : (int)c);
+        if (n < 0) { fail(f, errno); return true; }
+        for (size_t i = 0; i < b; i++) {
+            list[i].fd = asked[i];
+            if (asked[i] >= 0 && !fd_path((uint64_t)asked[i])) list[i].revents = POLLNVAL;
+        }
+        if (b && !copy_out(a, list, b * sizeof list[0])) fail(f, EFAULT); else done(f, (uint64_t)(n + strange));
+        return true;
+    }
+    case 131: { // flock(fd, how)
+        if (!owns_fd(a)) { fail(f, EBADF); return true; }
+        int result, waits = 0;
+        while ((result = flock((int)a, (int)b | LOCK_NB)) && errno == EWOULDBLOCK && !(b & LOCK_NB) && ++waits < 2000) usleep(5000);
+        if (waits >= 2000) ik_log("  %s stays locked: going on without\n", fd_path(a));
+        if (result && waits < 2000) fail(f, errno); else done(f, 0);
+        return true;
+    }
+    case 271: case 420: { // sem_wait
+        named_semaphore *it = semaphore_at(a);
+        if (!it) { fail(f, EINVAL); return true; }
+        dispatch_semaphore_wait(it->count, DISPATCH_TIME_FOREVER);
+        done(f, 0);
         return true;
     }
     case 7: case 400: { // wait4(pid, status, options, rusage)
@@ -2511,6 +2562,166 @@ static const char *path_at(uint64_t folder, uint64_t at) {
     return full;
 }
 
+static uint8_t g_bytes[1u << 16]; // on their way to or from a file; under the syscall lock
+
+static void guest_pwrite(ik_frame *f, uint64_t fd, uint64_t from, uint64_t size, uint64_t at) {
+    size_t len = size < sizeof g_bytes ? (size_t)size : sizeof g_bytes; // the rest counts as not written yet
+    if (!owns_fd(fd)) { fail(f, EBADF); return; }
+    if (len && !copy_in(g_bytes, from, len)) { fail(f, EFAULT); return; }
+    ssize_t n = pwrite((int)fd, g_bytes, len, (off_t)at);
+    if (n < 0) fail(f, errno); else done(f, (uint64_t)n);
+}
+
+static bool keep_fd(int fd, const char *path) {
+    if (g_fd_count == MAX_FDS) { close(fd); return false; }
+    strlcpy(g_fd_paths[g_fd_count], path, sizeof g_fd_paths[0]);
+    P->fd_inherited[g_fd_count] = false;
+    g_fds[g_fd_count++] = fd;
+    return true;
+}
+
+// Found by reading which calls SpringBoard's start leads to, before it ever made them.
+static bool more_calls(ik_frame *f, int64_t num) {
+    uint64_t a = f->x[0], b = f->x[1], c = f->x[2], d = f->x[3], kept[3];
+    switch (num) {
+    case 65: case 405: // msync(address, size, flags)
+        if (msync((void *)a, (size_t)b, (int)c)) fail(f, errno); else done(f, 0);
+        return true;
+    case 154: case 415: guest_pwrite(f, a, b, c, d); return true;
+    case 486: guest_pwrite(f, a, c, d, f->x[4]); return true; // guarded_pwrite_np: its guard comes second
+    case 485: { // guarded_write_np(fd, guard, bytes, size)
+        size_t len = d < sizeof g_bytes ? (size_t)d : sizeof g_bytes;
+        if (len && !copy_in(g_bytes, c, len)) fail(f, EFAULT); else guest_write(f, a, g_bytes, len);
+        return true;
+    }
+    case 120: case 411: case 540: case 542: case 541: case 543: { // readv, preadv, pwritev(fd, parts, count, offset)
+        struct { uint64_t at, size; } parts[16];
+        size_t count = c < 16 ? (size_t)c : 16, room = 0, moved = 0;
+        const bool writes = num == 541 || num == 543, placed = num >= 540;
+        if (is_pipe(a)) return false;
+        if (!owns_fd(a)) { fail(f, EBADF); return true; }
+        if (!count || !copy_in(parts, b, count * sizeof parts[0])) { fail(f, count ? EFAULT : EINVAL); return true; }
+        for (size_t i = 0; i < count && room < sizeof g_bytes; i++) {
+            size_t part = parts[i].size < sizeof g_bytes - room ? (size_t)parts[i].size : sizeof g_bytes - room;
+            if (writes && part && !copy_in(g_bytes + room, parts[i].at, part)) { fail(f, EFAULT); return true; }
+            room += part;
+        }
+        ssize_t n = writes ? pwrite((int)a, g_bytes, room, (off_t)d)
+                  : placed ? pread((int)a, g_bytes, room, (off_t)d) : read((int)a, g_bytes, room);
+        if (n < 0) { fail(f, errno); return true; }
+        for (size_t i = 0; !writes && i < count && moved < (size_t)n; i++) {
+            size_t part = parts[i].size < (size_t)n - moved ? (size_t)parts[i].size : (size_t)n - moved;
+            if (part && !copy_out(parts[i].at, g_bytes + moved, part)) { fail(f, EFAULT); return true; }
+            moved += part;
+        }
+        done(f, (uint64_t)n);
+        return true;
+    }
+    case 191: case 192: { // pathconf(path, what), fpathconf(fd, what)
+        const char *path = num == 191 ? guest_string(a) : NULL, *real = path ? host_path(path) : NULL;
+        ik_log("  path: %s, what %d\n", path ? path : "?", (int)b);
+        if (num == 192 && !owns_fd(a)) { fail(f, EBADF); return true; }
+        errno = 0;
+        long n = num == 192 ? fpathconf((int)a, (int)b) : real ? pathconf(real, (int)b) : -1;
+        if (n < 0) { errno = 0; n = pathconf("/", (int)b); } // the limits are the same everywhere
+        if (n < 0 && errno) fail(f, errno); else done(f, (uint64_t)n);
+        return true;
+    }
+    case 218: guest_open(f, path_at(a, b), (int)c, (int)f->x[5]); return true;     // openat_dprotected_np
+    case 484: guest_open(f, guest_string(a), (int)d, (int)f->x[6]); return true;   // guarded_open_dprotected_np
+    case 135: { // socketpair(domain, type, protocol, *two)
+        int ends[2];
+        if (g_fd_count + 2 > MAX_FDS || socketpair((int)a, (int)b, (int)c, ends)) { fail(f, EMFILE); return true; }
+        if (!copy_out(d, ends, sizeof ends)) { close(ends[0]); close(ends[1]); fail(f, EFAULT); return true; }
+        keep_fd(ends[0], "pipe"); // it is read and written like one
+        keep_fd(ends[1], "pipe");
+        done(f, 0);
+        return true;
+    }
+    case 268: { // sem_open(name, flags, mode, value)
+        const char *name = guest_string(a);
+        named_semaphore *it = NULL, *unused = NULL;
+        ik_log("  semaphore %s, flags 0x%x\n", name, (int)b);
+        for (int i = 0; i < 32; i++) {
+            if (!g_semaphores[i].count) unused = unused ? unused : &g_semaphores[i];
+            else if (strncmp(g_semaphores[i].name, name, sizeof it->name - 1) == 0) it = &g_semaphores[i];
+        }
+        if (it && (b & O_CREAT) && (b & O_EXCL)) { fail(f, EEXIST); return true; }
+        if (!it && !(b & O_CREAT)) { fail(f, ENOENT); return true; }
+        if (!it && !unused) { fail(f, ENOSPC); return true; }
+        if (!it) {
+            it = unused;
+            strlcpy(it->name, name, sizeof it->name);
+            it->count = dispatch_semaphore_create(0); // one made with more may not be freed with less
+            for (uint64_t i = 0; i < d && i < 1000; i++) dispatch_semaphore_signal(it->count);
+        }
+        done(f, (uint64_t)it);
+        return true;
+    }
+    case 269: if (semaphore_at(a)) done(f, 0); else fail(f, EINVAL); return true; // sem_close: others may have it
+    case 270: { // sem_unlink(name)
+        const char *name = guest_string(a);
+        for (int i = 0; i < 32; i++) {
+            if (!g_semaphores[i].count || strncmp(g_semaphores[i].name, name, sizeof g_semaphores[i].name - 1) != 0) continue;
+            snprintf(g_semaphores[i].name, sizeof g_semaphores[i].name, "(gone %d)", i); // whoever has it may go on
+            done(f, 0);
+            return true;
+        }
+        fail(f, ENOENT);
+        return true;
+    }
+    case 272: case 273: { // sem_trywait, sem_post
+        named_semaphore *it = semaphore_at(a);
+        if (!it) { fail(f, EINVAL); return true; }
+        if (num == 273) dispatch_semaphore_signal(it->count);
+        else if (dispatch_semaphore_wait(it->count, DISPATCH_TIME_NOW)) { fail(f, EAGAIN); return true; }
+        done(f, 0);
+        return true;
+    }
+    case 430: { // fileport_makeport(fd, *port): an open file, to be sent to another program
+        mach_port_name_t port = MACH_PORT_NULL;
+        uint64_t args[8] = { a, (uint64_t)&port };
+        bool failed;
+        if (!owns_fd(a)) { fail(f, EBADF); return true; }
+        uint64_t result = raw_syscall(430, args, &failed);
+        ik_log("  %s as port 0x%x\n", fd_path(a), port);
+        if (failed) fail(f, (int)result); else if (!copy_out(b, &port, sizeof port)) fail(f, EFAULT); else done(f, 0);
+        return true;
+    }
+    case 431: { // fileport_makefd(port)
+        uint64_t args[8] = { a };
+        bool failed;
+        char real[1024] = "";
+        uint64_t result = raw_syscall(431, args, &failed);
+        if (failed) { fail(f, (int)result); return true; }
+        if (fcntl((int)result, F_GETPATH, real) < 0) strlcpy(real, "pipe", sizeof real);
+        const char *ours = strstr(real, "/data/private/var/"), *data = strstr(real, "/data/"); // whichever process opened it
+        const char *path = ours ? ours + 5 : data ? data : real;
+        ik_log("  port 0x%x is %s\n", (uint32_t)a, path);
+        if (keep_fd((int)result, path)) done(f, result); else fail(f, EMFILE);
+        return true;
+    }
+    case 178: case 179: case 180: done(f, 0); return true; // kdebug_trace and relatives: nobody records it
+    case 79: { // getgroups(room, *list)
+        const gid_t group = P->managed ? P->uid : 501;
+        if (a && !copy_out(b, &group, sizeof group)) fail(f, EFAULT); else done(f, 1);
+        return true;
+    }
+    case 534: done(f, 1ull << 30); return true; // memorystatus_available_memory: a gigabyte
+    case 545: // proc_info_extended_id(callnum, pid, flavor, flags, id, arg, buffer, size): as proc_info
+        if (!P->managed) return false;
+        memcpy(kept, f->x + 3, sizeof kept);
+        memmove(f->x + 3, f->x + 5, sizeof kept);
+        f->x[16] = 336;
+        handle_syscall(f);
+        memcpy(f->x + 3, kept, sizeof kept);
+        f->x[16] = 545;
+        return true;
+    default:
+        return false;
+    }
+}
+
 // Extended attributes, links and copies: what containermanagerd marks and moves the
 // folders of apps with. Only in our own data; elsewhere reading is all there is.
 static bool file_call(ik_frame *f, int64_t num) {
@@ -2875,6 +3086,7 @@ static void handle_syscall(ik_frame *f) {
             char last = 0; // the letter that was changed
             uint64_t lent = 0, guest_pid = 0, own_port = f->x[3];
             bool aside = false; // sent to iOS's launchd as it is
+            uint64_t answer_at = 0;
             bool counts = true; // this check-in, for those who wait for one
             if (num == -47 && P->managed) {
                 bool kernel = f->x[1] & 0x200000000ull; // to iOS's kernel, not to a program
@@ -2896,9 +3108,8 @@ static void handle_syscall(ik_frame *f) {
                 noted.from = vector.from;
                 noted.size = vector.size;
                 if ((f->x[1] & 1) && request_id == 3409) copy_in(&which, message + 32, sizeof which);
-                if ((f->x[1] & 2) && (!kernel || lent)) {
-                    receives_at = !vectored ? message : vector.into ? vector.into : vector.from;
-                }
+                if (f->x[1] & 2) answer_at = !vectored ? message : vector.into ? vector.into : vector.from;
+                if (!kernel || lent) receives_at = answer_at;
                 if (request_id == XPC_CHECK_IN && S->wanted[0]) {
                     uint8_t request[512];
                     char name[64];
@@ -2918,7 +3129,15 @@ static void handle_syscall(ik_frame *f) {
             const int note = !noted.wanted ? -1 : note_send((uint32_t)f->x[2], (uint32_t)f->x[3], (uint32_t)(f->x[3] >> 32),
                                                             (uint32_t)(f->x[4] >> 32), noted.size, noted.from);
             f->x[0] = ik_raw_trap(f->x, num);
-            if (aside) f->x[3] = own_port;
+            if (aside) {
+                uint64_t there = 0, at;
+                f->x[3] = own_port;
+                // libxpc ends the program if the answer names another one than itself.
+                if (!f->x[0] && (at = number_at(answer_at, 512, "req_pid")) && copy_in(&there, at, sizeof there) && there == (uint64_t)getpid()) {
+                    there = (uint64_t)P->pid;
+                    copy_out(at, &there, sizeof there);
+                }
+            }
             if (lent) {
                 uint64_t there = 0, brew = (uint64_t)getpid(), at;
                 f->x[3] = own_port;
@@ -3005,7 +3224,7 @@ static void handle_syscall(ik_frame *f) {
         }
     }
 
-    if (file_call(f, num)) return;
+    if (more_calls(f, num) || file_call(f, num)) return;
     switch (num) {
     case 1:
         P->exit_called = true;
@@ -3122,7 +3341,9 @@ static void handle_syscall(ik_frame *f) {
             return;
         }
         if ((f->x[3] & MAP_FIXED) || (c & PROT_EXEC)) { ik_log("  unsupported mmap\n"); fail(f, ENOTSUP); return; }
-        if (!(f->x[3] & MAP_ANON) && owns_fd(fd) && strncmp(fd_path(fd), "/data/.shm-", 11) == 0) {
+        // What is shared must be the file itself: others see the changes, and msync writes them back.
+        if (!(f->x[3] & MAP_ANON) && owns_fd(fd) && ((f->x[3] & MAP_SHARED) || strncmp(fd_path(fd), "/data/.shm-", 11) == 0) &&
+            is_data(fd_path(fd))) {
             void *shared = mmap(NULL, (size_t)b, (int)c & (PROT_READ | PROT_WRITE), MAP_SHARED, (int)fd,
                                 (off_t)offset);
             if (shared == MAP_FAILED) fail(f, errno); else done(f, (uint64_t)shared);

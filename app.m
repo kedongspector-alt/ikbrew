@@ -4,10 +4,18 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <poll.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static void say(const char *text) { write(1, text, strlen(text)); }
@@ -55,6 +63,44 @@ static int time_with_count(void) {
     if (count < before || count > mach_absolute_time()) return 2;
     const time_t other = time(NULL);
     return now.tv_sec < other - 2 || now.tv_sec > other + 2 ? 3 : 0;
+}
+
+// Calls that SpringBoard's start needs. 0: all of them do what they should.
+static int files_and_waiting(void) {
+    char seen[8] = "";
+    int fd = open("/data/shared.bin", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, 0x4000)) return 1;
+    if (pwrite(fd, "written", 7, 100) != 7) return 2;
+    char *at = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (at == MAP_FAILED || memcmp(at + 100, "written", 7) != 0) return 3;
+    memcpy(at + 200, "changed", 7); // a shared mapping is the file
+    if (msync(at, 0x4000, MS_SYNC)) return 4;
+    if (pread(fd, seen, 7, 200) != 7 || memcmp(seen, "changed", 7) != 0) return 5;
+    char left[3], right[4];
+    struct iovec parts[2] = { { left, sizeof left }, { right, sizeof right } };
+    if (lseek(fd, 100, SEEK_SET) != 100 || readv(fd, parts, 2) != 7 || memcmp(left, "wri", 3) != 0 || memcmp(right, "tten", 4) != 0) return 6;
+    if (pathconf("/data/shared.bin", _PC_NAME_MAX) != 255) return 7;
+    int again = open("/data/shared.bin", O_RDWR);
+    if (again < 0 || flock(fd, LOCK_EX) || flock(again, LOCK_EX | LOCK_NB) != -1 || errno != EWOULDBLOCK) return 8;
+    if (flock(fd, LOCK_UN) || flock(again, LOCK_EX | LOCK_NB)) return 9;
+    int two[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, two)) return 10;
+    struct pollfd wait = { two[0], POLLIN, 0 };
+    if (poll(&wait, 1, 10) != 0) return 11;
+    if (write(two[1], "hi", 2) != 2 || poll(&wait, 1, 3000) != 1 || !(wait.revents & POLLIN) || read(two[0], seen, 2) != 2) return 12;
+    // Seen from inside another program, a file is a port first.
+    int (*make_port)(int, mach_port_t *) = dlsym(RTLD_DEFAULT, "fileport_makeport");
+    int (*make_file)(mach_port_t) = dlsym(RTLD_DEFAULT, "fileport_makefd");
+    mach_port_t port = MACH_PORT_NULL;
+    if (!make_port || !make_file || make_port(fd, &port) || !port) return 13;
+    const int back = make_file(port);
+    memset(seen, 0, sizeof seen);
+    if (back < 0 || pread(back, seen, 7, 200) != 7 || memcmp(seen, "changed", 7) != 0) return 14;
+    if (sem_open("brew.none", 0) != SEM_FAILED || errno != ENOENT) return 15;
+    sem_t *turn = sem_open("brew.turn", O_CREAT | O_EXCL, 0600, 1);
+    if (turn == SEM_FAILED || sem_wait(turn) || sem_trywait(turn) != -1 || errno != EAGAIN) return 16;
+    if (sem_post(turn) || sem_wait(turn) || sem_close(turn) || sem_unlink("brew.turn")) return 17;
+    return 0;
 }
 
 int main(void) {
@@ -125,6 +171,12 @@ int main(void) {
             return 10;
         }
         say("app: time ok\n");
+        const int missing = files_and_waiting();
+        if (missing) {
+            say([NSString stringWithFormat:@"app: files and waiting wrong, %d (%s)\n", missing, strerror(errno)].UTF8String);
+            return 11;
+        }
+        say("app: files and waiting ok\n");
         // A block as a method: needs the one library outside the shared cache.
         SEL twice = sel_registerName("twice:");
         IMP code = imp_implementationWithBlock(^int(id me, int number) { (void)me; return number * 2; });
