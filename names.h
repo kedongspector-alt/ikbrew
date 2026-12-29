@@ -12,6 +12,6 @@
 // "after -[Class method]" for a block or a plain function that comes behind one.
 bool ik_method_name(uint64_t function, const void *image, char *to, size_t room);
 
-// While ik_probing is set, a fault of this thread is to jump here instead.
-extern _Thread_local sigjmp_buf ik_probe;
-extern _Thread_local volatile sig_atomic_t ik_probing;
+// While ik_may_fault is set, a fault of this thread is to jump here instead.
+extern _Thread_local sigjmp_buf ik_way_out;
+extern _Thread_local volatile sig_atomic_t ik_may_fault;

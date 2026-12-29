@@ -169,7 +169,7 @@ bool ik_in_guest_image(uint64_t address) {
 
 // A faulting guest is reported and abandoned instead of taking the app down.
 static void on_fault(int sig, siginfo_t *info, void *context) {
-    if (ik_probing) siglongjmp(ik_probe, 1);
+    if (ik_may_fault) siglongjmp(ik_way_out, 1);
     if (g_in_guest && ik_fault_hook && ik_fault_hook(sig, info->si_addr, context)) return;
     ucontext_t *uc = context;
     uint64_t pc = uc->uc_mcontext->__ss.__pc;

@@ -11,8 +11,8 @@
 #include <stdio.h>
 #include <string.h>
 
-_Thread_local sigjmp_buf ik_probe;
-_Thread_local volatile sig_atomic_t ik_probing;
+_Thread_local sigjmp_buf ik_way_out;
+_Thread_local volatile sig_atomic_t ik_may_fault;
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
@@ -133,12 +133,12 @@ bool ik_method_name(uint64_t function, const void *image, char *to, size_t room)
         s.function = function;
         known[slot].function = 0;
         known[slot].name[0] = 0;
-        ik_probing = 1;
-        if (sigsetjmp(ik_probe, 1) == 0) {
+        ik_may_fault = 1;
+        if (sigsetjmp(ik_way_out, 1) == 0) {
             s.selectors = shared_selectors();
             look_through(&s, image);
         }
-        ik_probing = 0;
+        ik_may_fault = 0;
         if (s.best && function - s.best < FAR)
             snprintf(known[slot].name, sizeof known[slot].name, "%s%c[%s %s]", s.best == function ? "" : "after ",
                      s.of_class ? '+' : '-', s.owner, s.selector);
