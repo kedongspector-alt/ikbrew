@@ -55,21 +55,21 @@ int main(void) {
         if (ran != 10) { say("app: blocks missing\n"); return 6; }
         say("app: background queue ok\n");
         // Waiting for a turn on queues that others keep busy, one of them behind another.
-        dispatch_queue_t line = dispatch_queue_create("line", NULL);
-        dispatch_queue_t inner = dispatch_queue_create_with_target("inner", NULL, line);
+        dispatch_queue_t outer = dispatch_queue_create("outer", NULL);
+        dispatch_queue_t inner = dispatch_queue_create_with_target("inner", NULL, outer);
         dispatch_queue_t wide = dispatch_queue_create("wide", DISPATCH_QUEUE_CONCURRENT);
         __block int turns = 0;
         for (int i = 0; i < 300; i++) {
             const useconds_t busy = (useconds_t)(i % 4) * 150;
-            dispatch_async(line, ^{ if (busy) usleep(busy); });
+            dispatch_async(outer, ^{ if (busy) usleep(busy); });
             dispatch_async(inner, ^{ if (busy) usleep(busy / 2); });
             dispatch_async(wide, ^{ dispatch_sync(inner, ^{ turns++; }); });
-            if (i % 3 == 0) dispatch_sync(line, ^{ turns++; });
+            if (i % 3 == 0) dispatch_sync(outer, ^{ turns++; });
             else if (i % 3 == 1) dispatch_sync(inner, ^{ turns++; });
             else dispatch_async_and_wait(inner, ^{ turns++; });
         }
         dispatch_barrier_sync(wide, ^{});
-        dispatch_sync(line, ^{});
+        dispatch_sync(outer, ^{});
         if (turns != 600) { say("app: turns missing\n"); return 8; }
         say("app: waiting for a turn ok\n");
         // A block as a method: needs the one library outside the shared cache.
