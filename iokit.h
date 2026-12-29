@@ -22,6 +22,9 @@ void ik_set_panel(const ik_panel *panel);
 // How often `show` was called for this panel.
 int ik_panel_frames(void);
 
+// Puts a surface on the display without a swap. Returns the frames so far, or -1 without a display.
+int ik_panel_show(uint32_t surface);
+
 typedef struct { // a message a guest sends, and where it waits for the answer
     uint64_t from, into;
     uint32_t size, room; // of the message, and for the answer

@@ -1692,6 +1692,7 @@ void ik_set_display(const ik_display *display) { g_display = *display; g_display
 
 // Frequent and self contained, so they bypass the log, the lock and the limit.
 static bool display_syscall(ik_frame *f, int64_t num) {
+    if (num == IK_CALL_SHOW) { done(f, (uint64_t)(int64_t)ik_panel_show((uint32_t)f->x[0])); return true; }
     if (num < IK_CALL_SCREEN || num > IK_CALL_INPUT) return false;
     if (!g_display.present || !g_display.input) { fail(f, ENOTSUP); return true; }
     if (num == IK_CALL_SCREEN) {
@@ -1879,7 +1880,10 @@ static void *lookup_main(void *context) {
 }
 
 // What an XPC message says, as far as it is text: shows who a program waits for.
+static _Thread_local bool t_asked_often; // the request at hand is for a name asked for again and again
+
 static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
+    if (t_asked_often) { t_asked_often = false; return; }
     uint8_t bytes[1024];
     if (size > sizeof bytes) size = sizeof bytes;
     if (size < 40 || !copy_in(bytes, at, size)) return;
@@ -2020,8 +2024,15 @@ static uint64_t unserved_name(uint64_t at, size_t size) {
         if (!length || length >= sizeof name || length == size - i - 16) return 0;
         memcpy(name, found, length + 1);
         if (!is_unserved(name)) return 0;
-        const bool hushed = ik_hush(false);
-        ik_log("  %s is not offered here\n", name);
+        // backboardd asks for Face ID's service a hundred times a second.
+        static struct { char name[64]; int times; } asked[64]; // under no lock: a lost count does no harm
+        int at_name = 0;
+        while (at_name < 63 && asked[at_name].name[0] && strncmp(asked[at_name].name, name, 63) != 0) at_name++;
+        strlcpy(asked[at_name].name, name, sizeof asked[0].name);
+        const int times = ++asked[at_name].times;
+        t_asked_often = times > 20;
+        const bool hushed = ik_hush(times > 20);
+        ik_log("  %s is not offered here%s\n", name, times == 20 ? " (asked 20 times; no longer logged)" : "");
         ik_hush(hushed);
         return at + i + 16 + length - 1;
     }

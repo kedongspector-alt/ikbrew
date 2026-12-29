@@ -953,9 +953,22 @@ void method(const std::string& name, Client client, const Request& rq, Reply& ou
   }
   std::vector<uint64_t> numbers(numbers_wanted);
   std::vector<uint8_t> bytes(bytes_wanted);
-  if (client != display_call || selector < 4 || selector > 6 || g_frames < 3)
-    ik_log("  %s call %u (in %zu numbers, %zu bytes, out %u, %u)\n", name.c_str(), selector,
-           scalars.size(), in.size(), numbers_wanted, bytes_wanted);
+  if (client != display_call || selector < 4 || selector > 6 || g_frames < 3) {
+    std::string values;
+    char one[24];
+    for (uint64_t s : scalars) {
+      snprintf(one, sizeof one, " 0x%llx", static_cast<unsigned long long>(s));
+      values += one;
+    }
+    for (size_t i = 0; i + 4 <= in.size() && i < 16; i += 4) {
+      uint32_t word;
+      memcpy(&word, in.data() + i, 4);
+      snprintf(one, sizeof one, "%s%x", i ? " " : "; ", word);
+      values += one;
+    }
+    ik_log("  %s call %u (in %zu numbers, %zu bytes, out %u, %u)%s%s\n", name.c_str(), selector, scalars.size(),
+           in.size(), numbers_wanted, bytes_wanted, values.empty() ? "" : ":", values.c_str());
+  }
   out.ret = client(selector, scalars, in, numbers, bytes);
   if (out.ret) return;
   out.inband(bytes.data(), bytes.size());
@@ -1194,6 +1207,13 @@ void ik_set_panel(const ik_panel* panel) {
 
 int ik_panel_frames(void) {
   std::lock_guard<std::mutex> hold(g_lock);
+  return g_frames;
+}
+
+int ik_panel_show(uint32_t surface) {
+  std::lock_guard<std::mutex> hold(g_lock);
+  if (!g_panel.show) return -1;
+  if (surface) g_panel.show(surface);
   return g_frames;
 }
 

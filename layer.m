@@ -4,11 +4,13 @@
 // is announced, so a log shows how far it came.
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include "display.h"
 
 @interface CAContext : NSObject // private, in QuartzCore
 + (instancetype)remoteContextWithOptions:(NSDictionary *)options;
@@ -44,6 +46,40 @@ static void set_option(NSMutableDictionary *options, const char *name, id value)
     void *const *key = dlsym(RTLD_DEFAULT, name);
     if (key && *key && value) options[(__bridge NSString *)*key] = value;
     else say("no option %s\n", name);
+}
+
+static long call1(long number, long argument) {
+    register long x16 __asm__("x16") = number;
+    register long x0 __asm__("x0") = argument;
+    __asm__ volatile("svc #0x80" : "+r"(x0) : "r"(x16) : "memory", "cc");
+    return x0;
+}
+
+static IOSurfaceRef new_surface(int width, int height) {
+    NSDictionary *shape = @{ (__bridge id)kIOSurfaceWidth: @(width), (__bridge id)kIOSurfaceHeight: @(height),
+                             (__bridge id)kIOSurfaceBytesPerElement: @4, (__bridge id)kIOSurfacePixelFormat: @('BGRA') };
+    return IOSurfaceCreate((__bridge CFDictionaryRef)shape);
+}
+
+static uint32_t pixel(IOSurfaceRef surface, int x, int y) {
+    IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+    const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+    const uint32_t value = *(const uint32_t *)(base + (size_t)y * IOSurfaceGetBytesPerRow(surface) + (size_t)x * 4);
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+    return value;
+}
+
+// Is the display on, as backboardd sees it? Asks for it to be.
+static void wake_display(void) {
+    void *kit = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
+    int (*is_blanked)(void) = kit ? dlsym(kit, "BKSDisplayServicesDisplayIsBlanked") : NULL;
+    void (*set_blanked)(int) = kit ? dlsym(kit, "BKSDisplayServicesSetScreenBlanked") : NULL;
+    if (is_blanked) say("the display is %s\n", is_blanked() ? "off" : "on");
+    else say("no BKSDisplayServicesDisplayIsBlanked\n");
+    if (!set_blanked) { say("no BKSDisplayServicesSetScreenBlanked\n"); return; }
+    say("asking for the display to be on\n");
+    set_blanked(0);
+    if (is_blanked) say("the display is %s\n", is_blanked() ? "off" : "on");
 }
 
 int main(void) {
@@ -93,13 +129,43 @@ int main(void) {
         [CATransaction flush];
         say("handed over to the window server\n");
 
-        for (int second = 0; second < 40; second++) {
-            sleep(1);
-            if (second % 4 != 3) continue;
+        sleep(2);
+        say("the server has shown %ld pictures\n", call1(IK_CALL_SHOW, 0));
+
+        // The server can also be asked for a picture of the display, as for a screenshot.
+        void (*render)(mach_port_t, CFStringRef, IOSurfaceRef, int, int) = dlsym(RTLD_DEFAULT, "CARenderServerRenderDisplay");
+        const int w = (int)width, h = (int)height;
+        IOSurfaceRef pictures[2] = { new_surface(w, h), new_surface(w, h) };
+        CFStringRef screen = (__bridge CFStringRef)(display.name ?: @"LCD");
+        if (!render || !pictures[0] || !pictures[1]) { say("no way to ask for a picture\n"); render = NULL; }
+        else {
+            say("asking the server for a picture\n");
+            render(MACH_PORT_NULL, screen, pictures[0], 0, 0);
+            say("it drew: corner %08x, middle %08x, foot %08x\n", pixel(pictures[0], 4, 4),
+                pixel(pictures[0], w / 2, h / 2), pixel(pictures[0], w / 2, h - 4));
+        }
+        wake_display();
+        sleep(1);
+        say("the server has shown %ld pictures\n", call1(IK_CALL_SHOW, 0));
+
+        const CFTimeInterval begin = CACurrentMediaTime();
+        long shown = 0;
+        for (int frame = 0; CACurrentMediaTime() < begin + 38; frame++) {
             @autoreleasepool {
-                const CGFloat part = (second / 4) % 4 / 3.0;
-                tile.backgroundColor = color(1.0 - 0.6 * part, 0.82, 0.38 + 0.5 * part);
+                shown = call1(IK_CALL_SHOW, 0);
+                if (shown > 0 || !render) usleep(100000); // it does so by itself
+                else {
+                    render(MACH_PORT_NULL, screen, pictures[frame % 2], 0, 0);
+                    call1(IK_CALL_SHOW, (long)IOSurfaceGetID(pictures[frame % 2]));
+                    usleep(20000);
+                }
+                const int step = (int)((CACurrentMediaTime() - begin) / 4) % 4;
+                static int last = -1;
+                if (step == last) continue;
+                last = step;
+                tile.backgroundColor = color(1.0 - 0.2 * step, 0.82, 0.38 + 0.16 * step);
                 [CATransaction flush];
+                say("frame %d, the server has shown %ld\n", frame, shown);
             }
         }
         say("done\n");

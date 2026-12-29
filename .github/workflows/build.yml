@@ -31,7 +31,7 @@ jobs:
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall \
             -framework CoreFoundation -framework IOSurface screen.c -o screen.macho
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O1 -Wall \
-            -framework Foundation -framework QuartzCore -framework CoreGraphics layer.m -o layer.macho
+            -framework Foundation -framework QuartzCore -framework CoreGraphics -framework IOSurface layer.m -o layer.macho
           codesign -f -s - --entitlements layer.entitlements layer.macho
       - name: Compile
         run: |
