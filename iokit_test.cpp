@@ -198,6 +198,28 @@ int main() {
     CHECK(call(client, 5, {}, std::string(0x800, '\0'), 0, 0).ret != 0 && g_shows == before + 1);
   }
   CHECK(ik_panel_frames() == 3);
+  // A swap with events, to a panel that takes them.
+  static ik_swap got;
+  panel.swap = [](const ik_swap* swap) { got = *swap; };
+  ik_set_panel(&panel);
+  for (size_t shift : {size_t{0}, size_t{0x40}}) {
+    a = call(client, 4, {}, "", 1, 0);
+    const auto id = static_cast<uint32_t>(a.u64(8));
+    std::string state(shift ? 0x830 : 0x560, '\0');
+    const auto put = [&](size_t where, auto value) { memcpy(&state[where], &value, sizeof value); };
+    put(0x98 + shift, id);
+    put(0x9c + shift, uint32_t{0x77});
+    put(0x50 + 8, uint64_t{0x100000005});
+    put(0x78, uint64_t{9});
+    put(0x2a8 + shift + 4, uint32_t{0x1203});
+    put(0x2bc + shift, uint32_t{0x1303});
+    const int before = g_shows;
+    got = {};
+    CHECK(call(client, 5, {}, state, 0, 0).ret == 0 && g_shows == before && got.surface == 0x77);
+    CHECK(got.wait_count == 1 && got.waits[0].port == 0x1203 && got.waits[0].value == 0x100000005);
+    CHECK(got.signal_count == 1 && got.signals[0].port == 0x1303 && got.signals[0].value == 9);
+    CHECK(call(client, 5, {}, state.substr(0, 0xb0 + shift), 0, 0).ret == 0 && got.wait_count == 0 && got.signal_count == 0);
+  }
   uint64_t result = 0;
   CHECK(ik_iokit_trap(client, &result) && result == 0xe00002c7);
   CHECK(!ik_iokit_trap(mach_task_self(), &result));

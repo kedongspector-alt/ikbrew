@@ -827,7 +827,37 @@ int32_t swap_end(const std::string& state) {
   if (++g_frames <= 3)
     ik_log("  display: swap %u, id at 0x%zx of 0x%zx, layers 0x%x 0x%x 0x%x 0x%x\n", g_swap - kFirstSwap, at,
            state.size(), layers[0], layers[1], layers[2], layers[3]);
-  if (shown && g_panel.show) g_panel.show(shown);
+  ik_swap swap = {};
+  swap.number = g_swap - kFirstSwap;
+  swap.surface = shown;
+  // Five slots for events (iDroid's layout): the values to wait for and to signal, then both events' ports.
+  if ((at == 0x98 || at == 0xd8) && state.size() >= at + 0x238)
+    for (size_t slot = 0; slot < 5; ++slot) {
+      ik_swap_event wait = {}, signal = {};
+      memcpy(&wait.port, state.data() + at + 0x210 + 4 * slot, 4);
+      memcpy(&signal.port, state.data() + at + 0x224 + 4 * slot, 4);
+      memcpy(&wait.value, state.data() + 0x50 + 8 * slot, 8);
+      memcpy(&signal.value, state.data() + 0x78 + 8 * slot, 8);
+      if (wait.port) swap.waits[swap.wait_count++] = wait;
+      if (signal.port) swap.signals[swap.signal_count++] = signal;
+    }
+  if (g_frames <= 3) {
+    for (int i = 0; i < swap.wait_count; ++i)
+      ik_log("  display: drawn once 0x%x is at %llu\n", swap.waits[i].port, static_cast<unsigned long long>(swap.waits[i].value));
+    for (int i = 0; i < swap.signal_count; ++i)
+      ik_log("  display: 0x%x gets %llu once it is off\n", swap.signals[i].port, static_cast<unsigned long long>(swap.signals[i].value));
+    std::string words;
+    for (size_t o = 0; o + 4 <= state.size() && words.size() < 900; o += 4) {
+      uint32_t word;
+      memcpy(&word, state.data() + o, 4);
+      char text[24];
+      snprintf(text, sizeof text, " %zx:%x", o, word);
+      if (word) words += text;
+    }
+    ik_log("  display: its state:%s\n", words.c_str());
+  }
+  if (g_panel.swap) g_panel.swap(&swap);
+  else if (shown && g_panel.show) g_panel.show(shown);
   return 0;
 }
 

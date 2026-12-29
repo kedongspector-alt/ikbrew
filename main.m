@@ -44,7 +44,20 @@ static void presentFrame(const uint32_t *pixels, int width, int height) {
     });
 }
 
-// A guest gave the display a new picture.
+static void putPicture(IOSurfaceRef picture) { // on the main thread
+    gPanel.hidden = NO;
+    if (gPanel.layer.contents == (__bridge id)picture) gPanel.layer.contents = nil; // it has changed inside
+    gPanel.layer.contents = (__bridge id)picture;
+}
+
+// A guest gave the display a new picture, which the GPU may still be drawing.
+static void showSwap(const ik_swap *swap) {
+    const int shown = ++gShown;
+    if (shown == 1 || shown % 300 == 0) ik_log("  display: %d pictures so far\n", shown);
+    ik_glass_swap(swap, putPicture);
+}
+
+// The same for a picture that is finished.
 static void showSurface(uint32_t surface) {
     int shown = ++gShown;
     if (gServices) { if (shown == 1 || shown % 300 == 0) ik_log("  display: %d pictures so far\n", shown); }
@@ -52,8 +65,7 @@ static void showSurface(uint32_t surface) {
     IOSurfaceRef picture = IOSurfaceLookup(surface);
     if (!picture) { ik_log("  display: there is no surface 0x%x\n", surface); return; }
     dispatch_async(dispatch_get_main_queue(), ^{
-        gPanel.hidden = NO;
-        gPanel.layer.contents = (__bridge id)picture;
+        putPicture(picture);
         CFRelease(picture);
     });
 }
@@ -256,7 +268,7 @@ static BOOL running; // one guest run at a time; main thread only
     }
     [self withHelper:^{
         CGSize pixels = UIScreen.mainScreen.nativeBounds.size;
-        ik_panel panel = { (uint32_t)pixels.width, (uint32_t)pixels.height, 458, showSurface };
+        ik_panel panel = { (uint32_t)pixels.width, (uint32_t)pixels.height, 458, showSurface, showSwap };
         BOOL compiler = startShaderCompiler();
         gShown = 0;
         gServices = YES;

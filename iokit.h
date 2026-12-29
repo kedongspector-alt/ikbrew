@@ -11,10 +11,30 @@
 extern "C" {
 #endif
 
+typedef struct { // a value that an event, known by its port, reaches at some time
+    uint32_t port;
+    uint64_t value;
+} ik_swap_event;
+
+typedef struct {
+    uint32_t number, surface; // an IOSurface's id, or 0
+    int wait_count, signal_count;
+    ik_swap_event waits[5];   // the picture is in the surface once these have come
+    ik_swap_event signals[5]; // to be told once the picture is off the screen again
+} ik_swap;
+
 typedef struct {
     uint32_t width, height, ppi;
     void (*show)(uint32_t surface); // an IOSurface's id: it is on the screen from now on
+    void (*swap)(const ik_swap *swap); // the same for a swap with its events; may be NULL
 } ik_panel;
+
+#ifdef __OBJC__
+#import <IOSurface/IOSurfaceRef.h>
+// Waits for a swap's picture, has `put` show it on the main thread, and tells whoever waits for
+// the picture before that it is off the screen. Returns at once. In glass.m.
+void ik_glass_swap(const ik_swap *swap, void (*put)(IOSurfaceRef picture));
+#endif
 
 // The guest's display. Without one there is no such service, and guests see iOS's own.
 void ik_set_panel(const ik_panel *panel);
