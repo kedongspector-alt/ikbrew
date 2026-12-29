@@ -3,6 +3,9 @@
 // and a second thread. Plain write() for output, so each step is visible.
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <string.h>
 #include <unistd.h>
@@ -14,6 +17,27 @@ static void *worker(void *arg) {
     *value = *value * 2;
     say("app: worker thread ran\n");
     return NULL;
+}
+
+// The two ways to set a kernel timer: at a time, and at a time with some room.
+// 0: a message came once it was up. The calls are in no public header.
+static int timer_fires(bool with_room) {
+    mach_port_t (*create)(void) = dlsym(RTLD_DEFAULT, "mk_timer_create");
+    kern_return_t (*arm)(mach_port_t, uint64_t) = dlsym(RTLD_DEFAULT, "mk_timer_arm");
+    kern_return_t (*arm_leeway)(mach_port_t, uint64_t, uint64_t, uint64_t) = dlsym(RTLD_DEFAULT, "mk_timer_arm_leeway");
+    kern_return_t (*destroy)(mach_port_t) = dlsym(RTLD_DEFAULT, "mk_timer_destroy");
+    if (!create || !destroy || !(with_room ? (void *)arm_leeway : (void *)arm)) return 1;
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    const uint64_t up = mach_absolute_time() + 20 * NSEC_PER_MSEC * base.denom / base.numer;
+    const mach_port_t timer = create();
+    if (!timer) return 2;
+    const kern_return_t set = with_room ? arm_leeway(timer, 1, up, 0) : arm(timer, up);
+    struct { mach_msg_header_t header; uint8_t rest[256]; } news = { 0 };
+    const kern_return_t came = set ? set : mach_msg(&news.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof news, timer, 3000, MACH_PORT_NULL);
+    const bool early = mach_absolute_time() < up;
+    destroy(timer);
+    return set ? 3 : came ? 4 : early ? 5 : 0;
 }
 
 int main(void) {
@@ -72,6 +96,12 @@ int main(void) {
         dispatch_sync(outer, ^{});
         if (turns != 600) { say("app: turns missing\n"); return 8; }
         say("app: waiting for a turn ok\n");
+        const int plain = timer_fires(false), roomy = timer_fires(true);
+        if (plain || roomy) {
+            say([NSString stringWithFormat:@"app: kernel timers wrong, %d and %d\n", plain, roomy].UTF8String);
+            return 9;
+        }
+        say("app: kernel timers ok\n");
         // A block as a method: needs the one library outside the shared cache.
         SEL twice = sel_registerName("twice:");
         IMP code = imp_implementationWithBlock(^int(id me, int number) { (void)me; return number * 2; });

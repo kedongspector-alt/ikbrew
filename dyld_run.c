@@ -671,6 +671,7 @@ static bool passes_to_kernel(int64_t num) {
     case -37: case -38: case -40: case -41: case -42: case -43: case -47: case -50: case -59: case -60:
     case -46: // pid_for_task
     case -61: case -70: case -72: case -76: case -77: case -89: case -90: case -91: case -92: case -93: case -94:
+    case -95: // mk_timer_arm_leeway: the window server keeps the time of its frames with it
         return true;
     default:
         return false;
