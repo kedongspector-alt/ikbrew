@@ -152,6 +152,17 @@ static void log_backtrace(uint64_t fp) {
     }
 }
 
+void ik_log_stack(uint64_t address, uint64_t fp) {
+    log_address("  at", address & 0x0000007fffffffffull);
+    log_backtrace(fp);
+}
+
+bool ik_in_guest_image(uint64_t address) {
+    for (int i = 0; i < g_image_count; i++)
+        if (address >= (uint64_t)g_images[i].base && address - (uint64_t)g_images[i].base < g_images[i].size) return true;
+    return false;
+}
+
 // A faulting guest is reported and abandoned instead of taking the app down.
 static void on_fault(int sig, siginfo_t *info, void *context) {
     if (g_in_guest && ik_fault_hook && ik_fault_hook(sig, info->si_addr, context)) return;

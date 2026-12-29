@@ -24,6 +24,7 @@
 #include <mach/thread_status.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -39,6 +40,7 @@
 #include <sys/clonefile.h>
 #include <sys/ucontext.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
 
@@ -861,6 +863,55 @@ static pthread_mutex_t g_syscall_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 
 typedef struct { uint64_t func, arg, stack, self, flags; process *owner; } new_thread;
 
+// Who waits where. A program that hangs makes no more calls, so its log just ends; near
+// the end of a run this says what each of its threads is doing.
+typedef struct {
+    _Atomic bool taken, inside;  // inside a call, or in the program's own code
+    _Atomic uint64_t since;      // when that began
+    int number;
+    int64_t call;
+    uint64_t x[4], lr, fp;
+    mach_port_t thread;
+} whereabouts;
+static whereabouts g_whereabouts[512];
+static _Thread_local whereabouts *t_whereabouts;
+static _Thread_local uint64_t t_guest_fp; // of a call that came as a trap
+
+static whereabouts *my_whereabouts(void) {
+    for (int i = 0; !t_whereabouts && i < 512; i++) {
+        if (atomic_exchange(&g_whereabouts[i].taken, true)) continue;
+        t_whereabouts = &g_whereabouts[i];
+        t_whereabouts->thread = pthread_mach_thread_np(pthread_self());
+    }
+    return t_whereabouts;
+}
+
+static void log_whereabouts(void) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), long_time = 5000000000ull;
+    for (int number = 2; number < 64; number++)
+        for (int i = 0; i < 512; i++) {
+            whereabouts *w = &g_whereabouts[i];
+            const uint64_t since = w->since;
+            if (!w->taken || w->number != number || !since || now < since + long_time) continue;
+            const int seconds = (int)((now - since) / 1000000000);
+            if (w->inside) {
+                if (w->call == 368 || w->call == 374 || w->call == 375) continue; // a worker without work
+                ik_log("[%d] waits for %d s in call %lld(0x%llx, 0x%llx, 0x%llx, 0x%llx)\n", number, seconds, (long long)w->call,
+                       (unsigned long long)w->x[0], (unsigned long long)w->x[1], (unsigned long long)w->x[2], (unsigned long long)w->x[3]);
+                ik_log_stack(w->lr, w->fp);
+                continue;
+            }
+            arm_thread_state64_t state;
+            mach_msg_type_number_t words = ARM_THREAD_STATE64_COUNT;
+            if (thread_suspend(w->thread) != KERN_SUCCESS) continue;
+            kern_return_t kr = thread_get_state(w->thread, ARM_THREAD_STATE64, (thread_state_t)&state, &words);
+            thread_resume(w->thread);
+            if (kr != KERN_SUCCESS || !ik_in_guest_image(state.__pc)) continue; // between two pieces of work
+            ik_log("[%d] has made no call for %d s, busy with its own code\n", number, seconds);
+            ik_log_stack(state.__pc, state.__fp);
+        }
+}
+
 static void dyld_syscall(ik_frame *f);
 static _Thread_local bool t_locked; // this thread is inside a call that holds the lock
 
@@ -869,6 +920,11 @@ static _Thread_local bool t_locked; // this thread is inside a call that holds t
 static int run_guest(const void *entry, void *sp, const uint64_t regs[6]) {
     int code = ik_execute(dyld_syscall, entry, sp, regs);
     ik_hush(false);
+    if (t_whereabouts) {
+        t_whereabouts->since = 0;
+        t_whereabouts->taken = false;
+        t_whereabouts = NULL;
+    }
     if (t_locked) {
         t_locked = false;
         pthread_mutex_unlock(&g_syscall_lock);
@@ -2111,7 +2167,23 @@ static void guest_syscall(ik_frame *f);
 static void dyld_syscall(ik_frame *f) {
     if ((uint32_t)f->x[16] == PLATFORM) { guest_syscall(f); return; }
     const bool hushed = ik_hush(too_much_to_log((int32_t)f->x[16]));
+    whereabouts *me = P->managed ? my_whereabouts() : NULL;
+    if (me) {
+        me->since = 0; // not to be read while it changes
+        me->number = P->number;
+        me->call = (int32_t)f->x[16];
+        memcpy(me->x, f->x, sizeof me->x);
+        me->lr = f->lr;
+        me->fp = t_guest_fp ? t_guest_fp : (uint64_t)__builtin_frame_address(0);
+        me->inside = true;
+        me->since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
+    t_guest_fp = 0;
     guest_syscall(f);
+    if (me) {
+        me->inside = false;
+        me->since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
     ik_hush(hushed);
 }
 
@@ -2318,16 +2390,28 @@ enum { PERSONA_ALLOC = 1, PERSONA_DEALLOC = 3, PERSONA_GET = 4, PERSONA_INFO = 5
 static _Thread_local uint32_t t_persona; // the one it is about to start a program with
 static _Thread_local uint32_t t_persona_type; // what launchd last looked for, just before starting a program
 
+// Whose a persona is. The names iOS gives them end in the user's number, 0 for the system's.
+static uint32_t persona_user(const persona_info *one) {
+    if (strncmp(one->name, "FEEDEEEE-", 9) != 0 || strlen(one->name) != 36) return one->uid;
+    const uint32_t user = (uint32_t)strtoul(one->name + 28, NULL, 16);
+    return user ? user : UINT32_MAX;
+}
+
+// A program that launchd started before there were personas has the one of its user.
 static const persona_info *persona_of(int pid) {
     const sh_member *p = sh_member_with(S, pid);
-    const persona_info *found = NULL;
+    const persona_info *own = NULL, *systems = NULL, *any = NULL;
     if (!p) return NULL; // nor has launchd one
     for (int i = 0; i < 16; i++) {
         const persona_info *one = &g_personas[i];
         if (one->id && one->id == p->persona) return one;
-        if (one->id && !found && (uint32_t)one->type == (p->persona_type ? p->persona_type : 6)) found = one;
+        if (!one->id || (uint32_t)one->type != (p->persona_type ? p->persona_type : 6)) continue;
+        const uint32_t user = persona_user(one);
+        if (!own && user == p->uid) own = one;
+        if (!systems && user == UINT32_MAX) systems = one;
+        if (!any) any = one;
     }
-    return found;
+    return own ? own : systems ? systems : any;
 }
 
 // usermanagerd --init hands its personas to the kernel at every start of an iPhone.
@@ -2353,6 +2437,10 @@ static void gather_personas(CFTypeRef from, int depth) {
             one.type = of == 3 ? 4 : of == 5 ? 6 : of == 2 || of == 6 ? 2 : 0;
             one.id = (uint32_t)number;
             CFStringGetCString(name, one.name, sizeof one.name, kCFStringEncodingUTF8);
+            one.uid = persona_user(&one);
+            // For those iOS makes itself, the name says the kind as well (as seen when they are made).
+            if (strncmp(one.name, "FEEDEEEE-", 9) == 0 && strlen(one.name) == 36)
+                one.type = one.name[24] == '3' ? 4 : one.name[24] == '5' ? 6 : one.name[24] == '0' ? 5 : one.type;
             for (int i = 0; number > 0 && i < 16; i++) {
                 if (g_personas[i].id == one.id) break;
                 if (g_personas[i].id) continue;
@@ -3265,6 +3353,7 @@ static bool on_guest_fault(int sig, void *address, void *context) {
         for (int i = 0; i < 18; i++) f.x[i] = uc->uc_mcontext->__ss.__x[i];
         f.lr = uc->uc_mcontext->__ss.__lr;
         f.nzcv = uc->uc_mcontext->__ss.__cpsr & 0xF0000000u;
+        t_guest_fp = uc->uc_mcontext->__ss.__fp;
         dyld_syscall(&f);
         for (int i = 0; i < 18; i++) uc->uc_mcontext->__ss.__x[i] = f.x[i];
         uc->uc_mcontext->__ss.__cpsr = (uint32_t)((uc->uc_mcontext->__ss.__cpsr & 0x0FFFFFFFu) |
@@ -3401,6 +3490,13 @@ static void process_run(process *p) {
 }
 
 static char g_dyld_path[1024];
+
+static void *helper_whereabouts(void *unused) {
+    (void)unused;
+    sleep(50);
+    log_whereabouts();
+    return NULL;
+}
 
 static void *child_main(void *context) {
     process *p = context;
@@ -3660,6 +3756,8 @@ bool ik_run_remote(const ik_service *service) {
         ik_fault_hook = on_guest_fault;
         mkdir(host_path("/data"), 0700);
         mkdir(host_path("/data/programs"), 0700);
+        pthread_t teller;
+        if (pthread_create(&teller, NULL, helper_whereabouts, NULL) == 0) pthread_detach(teller);
     }
     bool ok = ready && g_process_count < MAX_PROCS && process_load(p, g_dyld_path);
     if (ok) {
@@ -4087,6 +4185,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     pthread_attr_destroy(&attr);
     if (!client_path) for (int i = 0; i < seconds * 10 && !service.finished; i++) {
         if (i && i % 100 == 0) ik_log("---- %d s of %d ----\n", i / 10, seconds); // tells a cut off run from a quiet one
+        if (i == (seconds - 10) * 10 && service.managed) log_whereabouts();
         usleep(100000);
     }
     if (service.finished) ik_log("%s exited with code %d", exec_path, service.exit_code);

@@ -26,6 +26,10 @@ extern bool (*ik_fault_hook)(int sig, void *address, void *context);
 void ik_clear_images(void);
 void ik_note_image(const char *name, const uint8_t *base, size_t size);
 
+// Logs where a guest thread is: an address in it, and who called, from its frame pointer.
+void ik_log_stack(uint64_t address, uint64_t fp);
+bool ik_in_guest_image(uint64_t address);
+
 // True if `address` is code of dyld: the loaded one, or the one in a guest cache.
 bool ik_in_dyld(uint64_t address);
 
