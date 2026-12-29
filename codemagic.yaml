@@ -52,6 +52,7 @@ workflows:
           xcrun -sdk macosx clang -arch arm64 -O1 -Wall shared.c shared_test.c -o shared_test && ./shared_test
           xcrun -sdk macosx clang++ -arch arm64 -std=c++20 -g -O1 -Wall -fsanitize=address,undefined iokit_test.cpp -o iokit_test && ./iokit_test
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation -framework IOSurface glass.m glass_test.m -o glass_test && ./glass_test
+          xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation names.c names_test.m -o names_test && ./names_test
           # The full log is an artifact; only the results are shown here.
           code=0
           ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho > test.log 2>&1 || code=$?
@@ -103,14 +104,14 @@ workflows:
           xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 -std=c++20 -O1 -Wall -c iokit.cpp -o iokit.o
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
             -DIK_BUILD="\"$BUILD\"" -fobjc-arc -O1 -Wall -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreFoundation -framework QuartzCore -framework IOSurface -framework Metal -lc++ \
-            main.m glass.m helper_host.m helper_link.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S guest_blob.S iokit.o -o Payload/Brew.app/Brew
+            main.m glass.m helper_host.m helper_link.m helper_port.m ikernel.c names.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S guest_blob.S iokit.o -o Payload/Brew.app/Brew
           cp Info.plist Payload/Brew.app/
           # The helper: a second process of Brew, as an app extension.
           HELPER=Payload/Brew.app/PlugIns/BrewHelper.appex
           mkdir -p $HELPER
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
             -DIK_BUILD="\"$BUILD\"" -fobjc-arc -O1 -Wall -fapplication-extension -e _NSExtensionMain -framework Foundation -framework CoreFoundation -lc++ \
-            helper.m helper_serve.m helper_port.m ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S guest_blob.S iokit.o -o $HELPER/BrewHelper
+            helper.m helper_serve.m helper_port.m ikernel.c names.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S guest_blob.S iokit.o -o $HELPER/BrewHelper
           cp helper-Info.plist $HELPER/Info.plist
           for list in $HELPER/Info.plist Payload/Brew.app/Info.plist; do
             plutil -replace CFBundleShortVersionString -string "$VERSION" $list

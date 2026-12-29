@@ -46,6 +46,9 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
 bool ik_run_service(const char *dyld_path, const char *main_path, const char *exec_path,
                     const char *client_path, int seconds, char *log, size_t log_size);
 
+// Whether launchd's next run may start the real SpringBoard, if it is in Brew's folder.
+void ik_want_shell(bool wanted);
+
 // Loads the Mach-O at `path`, runs it and writes a trace into `log`.
 // Returns true if it exited 0.
 bool ik_run_guest(const char *path, char *log, size_t log_size);

@@ -4,6 +4,7 @@
 #include "loader.h"
 #include "remote.h"
 #include "kernel_internal.h"
+#include "names.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -126,9 +127,12 @@ static void log_address(const char *label, uint64_t address) {
             const uint8_t *host = _dyld_get_shared_cache_range(&host_size);
             if (strcmp(g_images[i].name, "cache") == 0 && host && offset < host_size &&
                 dladdr(host + offset, &info) && info.dli_sname) {
-                const char *file = strrchr(info.dli_fname, '/');
+                const char *file = strrchr(info.dli_fname, '/'), *name = info.dli_sname;
+                char method[240];
+                if (strcmp(name, "<redacted>") == 0 && ik_method_name((uint64_t)info.dli_saddr, info.dli_fbase, method, sizeof method))
+                    name = method;
                 ik_log("%s %s+0x%llx %s %s\n", label, g_images[i].name, (unsigned long long)offset,
-                       file ? file + 1 : info.dli_fname, info.dli_sname);
+                       file ? file + 1 : info.dli_fname, name);
             } else {
                 ik_log("%s %s+0x%llx\n", label, g_images[i].name, (unsigned long long)offset);
             }
@@ -141,7 +145,7 @@ static void log_address(const char *label, uint64_t address) {
 // Follows the frame pointer chain, reading through the VM layer so that a
 // broken chain ends the walk instead of faulting again.
 static void log_backtrace(uint64_t fp) {
-    for (int i = 0; i < 12 && fp; i++) {
+    for (int i = 0; i < 24 && fp; i++) {
         uint64_t frame[2];
         vm_size_t got = 0;
         if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof frame, (vm_address_t)frame, &got)
@@ -165,6 +169,7 @@ bool ik_in_guest_image(uint64_t address) {
 
 // A faulting guest is reported and abandoned instead of taking the app down.
 static void on_fault(int sig, siginfo_t *info, void *context) {
+    if (ik_probing) siglongjmp(ik_probe, 1);
     if (g_in_guest && ik_fault_hook && ik_fault_hook(sig, info->si_addr, context)) return;
     ucontext_t *uc = context;
     uint64_t pc = uc->uc_mcontext->__ss.__pc;

@@ -14,7 +14,7 @@
 #define SH_MEMBERS  40
 #define SH_STAND_INS 2000
 #define SH_PERSONAS 16
-#define SH_SIGNATURE 65536
+#define SH_SIGNATURE 131072 // SpringBoard alone has 514 permissions, 99600 bytes with the rest
 #define SH_PAIRS    64
 
 #pragma pack(push, 4)

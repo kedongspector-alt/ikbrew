@@ -25,6 +25,7 @@ static UIImageView *gScreen;
 static UIView *gPanel; // the display of a guest that uses iOS's own way to it
 static _Atomic int gShown;
 static UILabel *gStatus; // under the picture: how long a run still takes
+static BOOL gShell;    // the next run is one with SpringBoard
 static BOOL gServices; // the pictures come from a service, among others whose log matters
 static _Atomic int gTap, gQuit;
 static _Atomic int32_t gTapX, gTapY;
@@ -234,11 +235,15 @@ static BOOL running; // one guest run at a time; main thread only
     [back setTitle:@"backboardd on Brew's screen" forState:UIControlStateNormal];
     [back addTarget:self action:@selector(runBackboard) forControlEvents:UIControlEventTouchUpInside];
 
+    UIButton *home = [UIButton buttonWithType:UIButtonTypeSystem];
+    [home setTitle:@"SpringBoard (Apple)" forState:UIControlStateNormal];
+    [home addTarget:self action:@selector(runSpringBoard) forControlEvents:UIControlEventTouchUpInside];
+
     UIButton *helpers = [UIButton buttonWithType:UIButtonTypeSystem];
     [helpers setTitle:@"Test helpers" forState:UIControlStateNormal];
     [helpers addTarget:self action:@selector(testHelpers) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, screen, two, apple, notify, first, both, settings, far, all, back, helpers, self.output]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[run, probe, dyld, app, gfx, metal, screen, two, apple, notify, first, both, settings, far, all, back, home, helpers, self.output]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 2;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -260,10 +265,16 @@ static BOOL running; // one guest run at a time; main thread only
 - (void)runAllWithHelper { [self withHelper:^{ [self runLaunchd]; }]; }
 
 // The same with a display of the phone's own size, for Apple's backboardd.
-- (void)runBackboard {
+- (void)runBackboard { [self runOnScreen:NO]; }
+
+// And with Apple's SpringBoard in the place of the test program.
+- (void)runSpringBoard { [self runOnScreen:YES]; }
+
+- (void)runOnScreen:(BOOL)shell {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    if (![NSFileManager.defaultManager fileExistsAtPath:[docs stringByAppendingPathComponent:@"backboardd"]]) {
-        self.output.text = @"backboardd is not in Brew's folder yet. Put it there with the other files.";
+    for (NSString *file in shell ? @[@"backboardd", @"SpringBoard"] : @[@"backboardd"]) {
+        if ([NSFileManager.defaultManager fileExistsAtPath:[docs stringByAppendingPathComponent:file]]) continue;
+        self.output.text = [NSString stringWithFormat:@"%@ is not in Brew's folder yet. Put it there with the other files.", file];
         return;
     }
     [self withHelper:^{
@@ -272,10 +283,12 @@ static BOOL running; // one guest run at a time; main thread only
         BOOL compiler = startShaderCompiler();
         gShown = 0;
         gServices = YES;
+        gShell = shell;
         ik_set_panel(&panel);
         ScreenController *screen = [ScreenController new];
         screen.modalPresentationStyle = UIModalPresentationFullScreen;
         [self presentViewController:screen animated:YES completion:^{
+            if (shell) { [self runService:@"launchd" at:"/sbin/launchd" client:nil]; return; }
             // Something for the window server to show.
             NSString *client = [docs stringByAppendingPathComponent:@"layer.macho"];
             [[NSData dataWithBytes:layer_blob length:(NSUInteger)(layer_blob_end - layer_blob)] writeToFile:client atomically:YES];
@@ -375,7 +388,11 @@ static BOOL running; // one guest run at a time; main thread only
     NSString *program = [docs stringByAppendingPathComponent:name];
     if (running) return;
     running = YES;
-    int seconds = client ? (gServices ? 60 : 30) : strcmp(path, "/sbin/launchd") == 0 ? (gServices ? 90 : 40) : 10; // with a client it ends as soon as that does
+    const BOOL shell = gShell;
+    gShell = NO;
+    ik_want_shell(shell);
+    UIApplication.sharedApplication.idleTimerDisabled = YES; // nobody touches the phone meanwhile
+    int seconds = shell ? 120 : client ? (gServices ? 60 : 30) : strcmp(path, "/sbin/launchd") == 0 ? (gServices ? 90 : 40) : 10; // with a client it ends as soon as that does
     NSDate *start = [NSDate date];
     int limit = seconds + (client ? 40 : 0); // a client waits for the service first
     self.output.text = [NSString stringWithFormat:@"running %@...", name];
@@ -396,6 +413,7 @@ static BOOL running; // one guest run at a time; main thread only
         dispatch_async(dispatch_get_main_queue(), ^{
             self.output.text = text;
             running = NO;
+            UIApplication.sharedApplication.idleTimerDisabled = NO;
             // The services go on, so a screen they draw on stays until Stop is tapped.
             if (self.presentedViewController && !gShown) [self dismissViewControllerAnimated:YES completion:nil];
         });

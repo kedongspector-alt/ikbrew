@@ -121,7 +121,14 @@ typedef struct process {
     char label[128];       // what launchd calls it
     bool for_system, for_user; // the domains of launchd it belongs to
     bool boot_task;       // runs beside launchd's start; launchd takes it as already done
+    bool shell;           // SpringBoard: launchd starts it itself, with an environment
+    char more_env[12][160];
 } process;
+
+// SpringBoard is only run when asked for: it takes the last place in Brew.
+#define SHELL_LABEL "com.apple.SpringBoard"
+static bool g_with_shell;
+void ik_want_shell(bool wanted) { g_with_shell = wanted; }
 
 static process *g_processes[MAX_PROCS];
 static int g_process_count;
@@ -130,7 +137,8 @@ static int g_process_count;
 // each gets a number, never runs, and counts as having ended with success.
 #define STAND_IN_FIRST 1000
 #define STAND_IN_MAX   2000
-enum { ENDED, RUNNING, REAL, APP }; // REAL: a guest process has this number. APP: runs, and never was xpcproxy
+// REAL: a guest process has this number. APP: runs, and never was xpcproxy. SHELL: both of these.
+enum { ENDED, RUNNING, REAL, APP, SHELL };
 static sh_state *S; // shared with the helpers
 static ik_remote g_remote;
 #define g_stand_ins      (S->stand_ins)
@@ -372,7 +380,7 @@ static void guest_write(ik_frame *f, uint64_t fd, const uint8_t *bytes, size_t l
     const int shown = (int)(len < 400 ? len : 400);
     if (!owns_fd(fd) || !(is_data(fd_path(fd)) || is_pipe(fd))) {
         const bool hushed = ik_hush(false); // what a program says is worth reading, up to a point
-        if (++P->said > 200) ik_hush(hushed);
+        if (++P->said > (P->shell ? 4000 : 200)) ik_hush(hushed);
         ik_log("  output[%d]: %.*s\n", P->number, (int)(len < 511 ? len : 511), (const char *)bytes);
         ik_hush(hushed);
         done(f, len);
@@ -892,10 +900,12 @@ typedef struct {
     uint64_t x[5], lr, fp;
     mach_port_t thread;
     bool draws;                  // it gives the display its pictures
+    bool main;                   // the program's first thread
     uint64_t told;               // the `since` of the last wait of its that is in the log
 } whereabouts;
 static whereabouts g_whereabouts[512];
 static _Thread_local whereabouts *t_whereabouts;
+static _Thread_local bool t_main;
 static _Thread_local uint64_t t_guest_fp; // of a call that came as a trap
 
 static whereabouts *my_whereabouts(void) {
@@ -904,6 +914,7 @@ static whereabouts *my_whereabouts(void) {
         t_whereabouts = &g_whereabouts[i];
         t_whereabouts->thread = pthread_mach_thread_np(pthread_self());
         t_whereabouts->draws = false;
+        t_whereabouts->main = t_main;
     }
     return t_whereabouts;
 }
@@ -936,6 +947,20 @@ static void log_whereabouts(void) {
             if (!w->taken || w->number != number || !since || now < since + (w->draws ? 0 : long_time)) continue;
             log_whereabout(w, (double)(now - since) / 1e9);
         }
+}
+
+// How far SpringBoard and the window server have come, by their first threads.
+static void log_progress(void) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < 512; i++) {
+        const whereabouts *w = &g_whereabouts[i];
+        const uint64_t since = w->since;
+        if (!w->taken || !w->main || !since || w->number < 2 || w->number > g_process_count) continue;
+        const process *p = g_processes[w->number - 1];
+        if (!p->shell && !strstr(p->exec_path, "/backboardd")) continue;
+        ik_log("first thread of %s:\n", p->exec_path);
+        log_whereabout(w, now > since ? (double)(now - since) / 1e9 : 0);
+    }
 }
 
 // The thread that draws should be back sixty times a second. Where it stays longer is told
@@ -1394,7 +1419,8 @@ static int change_note(event_queue *q, uint64_t loop, guest_event *e) {
         if (e->ident == 1) return 0;
         if (g_stand_in_state[e->ident - STAND_IN_FIRST] == ENDED)
             queue_proc_event(q, note, e, e->fflags & (PROC_EXIT | PROC_EXITSTATUS), 0);
-        else if ((e->fflags & PROC_EXEC) && !is_boot_task(e->ident) && g_stand_in_state[e->ident - STAND_IN_FIRST] != APP) // xpcproxy has turned into the service
+        else if ((e->fflags & PROC_EXEC) && !is_boot_task(e->ident) && g_stand_in_state[e->ident - STAND_IN_FIRST] != APP &&
+                 g_stand_in_state[e->ident - STAND_IN_FIRST] != SHELL) // xpcproxy has turned into the service
             queue_proc_event(q, note, e, PROC_EXEC, 0);
         return 0;
     }
@@ -2021,7 +2047,8 @@ static void list_offered(void) {
             if (!larger) { free(keys); keys = NULL; room = count; } else g_offered = larger;
         }
         snprintf(path, sizeof path, "%.*s%s", (int)stem, g_main_path, program[0] == '/' ? strrchr(program, '/') + 1 : "");
-        const bool runs = program[0] == '/' && access(path, R_OK) == 0;
+        const bool runs = program[0] == '/' && access(path, R_OK) == 0 &&
+                          (g_with_shell || strcmp(strrchr(program, '/'), "/SpringBoard") != 0);
         if (label[0] && program[0] == '/' && count < room) {
             char *copy = strdup(label);
             if (copy) g_offered[count++] = (offered){ copy, runs };
@@ -2098,6 +2125,10 @@ static bool refused_before(ik_frame *f) {
 // service is one of iOS's, and Brew has only a stand-in for it.
 static bool is_unserved(const char *name) {
     if (strcmp(name, BRIGHT_PICTURES) == 0) return true;
+    // Asked by backboardd and SpringBoard whether settings must be moved over from an older
+    // iOS. Its job names no services, so the list does not have it. backboardd goes on to
+    // SpringBoard once it is answered, so without that it may as well wait.
+    if (g_with_shell && strcmp(name, "com.apple.datamigrator") == 0) return true;
     // Looked for by programs that carry on while there is no answer.
     static const char *const quiet[] = {
         "com.apple.FSEvents", "com.apple.distributed_notifications@1v3", "com.apple.nehelper",
@@ -2303,12 +2334,14 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc
 
 // The log is for finding out where a program stops. A service can make tens of thousands
 // of file calls (lsd does, to get to know every app), and logging them all only slows it.
+static int log_limit(void) { return g_with_shell ? 2 * MAX_CALLS : MAX_CALLS; }
 static bool too_much_to_log(int64_t num) {
     if (!P->managed) return false;
     const int calls = ++P->calls;
     if (calls == FILE_CALLS) ik_log("[%d] %s: its file calls are not logged from here\n", P->number, P->exec_path);
     if (calls % 20000 == 0) { ik_hush(false); ik_log("[%d] %s: %d calls so far\n", P->number, P->exec_path, calls); }
-    if (g_calls > MAX_CALLS) return true;
+    if (g_with_shell && !P->shell && calls > (strstr(P->exec_path, "/backboardd") ? 12000 : 2500)) return true; // it needs the room
+    if (g_calls > log_limit()) return true;
     if (calls < FILE_CALLS) return false;
     switch (num) {
     case 3: case 5: case 6: case 33: case 58: case 73: case 74: case 153: case 189: case 190: case 197: case 199:
@@ -2703,7 +2736,7 @@ static void handle_syscall(ik_frame *f) {
     // Services run for as long as they are given, so only their log ends there.
     if (P->managed) {
         const bool hushed = ik_hush(false);
-        if (!hushed && ++g_calls == MAX_CALLS) ik_log("%d calls logged; from here on only what matters most\n", MAX_CALLS);
+        if (!hushed && ++g_calls == log_limit()) ik_log("%d calls logged; from here on only what matters most\n", g_calls);
         ik_hush(hushed);
     } else if (!ik_log_muted() && ++g_calls > MAX_CALLS) {
         ik_log("stopping: %d calls made\n", MAX_CALLS);
@@ -3525,6 +3558,12 @@ static void handle_syscall(ik_frame *f) {
     default:
         break;
     }
+    if (P->shell && num >= 0 && num < 600) { // once each, also after its other calls are no longer logged
+        static _Atomic bool told[600];
+        const bool hushed = ik_hush(atomic_exchange(&told[num], true));
+        ik_log("[%d] SpringBoard makes call %lld, which Brew does not know\n", P->number, (long long)num);
+        ik_hush(hushed);
+    }
     ik_log("  unimplemented\n");
     fail(f, ENOSYS);
 }
@@ -3568,7 +3607,7 @@ static bool on_guest_fault(int sig, void *address, void *context) {
 // The apple strings carry values the XNU loader hands to every process;
 // libpthread aborts without a pointer munging token.
 static uint8_t *dyld_stack(uint8_t *stack) {
-    enum { AREA = 2048 };
+    enum { AREA = 6144 };
     char *strings = (char *)(stack + STACK_BYTES - AREA);
     char *end = (char *)(stack + STACK_BYTES);
     static char text[7][160];
@@ -3588,7 +3627,7 @@ static uint8_t *dyld_stack(uint8_t *stack) {
     snprintf(text[6], sizeof text[6], "executable_boothash=%016llx%016llx%016llx%016llx",
              (unsigned long long)random[4], (unsigned long long)random[0] + 1,
              (unsigned long long)random[2] + 1, (unsigned long long)random[1] + 1);
-    uint64_t *sp = (uint64_t *)(stack + STACK_BYTES - AREA - 32 * 8);
+    uint64_t *sp = (uint64_t *)(stack + STACK_BYTES - AREA - 48 * 8);
     int n = 0;
     sp[n++] = (uint64_t)g_main.header;
     sp[n++] = (uint64_t)P->argc;
@@ -3602,6 +3641,11 @@ static uint8_t *dyld_stack(uint8_t *stack) {
         if (!P->env[i][0]) continue;
         sp[n++] = (uint64_t)at;
         at += strlcpy(at, P->env[i], (size_t)(end - at)) + 1;
+    }
+    for (int i = 0; i < 12; i++) {
+        if (!P->more_env[i][0]) continue;
+        sp[n++] = (uint64_t)at;
+        at += strlcpy(at, P->more_env[i], (size_t)(end - at)) + 1;
     }
     sp[n++] = 0;
     for (int i = 0; i < 7; i++) {
@@ -3698,6 +3742,7 @@ static void *helper_whereabouts(void *unused) {
 
 static void *child_main(void *context) {
     process *p = context;
+    t_main = true;
     // The service reads what its boot task writes, so it starts after it.
     for (int i = 0; p->managed && !p->boot_task && i < g_process_count; i++) {
         const process *task = g_processes[i];
@@ -3891,6 +3936,14 @@ static bool describe_service(const char *label, process *p) {
 
 // The same for the two we know, should iOS not let the app read those files.
 static bool known_service(const char *label, process *p) {
+    if (strcmp(label, SHELL_LABEL) == 0) {
+        strlcpy(p->exec_path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard", sizeof p->exec_path);
+        strlcpy(p->args[0], p->exec_path, sizeof p->args[0]);
+        p->argc = 1;
+        p->uid = 501; // mobile
+        p->for_user = true;
+        return true;
+    }
     bool settings = strncmp(label, "com.apple.cfprefsd.", 19) == 0;
     if (!settings && strcmp(label, "com.apple.notifyd") != 0) return false;
     strlcpy(p->exec_path, settings ? "/usr/sbin/cfprefsd" : "/usr/sbin/notifyd", sizeof p->exec_path);
@@ -4036,6 +4089,23 @@ int ik_on_shared_file(int what, const char *path, const char *other, uint32_t ho
     return result;
 }
 
+// What launchd wants a program's environment to be, when it starts one itself. The last two
+// have what the program tells the system's log copied to its error output, and so into ours.
+static char g_spawn_env[12][160];
+static void note_environment(uint64_t envp) {
+    memset(g_spawn_env, 0, sizeof g_spawn_env);
+    int n = 0;
+    for (int i = 0; envp && i < 40; i++) {
+        uint64_t at = 0;
+        if (!copy_in(&at, envp + 8 * (uint64_t)i, sizeof at) || !at) break;
+        const char *text = guest_string(at);
+        ik_log("    environment: %s\n", text);
+        if (n < 10 && strncmp(text, "XPC_SERVICE_NAME=", 17) != 0) strlcpy(g_spawn_env[n++], text, sizeof g_spawn_env[0]);
+    }
+    strlcpy(g_spawn_env[n++], "CFLOG_FORCE_STDERR=YES", sizeof g_spawn_env[0]);
+    strlcpy(g_spawn_env[n], "OS_ACTIVITY_DT_MODE=enable", sizeof g_spawn_env[0]);
+}
+
 static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
     bool elsewhere = g_remote.start && lives_elsewhere(label);
     if (g_process_count == MAX_PROCS && !elsewhere) return false;
@@ -4056,6 +4126,8 @@ static bool start_service(const char *label, int pid, mach_port_t bootstrap) {
         return false;
     }
     snprintf(p->env[0], sizeof p->env[0], "XPC_SERVICE_NAME=%s", label);
+    p->shell = strcmp(label, SHELL_LABEL) == 0;
+    if (p->shell) memcpy(p->more_env, g_spawn_env, sizeof p->more_env);
     // Else it copies itself into the background, which cannot be done in an app.
     if (strcmp(base, "configd") == 0 && p->argc < MAX_ARGS) strlcpy(p->args[p->argc++], "-d", sizeof p->args[0]);
     // xpcproxy would ask launchd for this port, that of the service's own domain:
@@ -4099,6 +4171,15 @@ static bool start_boot_task(int pid) {
     return launch(p, pid, g_launchd_port);
 }
 
+// The persona a program is to be started with.
+static void note_persona(uint64_t desc_at) {
+    uint64_t with[2] = { 0 }; // its size and address
+    t_persona = 0;
+    if (desc_at && copy_in(with, desc_at + 80, sizeof with) && with[0] >= 4 && with[0] < 4096)
+        copy_in(&t_persona, with[1], sizeof t_persona);
+    ik_log("    persona %u, kind wanted %u\n", t_persona, t_persona_type);
+}
+
 static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc_at, uint64_t argv_at) {
     ik_hush(false); // always logged; dyld_syscall puts it back
     const char *path = guest_string(path_at);
@@ -4131,11 +4212,7 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc
             if (copy_in(&arg, argv_at + 8, sizeof arg) && arg) strlcpy(label, guest_string(arg), sizeof label);
             strlcpy(name, label, 64);
             g_stand_in_state[slot] = REAL;
-            uint64_t with[2] = { 0 }; // size and address of the persona to start it with
-            t_persona = 0;
-            if (desc_at && copy_in(with, desc_at + 80, sizeof with) && with[0] >= 4 && with[0] < 4096)
-                copy_in(&t_persona, with[1], sizeof t_persona);
-            ik_log("    persona %u, kind wanted %u\n", t_persona, t_persona_type);
+            note_persona(desc_at);
             if (!start_service(label, pid, spawn_port(desc_at, PORT_SPECIAL, TASK_BOOTSTRAP_PORT))) {
                 g_stand_in_state[slot] = RUNNING;
                 ik_log("  not run: stand-in %d counts as running\n", pid);
@@ -4147,9 +4224,16 @@ static void spawn(ik_frame *f, uint64_t pid_out, uint64_t path_at, uint64_t desc
             g_stand_in_state[slot] = REAL;
             bool started = init && start_boot_task(pid);
             // An app (SpringBoard) stays; launchd would start it again every 5 seconds.
-            bool app = !started && strstr(guest_string(path_at), ".app/");
-            g_stand_in_state[slot] = app ? APP : ENDED;
-            if (app) ik_log("  not run: stand-in %d counts as running\n", pid);
+            bool app = !started && strstr(guest_string(path_at), ".app/"), shell = false;
+            if (app && g_with_shell && strstr(guest_string(path_at), "/SpringBoard.app/SpringBoard")) {
+                note_persona(desc_at);
+                note_environment(f->x[4]);
+                g_stand_in_state[slot] = SHELL; // before it can end
+                shell = start_service(SHELL_LABEL, pid, spawn_port(desc_at, PORT_SPECIAL, TASK_BOOTSTRAP_PORT));
+            }
+            if (!shell) g_stand_in_state[slot] = app ? APP : ENDED;
+            if (shell) ik_log("  SpringBoard is the real one\n");
+            else if (app) ik_log("  not run: stand-in %d counts as running\n", pid);
             else if (!started) {
                 ik_log("  not run: stand-in %d reports success\n", pid);
             }
@@ -4372,7 +4456,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     const char *client_file = client_path ? strrchr(client_path, '/') : NULL;
     strlcpy(S->wanted, client_file && strcmp(client_file, "/layer.macho") == 0 ? "com.apple.backboard.display.services" : "",
             sizeof S->wanted);
-    if (S->wanted[0]) hide_boot_logo();
+    if (S->wanted[0] || g_with_shell) hide_boot_logo();
     pthread_t host;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -4426,7 +4510,8 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     pthread_attr_destroy(&attr);
     if (!client_path || draws) for (int i = 0; i < seconds * 10 && !service.finished; i++) {
         if (i && i % 100 == 0) ik_log("---- %d s of %d ----\n", i / 10, seconds); // tells a cut off run from a quiet one
-        if (draws && i && i % 50 == 0) {
+        if (g_with_shell && i && i % 100 == 0) log_progress();
+        if ((draws || g_with_shell) && i && i % 50 == 0) {
             static int before;
             static uint64_t then;
             const int frames = ik_panel_frames();

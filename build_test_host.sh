@@ -4,7 +4,7 @@ set -e
 mkdir -p mac
 { xcrun -sdk macosx clang++ -arch arm64 -std=c++20 -O1 -Wall -c iokit.cpp -o iokit_mac.o &&
   xcrun -sdk macosx clang -arch arm64 -DIK_HOST_TEST -O1 -Wall \
-    ikernel.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S test_host.c iokit_mac.o \
+    ikernel.c names.c loader.c probe.c dyld_run.c cache.c shared.c trampoline.S test_host.c iokit_mac.o \
     -framework CoreFoundation -framework IOSurface -lc++ -o test_host; } &
 host=$!
 for p in "$@"; do
