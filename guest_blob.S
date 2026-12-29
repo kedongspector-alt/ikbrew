@@ -71,3 +71,10 @@ _prefs_blob_end:
 _screen_blob:
     .incbin "screen.macho"
 _screen_blob_end:
+
+.globl _layer_blob
+.globl _layer_blob_end
+.p2align 3
+_layer_blob:
+    .incbin "layer.macho"
+_layer_blob_end:

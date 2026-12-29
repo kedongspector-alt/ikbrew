@@ -18,6 +18,7 @@ extern const uint8_t notify_blob[], notify_blob_end[];
 extern const uint8_t metal_blob[], metal_blob_end[];
 extern const uint8_t prefs_blob[], prefs_blob_end[];
 extern const uint8_t screen_blob[], screen_blob_end[];
+extern const uint8_t layer_blob[], layer_blob_end[];
 
 // Shared between the UI thread and the guest's thread.
 static UIImageView *gScreen;
@@ -262,7 +263,12 @@ static BOOL running; // one guest run at a time; main thread only
         ik_set_panel(&panel);
         ScreenController *screen = [ScreenController new];
         screen.modalPresentationStyle = UIModalPresentationFullScreen;
-        [self presentViewController:screen animated:YES completion:^{ [self runLaunchd]; }];
+        [self presentViewController:screen animated:YES completion:^{
+            // Something for the window server to show.
+            NSString *client = [docs stringByAppendingPathComponent:@"layer.macho"];
+            [[NSData dataWithBytes:layer_blob length:(NSUInteger)(layer_blob_end - layer_blob)] writeToFile:client atomically:YES];
+            [self runService:@"launchd" at:"/sbin/launchd" client:client];
+        }];
         if (!compiler) NSLog(@"no shader compiler");
     }];
 }
@@ -357,7 +363,7 @@ static BOOL running; // one guest run at a time; main thread only
     NSString *program = [docs stringByAppendingPathComponent:name];
     if (running) return;
     running = YES;
-    int seconds = client ? 30 : strcmp(path, "/sbin/launchd") == 0 ? (gServices ? 90 : 40) : 10; // with a client it ends as soon as that does
+    int seconds = client ? (gServices ? 60 : 30) : strcmp(path, "/sbin/launchd") == 0 ? (gServices ? 90 : 40) : 10; // with a client it ends as soon as that does
     NSDate *start = [NSDate date];
     int limit = seconds + (client ? 40 : 0); // a client waits for the service first
     self.output.text = [NSString stringWithFormat:@"running %@...", name];

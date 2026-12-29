@@ -50,6 +50,7 @@ typedef struct {
     sh_note notes[SH_NOTES];
     sh_name names[SH_SETS][SH_WAYS];
     int32_t members, checked_in;
+    char wanted[64]; // the service whose check-in counts; empty: anyone's
     sh_member member[SH_MEMBERS];
     int32_t stand_ins;
     int32_t stand_in_state[SH_STAND_INS];

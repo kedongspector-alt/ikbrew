@@ -35,6 +35,9 @@ workflows:
             -framework CoreFoundation prefs.m -o prefs.macho
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall \
             -framework CoreFoundation -framework IOSurface screen.c -o screen.macho
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O1 -Wall \
+            -framework Foundation -framework QuartzCore -framework CoreGraphics layer.m -o layer.macho
+          codesign -f -s - --entitlements layer.entitlements layer.macho
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation -framework Metal \
             metal.m -o mac/metal.macho
           xcrun -sdk macosx clang -arch arm64 -O1 -Wall -framework CoreFoundation -framework IOSurface \

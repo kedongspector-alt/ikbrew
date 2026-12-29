@@ -2693,6 +2693,7 @@ static void handle_syscall(ik_frame *f) {
             uint64_t receives_at = 0, renamed = 0;
             char last = 0; // the letter that was changed
             uint64_t lent = 0, guest_pid = 0, own_port = f->x[3];
+            bool counts = true; // this check-in, for those who wait for one
             if (num == -47 && P->managed) {
                 bool kernel = f->x[1] & 0x200000000ull; // to iOS's kernel, not to a program
                 // MACH64_MSG_VECTOR: the message is described by an entry of
@@ -2712,6 +2713,12 @@ static void handle_syscall(ik_frame *f) {
                 if ((f->x[1] & 1) && request_id == 3409) copy_in(&which, message + 32, sizeof which);
                 if ((f->x[1] & 2) && (!kernel || lent)) {
                     receives_at = !vectored ? message : vector.into ? vector.into : vector.from;
+                }
+                if (request_id == XPC_CHECK_IN && S->wanted[0]) {
+                    uint8_t request[512];
+                    char name[64];
+                    counts = vector.size <= sizeof request && copy_in(request, vector.from, vector.size) &&
+                             service_name(request, vector.size, name, sizeof name) && strcmp(name, S->wanted) == 0;
                 }
                 if (request_id >= XPC_CHECK_IN && request_id <= XPC_LOOK_UP && !P->first_process)
                     ik_log("  process %d (%d) asks launchd: %s\n", P->number, P->pid,
@@ -2738,8 +2745,9 @@ static void handle_syscall(ik_frame *f) {
             if (request_id == 2862 && !f->x[0] && !(f->x[1] & 0x100000000ull)) iokit_opened(f, own_port, message);
             if (request_id == XPC_CHECK_IN && P->managed && !P->first_process && !f->x[0]) {
                 mach_msg_header_t answer; // with a port in it, unless it was refused
-                if (copy_in(&answer, message, sizeof answer) && (answer.msgh_bits & MACH_MSGH_BITS_COMPLEX)) g_checked_in = true;
-                ik_log("  check in: %s\n", g_checked_in ? "accepted" : "refused");
+                bool accepted = copy_in(&answer, message, sizeof answer) && (answer.msgh_bits & MACH_MSGH_BITS_COMPLEX);
+                if (accepted && counts) g_checked_in = true;
+                ik_log("  check in: %s\n", accepted ? "accepted" : "refused");
             }
             if (which == TASK_BOOTSTRAP_PORT && P->bootstrap && !f->x[0]) {
                 struct { mach_msg_header_t head; mach_msg_body_t body; mach_msg_port_descriptor_t port; } answer;
@@ -3004,6 +3012,16 @@ static void handle_syscall(ik_frame *f) {
         }
         if (strcmp(policy, "Sandbox") == 0 && b == 2 && P->managed) { // may this program do that: yes
             done(f, 0);
+            return;
+        }
+        if (strcmp(policy, "AMFI") == 0 && b == 102 && P->managed) {
+            // amfi_launch_constraint_matches_process(whom, rules, size, result): whether a
+            // program is one that Apple's rules allow here. All of them are. The result
+            // starts with the verdict, 0 for a match. (Found by iDroid, kernel/bsd.cpp.)
+            uint64_t result_at = 0;
+            const uint32_t match = 0;
+            if (!copy_in(&result_at, c + 0x30, sizeof result_at) || !copy_out(result_at, &match, sizeof match)) fail(f, EFAULT);
+            else done(f, 0);
             return;
         }
         if (strcmp(policy, "Sandbox") != 0) {
@@ -3738,9 +3756,10 @@ static bool launch(process *p, int pid, mach_port_t bootstrap) {
 
 // The services that run in a helper when there is one.
 static bool lives_elsewhere(const char *label) {
-    // runningboardd hardly has files of its own, and leaves its place in Brew to backboardd,
-    // whose pictures are shown here.
-    return strcmp(label, "com.apple.notifyd") == 0 || strcmp(label, "com.apple.runningboardd") == 0;
+    // These hardly have files of their own. They leave their places in Brew to backboardd,
+    // whose pictures are shown here, and to the program that draws through it.
+    return strcmp(label, "com.apple.notifyd") == 0 || strcmp(label, "com.apple.runningboardd") == 0 ||
+           strcmp(label, "com.apple.configd") == 0;
 }
 
 // Hands a service to the helper instead of running it here. Frees `p`.
@@ -4177,6 +4196,9 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
             mkdir(host_path(folder), 0700);
         }
     }
+    const char *client_file = client_path ? strrchr(client_path, '/') : NULL;
+    strlcpy(S->wanted, client_file && strcmp(client_file, "/layer.macho") == 0 ? "com.apple.backboard.display.services" : "",
+            sizeof S->wanted);
     pthread_t host;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -4184,8 +4206,10 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     if (pthread_create(&host, &attr, child_main, &service)) return false;
     pthread_detach(host);
 
-    // The settings test is two programs: one stores, the next one reads.
+    // The settings test is two programs: one stores, the next one reads. The one that draws
+    // starts once backboardd is ready, and the run goes on when it has ended.
     const char *client_name = client_path ? strrchr(client_path, '/') : NULL;
+    const bool draws = client_name && strcmp(client_name, "/layer.macho") == 0;
     int rounds = client_name && strcmp(client_name, "/prefs.macho") == 0 ? 2 : 1;
     static process clients[2];
     process *client = &clients[0];
@@ -4207,7 +4231,8 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
             client->pid = STAND_IN_FIRST + g_stand_ins++;
             pthread_mutex_unlock(&g_syscall_lock);
             client->managed = client->sees_system = true;
-            client->bootstrap = g_launchd_port;
+            client->bootstrap = draws && g_user_port ? g_user_port : g_launchd_port;
+            client->uid = draws ? 501 : 0;
         }
         strlcpy(client->args[client->argc++], GUEST_EXEC, sizeof client->args[0]);
         if (round) strlcpy(client->args[client->argc++], "read", sizeof client->args[0]);
@@ -4219,12 +4244,13 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
         if (loaded && client->managed) enroll(client, getpid());
         if (loaded) g_processes[g_process_count++] = client;
         pthread_mutex_unlock(&g_syscall_lock);
-        if (!loaded || pthread_create(&host, &attr, child_main, client)) return false;
-        pthread_detach(host);
-        for (int i = 0; i < seconds * 10 && !service.finished && !client->finished; i++) usleep(100000);
+        if (loaded && pthread_create(&host, &attr, child_main, client) == 0) pthread_detach(host);
+        else if (!draws) return false;
+        else ik_log("no place for the program that draws\n");
+        for (int i = 0; !draws && i < seconds * 10 && !service.finished && !client->finished; i++) usleep(100000);
     }
     pthread_attr_destroy(&attr);
-    if (!client_path) for (int i = 0; i < seconds * 10 && !service.finished; i++) {
+    if (!client_path || draws) for (int i = 0; i < seconds * 10 && !service.finished; i++) {
         if (i && i % 100 == 0) ik_log("---- %d s of %d ----\n", i / 10, seconds); // tells a cut off run from a quiet one
         if (i == (seconds - 10) * 10 && service.managed) log_whereabouts();
         usleep(100000);
