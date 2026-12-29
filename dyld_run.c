@@ -118,6 +118,7 @@ typedef struct process {
     bool first_process; // launchd: process 1, running as root
     bool managed;       // lives under the real launchd (which is itself included)
     bool sees_system;   // may read iOS's own files, as far as the app's sandbox does
+    int troubles;       // failed calls that are in the log for that alone
     int pid;            // its number there
     uint32_t persona, persona_type; // the identity launchd gave it, or the kind it wanted for it
     uint32_t uid;       // and the user it runs as (the group has the same number)
@@ -395,15 +396,46 @@ static void guest_stat(ik_frame *f, int result, const struct stat *st, uint64_t 
     else done(f, 0);
 }
 
+static uint8_t g_bytes[1u << 16]; // on their way to or from a file; under the syscall lock
+
+// From or to a file, `offset` below zero: where it stands. All of it, however much, as iOS
+// does: programs take a short answer for the end of the file or a full disk. How much was
+// moved, or an error below zero.
+static int64_t read_file(uint64_t fd, uint64_t to, uint64_t len, int64_t offset) {
+    uint64_t moved = 0;
+    if (!owns_fd(fd)) return -EBADF;
+    while (moved < len) {
+        const size_t want = len - moved < sizeof g_bytes ? (size_t)(len - moved) : sizeof g_bytes;
+        const ssize_t n = offset < 0 ? read((int)fd, g_bytes, want) : pread((int)fd, g_bytes, want, (off_t)(offset + (int64_t)moved));
+        if (n < 0) return moved ? (int64_t)moved : -errno;
+        if (n && !copy_out(to + moved, g_bytes, (size_t)n)) return -EFAULT;
+        moved += (uint64_t)n;
+        if ((size_t)n < want || is_pipe(fd)) break;
+    }
+    return (int64_t)moved;
+}
+
+static int64_t write_file(uint64_t fd, uint64_t from, uint64_t len, int64_t offset) {
+    uint64_t moved = 0;
+    if (!owns_fd(fd)) return -EBADF;
+    while (moved < len) {
+        const size_t want = len - moved < sizeof g_bytes ? (size_t)(len - moved) : sizeof g_bytes;
+        if (!copy_in(g_bytes, from + moved, want)) return moved ? (int64_t)moved : -EFAULT;
+        const ssize_t n = offset < 0 ? write((int)fd, g_bytes, want) : pwrite((int)fd, g_bytes, want, (off_t)(offset + (int64_t)moved));
+        if (n < 0) return moved ? (int64_t)moved : -errno;
+        moved += (uint64_t)n;
+        if ((size_t)n < want) break;
+    }
+    return (int64_t)moved;
+}
+
+static void moved_or_failed(ik_frame *f, int64_t moved) {
+    if (moved < 0) fail(f, (int)-moved); else done(f, (uint64_t)moved);
+}
+
 // pread, or read when `offset` is negative.
 static void guest_read(ik_frame *f, uint64_t fd, uint64_t to, uint64_t len, int64_t offset) {
-    static uint8_t chunk[1u << 16];
-    if (!owns_fd(fd)) { fail(f, EBADF); return; }
-    size_t want = len < sizeof chunk ? (size_t)len : sizeof chunk;
-    ssize_t n = offset < 0 ? read((int)fd, chunk, want) : pread((int)fd, chunk, want, (off_t)offset);
-    if (n < 0) fail(f, errno);
-    else if (n && !copy_out(to, chunk, (size_t)n)) fail(f, EFAULT);
-    else done(f, (uint64_t)n);
+    moved_or_failed(f, read_file(fd, to, len, offset));
 }
 static int g_calls, g_quiet;
 
@@ -2507,10 +2539,23 @@ static void guest_syscall(ik_frame *f) {
     pthread_mutex_lock(&g_syscall_lock);
     t_locked = true;
     int quiet = g_quiet;
+    const uint64_t first = f->x[0], second = f->x[1];
     handle_syscall(f);
     // Services seldom say which file operation went wrong, so the log does.
     if ((f->nzcv & IK_CARRY) && num > 0 && g_quiet == quiet && P->managed && !P->first_process)
         ik_log("  failed: %s\n", strerror((int)f->x[0]));
+    const int error = (f->nzcv & IK_CARRY) && num > 0 && P->managed && !P->first_process ? (int)f->x[0] : 0;
+    if ((error == ENOSPC || error == EIO || error == EBADF || error == EPERM || error == EACCES || error == EMFILE ||
+         error == EINVAL || error == ENOSYS) && num != 202 && num != 381 && num != 169 && num != 170 && P->troubles < 200) {
+        const bool hushed = ik_hush(false);
+        const char *path = fd_path(first); // an open file, or a name in one of the first two places
+        if (!path && first > 4096 && *(path = guest_string(first)) != '/') path = NULL;
+        if (!path && second > 4096 && *(path = guest_string(second)) != '/') path = NULL;
+        P->troubles++;
+        ik_log("[%d] trouble: call %lld (0x%llx, 0x%llx) %s: %s\n", P->number, (long long)num, (unsigned long long)first,
+               (unsigned long long)second, path ? path : "", strerror(error));
+        ik_hush(hushed);
+    }
     t_locked = false;
     pthread_mutex_unlock(&g_syscall_lock);
 }
@@ -2600,14 +2645,18 @@ static const char *path_at(uint64_t folder, uint64_t at) {
     return full;
 }
 
-static uint8_t g_bytes[1u << 16]; // on their way to or from a file; under the syscall lock
-
 static void guest_pwrite(ik_frame *f, uint64_t fd, uint64_t from, uint64_t size, uint64_t at) {
-    size_t len = size < sizeof g_bytes ? (size_t)size : sizeof g_bytes; // the rest counts as not written yet
-    if (!owns_fd(fd)) { fail(f, EBADF); return; }
+    moved_or_failed(f, write_file(fd, from, size, (int64_t)at));
+}
+
+// The log looks at the first part; what is no file is a place for messages.
+static void guest_write_all(ik_frame *f, uint64_t fd, uint64_t from, uint64_t size) {
+    const size_t len = size < sizeof g_bytes ? (size_t)size : sizeof g_bytes;
     if (len && !copy_in(g_bytes, from, len)) { fail(f, EFAULT); return; }
-    ssize_t n = pwrite((int)fd, g_bytes, len, (off_t)at);
-    if (n < 0) fail(f, errno); else done(f, (uint64_t)n);
+    guest_write(f, fd, g_bytes, len);
+    if ((f->nzcv & IK_CARRY) || len == size || f->x[0] != len || !owns_fd(fd) || !is_data(fd_path(fd))) return;
+    const int64_t more = write_file(fd, from + len, size - len, -1);
+    if (more > 0) done(f, len + (uint64_t)more);
 }
 
 static bool keep_fd(int fd, const char *path) {
@@ -2627,32 +2676,22 @@ static bool more_calls(ik_frame *f, int64_t num) {
         return true;
     case 154: case 415: guest_pwrite(f, a, b, c, d); return true;
     case 486: guest_pwrite(f, a, c, d, f->x[4]); return true; // guarded_pwrite_np: its guard comes second
-    case 485: { // guarded_write_np(fd, guard, bytes, size)
-        size_t len = d < sizeof g_bytes ? (size_t)d : sizeof g_bytes;
-        if (len && !copy_in(g_bytes, c, len)) fail(f, EFAULT); else guest_write(f, a, g_bytes, len);
-        return true;
-    }
+    case 485: guest_write_all(f, a, c, d); return true; // guarded_write_np(fd, guard, bytes, size)
     case 120: case 411: case 540: case 542: case 541: case 543: { // readv, preadv, pwritev(fd, parts, count, offset)
-        struct { uint64_t at, size; } parts[16];
-        size_t count = c < 16 ? (size_t)c : 16, room = 0, moved = 0;
         const bool writes = num == 541 || num == 543, placed = num >= 540;
         if (is_pipe(a)) return false;
-        if (!owns_fd(a)) { fail(f, EBADF); return true; }
-        if (!count || !copy_in(parts, b, count * sizeof parts[0])) { fail(f, count ? EFAULT : EINVAL); return true; }
-        for (size_t i = 0; i < count && room < sizeof g_bytes; i++) {
-            size_t part = parts[i].size < sizeof g_bytes - room ? (size_t)parts[i].size : sizeof g_bytes - room;
-            if (writes && part && !copy_in(g_bytes + room, parts[i].at, part)) { fail(f, EFAULT); return true; }
-            room += part;
+        if (!c || c > 1024) { fail(f, EINVAL); return true; }
+        int64_t moved = 0;
+        for (uint64_t i = 0; i < c; i++) {
+            struct { uint64_t at, size; } part;
+            if (!copy_in(&part, b + i * sizeof part, sizeof part)) { fail(f, EFAULT); return true; }
+            const int64_t offset = placed ? (int64_t)d + moved : -1;
+            const int64_t n = writes ? write_file(a, part.at, part.size, offset) : read_file(a, part.at, part.size, offset);
+            if (n < 0 && !moved) { fail(f, (int)-n); return true; }
+            if (n > 0) moved += n;
+            if (n < 0 || (uint64_t)n < part.size) break;
         }
-        ssize_t n = writes ? pwrite((int)a, g_bytes, room, (off_t)d)
-                  : placed ? pread((int)a, g_bytes, room, (off_t)d) : read((int)a, g_bytes, room);
-        if (n < 0) { fail(f, errno); return true; }
-        for (size_t i = 0; !writes && i < count && moved < (size_t)n; i++) {
-            size_t part = parts[i].size < (size_t)n - moved ? (size_t)parts[i].size : (size_t)n - moved;
-            if (part && !copy_out(parts[i].at, g_bytes + moved, part)) { fail(f, EFAULT); return true; }
-            moved += part;
-        }
-        done(f, (uint64_t)n);
+        done(f, (uint64_t)moved);
         return true;
     }
     case 191: case 192: { // pathconf(path, what), fpathconf(fd, what)
@@ -2861,7 +2900,8 @@ static bool file_call(ik_frame *f, int64_t num) {
         if (error) fail(f, -error); else done(f, 0);
         return true;
     }
-    case 138: case 139: case 187: case 221: case 222: // utimes, futimes, fdatasync, setattrlist, fsetattrlist
+    case 138: case 139: case 187: case 221: case 222: case 229: case 524: // utimes, futimes, fdatasync, setattrlist and relatives
+    case 444: // change_fdguard_np: whoever closes a guarded file by mistake is not caught here
         ik_log("  acknowledged\n");
         done(f, 0);
         return true;
@@ -3289,14 +3329,22 @@ static void handle_syscall(ik_frame *f) {
     case 1:
         P->exit_called = true;
         ik_exit_guest((int)a);
-    case 4: case 397: {
-        static uint8_t chunk[1u << 16];
-        size_t len = c < sizeof chunk ? (size_t)c : sizeof chunk;
-        if (len && !copy_in(chunk, b, len)) { fail(f, EFAULT); return; }
-        guest_write(f, a, chunk, len);
-        return;
-    }
-    case 121: case 412: { // writev(fd, parts, count). What does not fit counts as not written yet.
+    case 4: case 397: guest_write_all(f, a, b, c); return;
+    case 121: case 412: { // writev(fd, parts, count)
+        if (owns_fd(a) && is_data(fd_path(a)) && c && c <= 1024) {
+            int64_t moved = 0;
+            for (uint64_t i = 0; i < c; i++) {
+                struct { uint64_t from, size; } part;
+                if (!copy_in(&part, b + i * sizeof part, sizeof part)) { fail(f, EFAULT); return; }
+                const int64_t n = write_file(a, part.from, part.size, -1);
+                if (n < 0 && !moved) { fail(f, (int)-n); return; }
+                if (n > 0) moved += n;
+                if (n < 0 || (uint64_t)n < part.size) break;
+            }
+            done(f, (uint64_t)moved);
+            return;
+        }
+        // A message; what does not fit counts as not written yet.
         struct { uint64_t from, size; } parts[16];
         static uint8_t whole[1u << 16];
         size_t count = c < 16 ? (size_t)c : 16, len = 0;

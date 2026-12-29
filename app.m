@@ -92,6 +92,14 @@ static int files_and_waiting(void) {
     part.l_type = F_UNLCK;
     if (fcntl(fd, 90, &part)) return 22;
     if (access("//data//shared.bin", R_OK)) return 23;
+    // More than one bite: iOS moves all of it at once, and programs rely on that.
+    static uint8_t much[300000], same[300000];
+    for (size_t i = 0; i < sizeof much; i++) much[i] = (uint8_t)(i * 7 + i / 256);
+    int large = open("/data/large.bin", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (large < 0 || write(large, much, sizeof much) != sizeof much || lseek(large, 0, SEEK_SET)) return 25;
+    if (read(large, same, sizeof same) != sizeof same || memcmp(much, same, sizeof much) != 0) return 26;
+    if (pwrite(large, much, 200000, 1000) != 200000 || pread(large, same, 200000, 1000) != 200000 || memcmp(much, same, 200000) != 0) return 27;
+    if (read(large, same, 10) != 0 || pread(large, same, sizeof same, 100000) != 200000) return 28; // the end is still the end
     int two[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, two)) return 10;
     struct pollfd wait = { two[0], POLLIN, 0 };
