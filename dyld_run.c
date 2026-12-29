@@ -3387,14 +3387,16 @@ static void handle_syscall(ik_frame *f) {
     case 116: { // gettimeofday(time, zone, *mach_time)
         // The last one is the clock's own count at that moment. mach_get_times asks for it now and
         // then, when the time on iOS's shared page is too old, and crashes on purpose if it is 0.
-        struct timespec exact = { 0 };
-        uint64_t count = 0;
+        struct timeval now;
+        uint64_t before, count;
         static const struct timezone none;
-        if (mach_get_times(&count, NULL, &exact) != KERN_SUCCESS || !count) {
-            clock_gettime(CLOCK_REALTIME, &exact);
+        int tries = 0;
+        do { // again if this thread was held up in between: the two must belong together
+            before = mach_absolute_time();
+            gettimeofday(&now, NULL);
             count = mach_absolute_time();
-        }
-        const struct timeval now = { .tv_sec = exact.tv_sec, .tv_usec = (suseconds_t)(exact.tv_nsec / 1000) };
+        } while (count - before > 240 && ++tries < 5); // 10 us on a phone
+        count = before + (count - before) / 2;
         if ((a && !copy_out(a, &now, sizeof now)) || (b && !copy_out(b, &none, sizeof none)) ||
             (c && !copy_out(c, &count, sizeof count))) fail(f, EFAULT);
         else done(f, 0);
