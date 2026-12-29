@@ -40,6 +40,23 @@ static int timer_fires(bool with_room) {
     return set ? 3 : came ? 4 : early ? 5 : 0;
 }
 
+// The kernel's own answer to "what time is it", with the clock's count at that moment.
+// Libraries only ask for it when the time on iOS's shared page is too old. 0: both are right.
+static int time_with_count(void) {
+    struct timeval now = { 0 };
+    uint64_t count = 0;
+    const uint64_t before = mach_absolute_time();
+    register long x16 __asm__("x16") = 116;
+    register long x0 __asm__("x0") = (long)&now;
+    register long x1 __asm__("x1") = 0;
+    register long x2 __asm__("x2") = (long)&count;
+    __asm__ volatile("svc #0x80" : "+r"(x0), "+r"(x1) : "r"(x16), "r"(x2) : "memory", "cc");
+    if (x0) return 1;
+    if (count < before || count > mach_absolute_time()) return 2;
+    const time_t other = time(NULL);
+    return now.tv_sec < other - 2 || now.tv_sec > other + 2 ? 3 : 0;
+}
+
 int main(void) {
     @autoreleasepool {
         say("app: main\n");
@@ -102,6 +119,12 @@ int main(void) {
             return 9;
         }
         say("app: kernel timers ok\n");
+        const int wrong = time_with_count();
+        if (wrong) {
+            say([NSString stringWithFormat:@"app: time wrong, %d\n", wrong].UTF8String);
+            return 10;
+        }
+        say("app: time ok\n");
         // A block as a method: needs the one library outside the shared cache.
         SEL twice = sel_registerName("twice:");
         IMP code = imp_implementationWithBlock(^int(id me, int number) { (void)me; return number * 2; });

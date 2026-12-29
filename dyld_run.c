@@ -3385,9 +3385,19 @@ static void handle_syscall(ik_frame *f) {
     case 286: fail(f, ESRCH); return; // pthread_getugid_np: this thread has no user of its own
     case 89: if (!P->managed) break; done(f, MAX_FDS); return; // getdtablesize
     case 116: { // gettimeofday(time, zone, *mach_time)
-        struct timeval now;
-        gettimeofday(&now, NULL);
-        if (a && !copy_out(a, &now, sizeof now)) fail(f, EFAULT); else done(f, 0);
+        // The last one is the clock's own count at that moment. mach_get_times asks for it now and
+        // then, when the time on iOS's shared page is too old, and crashes on purpose if it is 0.
+        struct timespec exact = { 0 };
+        uint64_t count = 0;
+        static const struct timezone none;
+        if (mach_get_times(&count, NULL, &exact) != KERN_SUCCESS || !count) {
+            clock_gettime(CLOCK_REALTIME, &exact);
+            count = mach_absolute_time();
+        }
+        const struct timeval now = { .tv_sec = exact.tv_sec, .tv_usec = (suseconds_t)(exact.tv_nsec / 1000) };
+        if ((a && !copy_out(a, &now, sizeof now)) || (b && !copy_out(b, &none, sizeof none)) ||
+            (c && !copy_out(c, &count, sizeof count))) fail(f, EFAULT);
+        else done(f, 0);
         return;
     }
     case 117: { // getrusage
