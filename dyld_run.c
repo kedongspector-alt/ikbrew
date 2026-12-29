@@ -838,10 +838,10 @@ static int note_send(uint32_t bits, uint32_t to, uint32_t reply, uint32_t id, ui
 
 static void forget_send(int at) { sh_forget(S, at); }
 
-// After a receive: the sender's number, or 0 if unknown.
-static int find_sender(const mach_msg_header_t *head, uint64_t at) {
+// After a receive: the sender's number, or 0 if unknown. `real`: the process iOS names.
+static int find_sender(const mach_msg_header_t *head, uint64_t at, int real) {
     sh_message m = { .to = head->msgh_local_port, .reply = head->msgh_remote_port, .id = (uint32_t)head->msgh_id,
-                     .size = head->msgh_size,
+                     .size = head->msgh_size, .real = real,
                      .reply_once = MACH_MSGH_BITS_REMOTE(head->msgh_bits) == MACH_MSG_TYPE_PORT_SEND_ONCE };
     if (head->msgh_bits & MACH_MSGH_BITS_COMPLEX) m.count = carried_ports(at, head->msgh_size, m.ports);
     return sh_receive(S, getpid(), &m);
@@ -850,9 +850,10 @@ static int find_sender(const mach_msg_header_t *head, uint64_t at) {
 // `at` is the message, `trailer` what follows it, padded to 4 bytes. True if the
 // trailer was changed.
 static bool correct_sender(const mach_msg_header_t *head, uint64_t at, mach_msg_audit_trailer_t *trailer, size_t have) {
-    int pid = find_sender(head, at); // also settles the note and the reply right
-    if (have < sizeof *trailer || trailer->msgh_trailer_size < sizeof *trailer ||
-        !sh_is_family(S, (int)trailer->msgh_audit.val[5])) return false;
+    const bool stamped = have >= sizeof *trailer && trailer->msgh_trailer_size >= sizeof *trailer;
+    const int real = stamped ? (int)trailer->msgh_audit.val[5] : 0;
+    int pid = find_sender(head, at, real); // also settles the note and the reply right
+    if (!stamped || !sh_is_family(S, real)) return false;
     if (!pid) {
         ik_log("  sender unknown: id 0x%x size %u on port 0x%x\n", head->msgh_id, head->msgh_size, head->msgh_local_port);
         return false;
@@ -2009,15 +2010,23 @@ static void list_offered(void) {
             names = CFDictionaryGetValue(plist, CFSTR("MachServices"));
             if (names && CFGetTypeID(names) != CFDictionaryGetTypeID()) names = NULL;
         }
+        // A service that lists no names is found by its own.
+        char label[256] = "";
+        if (plist && CFGetTypeID(plist) == CFDictionaryGetTypeID() && !(names && CFDictionaryGetCount(names)))
+            copy_text(CFDictionaryGetValue(plist, CFSTR("Label")), label, sizeof label);
         CFIndex more = names ? CFDictionaryGetCount(names) : 0;
         const void **keys = more ? calloc((size_t)more, sizeof *keys) : NULL;
-        if (count + (size_t)more > room) {
-            offered *larger = realloc(g_offered, (room = 2 * (count + (size_t)more)) * sizeof *larger);
+        if (count + (size_t)more + 1 > room) {
+            offered *larger = realloc(g_offered, (room = 2 * (count + (size_t)more + 1)) * sizeof *larger);
             if (!larger) { free(keys); keys = NULL; room = count; } else g_offered = larger;
         }
+        snprintf(path, sizeof path, "%.*s%s", (int)stem, g_main_path, program[0] == '/' ? strrchr(program, '/') + 1 : "");
+        const bool runs = program[0] == '/' && access(path, R_OK) == 0;
+        if (label[0] && program[0] == '/' && count < room) {
+            char *copy = strdup(label);
+            if (copy) g_offered[count++] = (offered){ copy, runs };
+        }
         if (keys && program[0] == '/') {
-            snprintf(path, sizeof path, "%.*s%s", (int)stem, g_main_path, strrchr(program, '/') + 1);
-            bool runs = access(path, R_OK) == 0;
             CFDictionaryGetKeysAndValues(names, keys, NULL);
             for (CFIndex i = 0; i < more; i++) {
                 char name[256];
@@ -2046,7 +2055,44 @@ static void list_offered(void) {
 // asks around each frame. It is on the list of backboardd itself, but the part of it that
 // would answer never comes up here. So launchd hands out a port that nobody reads: each
 // question waits for its five seconds to pass, and the picture waits with it.
+//
+// Without the service, it is looked for again with every picture. So what launchd said the
+// first time is kept, and the program that asked gets the same from Brew from then on.
 #define BRIGHT_PICTURES "com.apple.libEDR.Notification"
+static _Thread_local bool t_bright; // the last name this thread asked for was that one
+static struct { _Atomic int state; int pid; uint32_t size; uint8_t bytes[256]; } g_refusal; // state: 1 being filled in, 2 there
+
+static void keep_refusal(uint64_t at) {
+    mach_msg_header_t head;
+    mach_msg_audit_trailer_t trailer;
+    if (atomic_load(&g_refusal.state) || !copy_in(&head, at, sizeof head) || head.msgh_id != XPC_REPLY ||
+        (head.msgh_bits & MACH_MSGH_BITS_COMPLEX) || head.msgh_size < sizeof head || head.msgh_size > 256) return;
+    const uint32_t end = (head.msgh_size + 3) & ~3u;
+    if (!copy_in(&trailer, at + end, sizeof trailer) || trailer.msgh_trailer_size < sizeof trailer ||
+        end + trailer.msgh_trailer_size > sizeof t_reply.bytes || trailer.msgh_audit.val[5] != 1) return;
+    int none = 0;
+    if (!atomic_compare_exchange_strong(&g_refusal.state, &none, 1)) return;
+    g_refusal.pid = P->pid;
+    g_refusal.size = end + trailer.msgh_trailer_size;
+    const bool kept = copy_in(g_refusal.bytes, at, g_refusal.size);
+    atomic_store(&g_refusal.state, kept ? 2 : 0);
+    ik_log("  that answer is kept for the next times\n");
+}
+
+static bool refused_before(ik_frame *f) {
+    uint8_t request[512];
+    char name[64];
+    const size_t size = (size_t)(f->x[2] >> 32);
+    if (atomic_load(&g_refusal.state) != 2 || g_refusal.pid != P->pid || (f->x[1] & 0x100000003ull) != 3 ||
+        size < sizeof(mach_msg_header_t) || size > sizeof request || !copy_in(request, f->x[0], size) ||
+        !service_name(request, size, name, sizeof name) || strcmp(name, BRIGHT_PICTURES) != 0) return false;
+    _Alignas(8) uint8_t answer[256];
+    memcpy(answer, g_refusal.bytes, g_refusal.size);
+    const mach_port_t local = (mach_port_t)(f->x[3] >> 32);
+    ((mach_msg_header_t *)answer)->msgh_local_port = local;
+    launchd_reply(f, local, answer, g_refusal.size);
+    return true;
+}
 
 // Whether a program that looks for `name` would wait forever for an answer: the
 // service is one of iOS's, and Brew has only a stand-in for it.
@@ -2083,6 +2129,7 @@ static uint64_t unserved_name(uint64_t at, size_t size) {
         char name[256];
         if (!length || length >= sizeof name || length == size - i - 16) return 0;
         memcpy(name, found, length + 1);
+        t_bright = strcmp(name, BRIGHT_PICTURES) == 0;
         if (!is_unserved(name)) return 0;
         // backboardd asks for Face ID's service a hundred times a second.
         static struct { char name[64]; int times; } asked[64]; // under no lock: a lost count does no harm
@@ -2094,8 +2141,7 @@ static uint64_t unserved_name(uint64_t at, size_t size) {
         const bool hushed = ik_hush(times > 20);
         ik_log("  %s is not offered here%s\n", name, times == 20 ? " (asked 20 times; no longer logged)" : "");
         ik_hush(hushed);
-        if (times > 20 && P->managed && strcmp(name, BRIGHT_PICTURES) != 0) // that one is asked for in the middle of a frame
-            usleep(50000); // so that asking does not keep the phone busy
+        if (times > 20 && P->managed && !t_bright) usleep(50000); // so that asking does not keep the phone busy
         return at + i + 16 + length - 1;
     }
     return 0;
@@ -2756,6 +2802,7 @@ static void handle_syscall(ik_frame *f) {
                     plain.x[2] = (f->x[2] & 0xFFFFFFFFull) | (uint64_t)vector.size << 32;
                     plain.x[6] = (f->x[6] & ~0xFFFFFFFFull) | vector.room;
                 } else vector.into = 0;
+                if (refused_before(f)) return;
                 if (lent_service(&plain, vector.into)) { f->x[0] = plain.x[0]; return; }
             }
             // With MACH64_MSG_VECTOR the first argument is not the message itself.
@@ -2765,7 +2812,7 @@ static void handle_syscall(ik_frame *f) {
             uint64_t message = f->x[0];
             uint64_t port_args[4] = { f->x[0], f->x[1], f->x[2], f->x[3] };
             uint32_t which = 0; // of task_get_special_port, after its header and NDR record
-            int note = -1;
+            struct { uint64_t from; uint32_t size; bool wanted; } noted = { 0 };
             uint64_t receives_at = 0, renamed = 0;
             char last = 0; // the letter that was changed
             uint64_t lent = 0, guest_pid = 0, own_port = f->x[3];
@@ -2783,9 +2830,9 @@ static void handle_syscall(ik_frame *f) {
                 } else if ((f->x[1] & 1) && !P->first_process && (request_id == XPC_FIND || request_id == XPC_LOOK_UP) &&
                     (renamed = unserved_name(vector.from, vector.size)) && copy_in(&last, renamed, 1)) copy_out(renamed, "?", 1);
                 if ((f->x[1] & 1) && !kernel && !P->first_process) log_request(vector.from, vector.size, (uint32_t)f->x[3], request_id);
-                if ((f->x[1] & 1) && !kernel)
-                    note = note_send((uint32_t)f->x[2], (uint32_t)f->x[3], (uint32_t)(f->x[3] >> 32),
-                                     (uint32_t)(f->x[4] >> 32), vector.size, vector.from);
+                noted.wanted = (f->x[1] & 1) && !kernel;
+                noted.from = vector.from;
+                noted.size = vector.size;
                 if ((f->x[1] & 1) && request_id == 3409) copy_in(&which, message + 32, sizeof which);
                 if ((f->x[1] & 2) && (!kernel || lent)) {
                     receives_at = !vectored ? message : vector.into ? vector.into : vector.from;
@@ -2805,6 +2852,9 @@ static void handle_syscall(ik_frame *f) {
                 copy_in(span, message + 48, sizeof span);
                 ik_log("  reserves 0x%llx at 0x%llx\n", (unsigned long long)span[1], (unsigned long long)span[0]);
             }
+            // As late as possible: a thread that comes in between sends first, though it is noted second.
+            const int note = !noted.wanted ? -1 : note_send((uint32_t)f->x[2], (uint32_t)f->x[3], (uint32_t)(f->x[3] >> 32),
+                                                            (uint32_t)(f->x[4] >> 32), noted.size, noted.from);
             f->x[0] = ik_raw_trap(f->x, num);
             if (lent) {
                 uint64_t there = 0, brew = (uint64_t)getpid(), at;
@@ -2818,6 +2868,7 @@ static void handle_syscall(ik_frame *f) {
             if (renamed && copy_in(&now, renamed, 1) && now == '?') copy_out(renamed, &last, 1); // unless the answer is there
             if (note >= 0 && f->x[0] >= 0x10000001 && f->x[0] < 0x10004000) forget_send(note); // not sent
             if (receives_at && !f->x[0]) correct_received(receives_at);
+            if (renamed && t_bright && !f->x[0]) keep_refusal(receives_at);
             if (request_id == 2862 && !f->x[0] && !(f->x[1] & 0x100000000ull)) iokit_opened(f, own_port, message);
             if (request_id == XPC_CHECK_IN && P->managed && !P->first_process && !f->x[0]) {
                 mach_msg_header_t answer; // with a port in it, unless it was refused

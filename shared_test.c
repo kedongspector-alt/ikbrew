@@ -66,6 +66,26 @@ int main(void) {
     sh_send(s, 10, 1033, &(sh_message){ .to = 0x1203, .id = 7, .size = 30 });
     CHECK("the helper's own port", sh_receive(s, 20, &(sh_message){ .to = 0x1103, .id = 7, .size = 32 }), 1033);
 
+    // Two threads of one program ask launchd the same at once, and iOS lets the second one
+    // through first. The first answer then goes to the thread whose question was noted second.
+    for (int round = 0; round < 3; round++) {
+        sh_send(s, 10, 1058, &(sh_message){ .to = 0x503, .reply = 0x2103, .id = 0x400000cf, .size = 208 });
+        sh_send(s, 10, 1058, &(sh_message){ .to = 0x503, .reply = 0x2203, .id = 0x400000cf, .size = 208 });
+        CHECK("asks first", sh_receive(s, 10, &(sh_message){ .to = 0x503, .reply = 0x2303, .reply_once = true, .id = 0x400000cf, .size = 208, .real = 10 }), 1058);
+        sh_send(s, 10, 1, &(sh_message){ .to = 0x2303, .id = 0x20000000, .size = 108 });
+        CHECK("an answer from elsewhere", sh_receive(s, 10, &(sh_message){ .to = 0x2203, .id = 0x20000000, .size = 108, .real = 99 }), 0);
+        CHECK("answer to the overtaker", sh_receive(s, 10, &(sh_message){ .to = 0x2203, .id = 0x20000000, .size = 108, .real = 10 }), 1);
+        CHECK("asks second", sh_receive(s, 10, &(sh_message){ .to = 0x503, .reply = 0x2403, .reply_once = true, .id = 0x400000cf, .size = 208, .real = 10 }), 1058);
+        sh_send(s, 10, 1, &(sh_message){ .to = 0x2403, .id = 0x20000000, .size = 108 });
+        CHECK("answer to the overtaken", sh_receive(s, 10, &(sh_message){ .to = 0x2103, .id = 0x20000000, .size = 108, .real = 10 }), 1);
+    }
+    CHECK("no more answers", sh_receive(s, 10, &(sh_message){ .to = 0x2103, .id = 0x20000000, .size = 108, .real = 10 }), 0);
+    // Programs in two processes do so: iOS tells which process each message is from.
+    sh_send(s, 10, 1068, &(sh_message){ .to = 0x703, .id = 6, .size = 24 });
+    sh_send(s, 20, 1094, &(sh_message){ .to = 0xb03, .id = 6, .size = 24 });
+    CHECK("the helper's came first", sh_receive(s, 20, &(sh_message){ .to = 0xb03, .id = 6, .size = 24, .real = 20 }), 1094);
+    CHECK("then Brew's", sh_receive(s, 20, &(sh_message){ .to = 0xb03, .id = 6, .size = 24, .real = 10 }), 1068);
+
     // A failed send, a message nobody noted, a name used again for something else.
     sh_forget(s, sh_send(s, 10, 1068, &(sh_message){ .to = 0x703, .id = 5, .size = 24 }));
     CHECK("not sent", sh_receive(s, 20, &(sh_message){ .to = 0xb03, .id = 5, .size = 24 }), 0);

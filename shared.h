@@ -15,6 +15,7 @@
 #define SH_STAND_INS 2000
 #define SH_PERSONAS 16
 #define SH_SIGNATURE 65536
+#define SH_PAIRS    64
 
 #pragma pack(push, 4)
 typedef struct { // struct kpersona_info, xnu's bsd/sys/persona.h
@@ -30,7 +31,7 @@ _Static_assert(sizeof(persona_info) == 348, "persona layout");
 typedef struct {
     uint64_t reply, carried[SH_PORTS];
     uint32_t id, size, count, order; // order: which was sent first
-    int32_t pid;
+    int32_t pid, real; // the guest, and the process of Brew's it is in
 } sh_note;
 
 typedef struct { uint64_t key, identity; uint32_t once, age; } sh_name;
@@ -49,6 +50,8 @@ typedef struct {
     uint64_t waiting[SH_NOTES]; // the port of each note in use, 0 if free: quick to search
     sh_note notes[SH_NOTES];
     sh_name names[SH_SETS][SH_WAYS];
+    struct { uint64_t one, other; } pairs[SH_PAIRS]; // ports whose answers may be noted for each other
+    uint32_t next_pair;
     int32_t members, checked_in;
     char wanted[64]; // the service whose check-in counts; empty: anyone's
     sh_member member[SH_MEMBERS];
@@ -63,6 +66,7 @@ typedef struct {
     uint32_t to, reply; // to: where it is sent, or was received
     bool reply_once;    // the reply right is for one message only
     uint32_t id, size, count, ports[SH_PORTS];
+    int32_t real;       // when received: the process that sent it, as iOS says; 0 if unknown
 } sh_message;
 
 void sh_enter(sh_state *s, int me); // joins the family

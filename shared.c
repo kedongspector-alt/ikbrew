@@ -109,6 +109,30 @@ bool sh_knows(sh_state *s, int me, uint32_t name) {
 }
 
 // ---- Messages.
+// iOS may let two threads through in another order than they were noted in. When both send
+// the same kind of message to one port, each note is then taken for the other's, and each
+// answer is noted for the thread that did not ask. Here is which ports that may be true of.
+static void may_be_swapped(sh_state *s, uint64_t one, uint64_t other) {
+    if (!one || !other || one == other) return;
+    for (int i = 0; i < SH_PAIRS; i++)
+        if ((s->pairs[i].one == one && s->pairs[i].other == other) ||
+            (s->pairs[i].one == other && s->pairs[i].other == one)) return;
+    uint32_t at = s->next_pair++ % SH_PAIRS;
+    s->pairs[at].one = one;
+    s->pairs[at].other = other;
+}
+
+// The note of a message that was received on `port`: the one sent first.
+static int note_for(const sh_state *s, uint64_t port, const sh_message *m) {
+    int at = -1, near = -1; // near: all but the size, which iOS may change on the way
+    for (int k = 0; k < SH_NOTES; k++) {
+        if (s->waiting[k] != port || s->notes[k].id != m->id || (m->real && s->notes[k].real != m->real)) continue;
+        int *best = s->notes[k].size == m->size ? &at : &near;
+        if (*best < 0 || (int32_t)(s->notes[k].order - s->notes[*best].order) < 0) *best = k;
+    }
+    return at < 0 ? near : at;
+}
+
 int sh_send(sh_state *s, int me, int pid, const sh_message *m) {
     take(s);
     // A free place first: messages for iOS's own services are never seen to arrive
@@ -127,6 +151,7 @@ int sh_send(sh_state *s, int me, int pid, const sh_message *m) {
     n->id = m->id;
     n->size = m->size;
     n->pid = pid;
+    n->real = me;
     n->count = m->count < SH_PORTS ? m->count : SH_PORTS;
     for (uint32_t i = 0; i < n->count; i++) n->carried[i] = m->ports[i] ? identity(s, key_of(me, m->ports[i]), false) : 0;
     n->order = s->sent++;
@@ -146,17 +171,17 @@ int sh_receive(sh_state *s, int me, const sh_message *m) {
     int pid = 0;
     take(s);
     uint64_t port = identity(s, key_of(me, m->to), false);
-    int at = -1, near = -1; // near: all but the size, which iOS may change on the way
-    for (int k = 0; k < SH_NOTES; k++) { // the one sent first
-        if (s->waiting[k] != port || s->notes[k].id != m->id) continue;
-        int *best = s->notes[k].size == m->size ? &at : &near;
-        if (*best < 0 || (int32_t)(s->notes[k].order - s->notes[*best].order) < 0) *best = k;
+    int at = note_for(s, port, m);
+    for (int i = 0; at < 0 && m->real && i < SH_PAIRS; i++) {
+        if (s->pairs[i].one == port) at = note_for(s, s->pairs[i].other, m);
+        else if (s->pairs[i].other == port) at = note_for(s, s->pairs[i].one, m);
     }
-    if (at < 0) at = near;
     if (at >= 0) {
         sh_note *found = &s->notes[at];
         pid = found->pid;
         s->waiting[at] = 0;
+        for (int k = 0; found->reply && k < SH_NOTES; k++)
+            if (s->waiting[k] == port && s->notes[k].id == m->id) may_be_swapped(s, found->reply, s->notes[k].reply);
         if (m->reply && found->reply) put(s, key_of(me, m->reply), found->reply, m->reply_once);
         for (uint32_t i = 0; i < m->count && i < found->count; i++)
             if (m->ports[i] && found->carried[i]) put(s, key_of(me, m->ports[i]), found->carried[i], false);
