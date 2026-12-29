@@ -956,7 +956,7 @@ static void note_drawing(const whereabouts *w, uint64_t result, uint64_t began, 
     static uint64_t first;
     static int lines;
     if (!first) first = began;
-    if (lines >= 2500) return;
+    if (lines >= 2500 || (lines >= 800 && now < began + 20000000ull)) return; // later on, only what takes longer than a frame
     lines++;
     char more[128] = "";
     if (w->call == -95 || w->call == -93) {
@@ -2042,9 +2042,16 @@ static void list_offered(void) {
     ik_log("services: iOS lists %zu names, programs in Brew's folder offer %zu of them\n", kept, run);
 }
 
+// The brightness service that the window server tells about its bright pictures (HDR), and
+// asks around each frame. It is on the list of backboardd itself, but the part of it that
+// would answer never comes up here. So launchd hands out a port that nobody reads: each
+// question waits for its five seconds to pass, and the picture waits with it.
+#define BRIGHT_PICTURES "com.apple.libEDR.Notification"
+
 // Whether a program that looks for `name` would wait forever for an answer: the
 // service is one of iOS's, and Brew has only a stand-in for it.
 static bool is_unserved(const char *name) {
+    if (strcmp(name, BRIGHT_PICTURES) == 0) return true;
     // Looked for by programs that carry on while there is no answer.
     static const char *const quiet[] = {
         "com.apple.FSEvents", "com.apple.distributed_notifications@1v3", "com.apple.nehelper",
@@ -2087,7 +2094,8 @@ static uint64_t unserved_name(uint64_t at, size_t size) {
         const bool hushed = ik_hush(times > 20);
         ik_log("  %s is not offered here%s\n", name, times == 20 ? " (asked 20 times; no longer logged)" : "");
         ik_hush(hushed);
-        if (times > 20 && P->managed) usleep(50000); // so that asking does not keep the phone busy
+        if (times > 20 && P->managed && strcmp(name, BRIGHT_PICTURES) != 0) // that one is asked for in the middle of a frame
+            usleep(50000); // so that asking does not keep the phone busy
         return at + i + 16 + length - 1;
     }
     return 0;
@@ -4355,6 +4363,15 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     pthread_attr_destroy(&attr);
     if (!client_path || draws) for (int i = 0; i < seconds * 10 && !service.finished; i++) {
         if (i && i % 100 == 0) ik_log("---- %d s of %d ----\n", i / 10, seconds); // tells a cut off run from a quiet one
+        if (draws && i && i % 50 == 0) {
+            static int before;
+            static uint64_t then;
+            const int frames = ik_panel_frames();
+            const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (then && frames) ik_log("display: %d pictures so far, %.1f a second\n", frames, (frames - before) / ((double)(now - then) / 1e9));
+            before = frames;
+            then = now;
+        }
         if (i == (seconds - 10) * 10 && service.managed) log_whereabouts();
         watch_drawing();
         usleep(100000);

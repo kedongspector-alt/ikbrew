@@ -900,7 +900,8 @@ int32_t display_call(uint32_t selector, const std::vector<uint64_t>& scalars, co
       ++g_swap;
       if (!numbers.empty()) numbers[0] = g_swap;
       return 0;
-    case 5:
+    case 5:  // SwapEnd: from the thread that paints, which is another one
+      t_draws = true;
       return swap_end(in);
     case 8:  // GetDisplaySize
       if (numbers.size() < 2) return kIOReturnBadArgument;
