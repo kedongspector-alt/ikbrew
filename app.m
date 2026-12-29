@@ -82,7 +82,16 @@ static int files_and_waiting(void) {
     if (pathconf("/data/shared.bin", _PC_NAME_MAX) != 255) return 7;
     int again = open("/data/shared.bin", O_RDWR);
     if (again < 0 || flock(fd, LOCK_EX) || flock(again, LOCK_EX | LOCK_NB) != -1 || errno != EWOULDBLOCK) return 8;
-    if (flock(fd, LOCK_UN) || flock(again, LOCK_EX | LOCK_NB)) return 9;
+    if (flock(fd, LOCK_UN) || flock(again, LOCK_EX | LOCK_NB) || flock(again, LOCK_UN)) return 9; // or it is in the way below
+    // SQLite asks who has a part of a file locked, and must hear "nobody" if that is so.
+    struct flock part = { .l_start = 120, .l_len = 1, .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    if (fcntl(fd, 92 /* F_OFD_GETLK */, &part) || part.l_type != F_UNLCK) return 19;
+    part.l_type = F_WRLCK;
+    if (fcntl(fd, 90 /* F_OFD_SETLK */, &part)) return 20;
+    if (fcntl(again, 92, &part) || part.l_type != F_WRLCK) return 21; // now this one has it
+    part.l_type = F_UNLCK;
+    if (fcntl(fd, 90, &part)) return 22;
+    if (access("//data//shared.bin", R_OK)) return 23;
     int two[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, two)) return 10;
     struct pollfd wait = { two[0], POLLIN, 0 };

@@ -228,8 +228,14 @@ static pthread_cond_t g_exit_wake = PTHREAD_COND_INITIALIZER;
 // The only files the guest can reach, and the descriptors we opened for it.
 
 // /data is the one folder the guest may change. It is a real folder of ours.
+// The time zones are iOS's own: every app may read them, and clocks need the one in use.
+static bool is_time_zone(const char *guest) {
+    const char *at = strncmp(guest, "/private/", 9) == 0 ? guest + 8 : guest;
+    return strncmp(at, "/var/db/timezone", 16) == 0 && (!at[16] || at[16] == '/') && !strstr(guest, "..");
+}
+
 static bool is_var(const char *guest) { // the /var of launchd and its programs, kept in /data/private
-    return P->managed && !strstr(guest, "..") &&
+    return P->managed && !strstr(guest, "..") && !(P->sees_system && is_time_zone(guest)) &&
            (strncmp(guest, "/var/", 5) == 0 || strncmp(guest, "/private/var/", 13) == 0 ||
             strncmp(guest, "/private//var/", 14) == 0); // as launchd writes one of them
 }
@@ -320,7 +326,7 @@ static const char *host_path(const char *guest) {
     if (P->sees_system && !strstr(guest, "..") &&
         (strncmp(guest, "/System/Library/", 16) == 0 || strcmp(guest, "/System") == 0 || strcmp(guest, "/System/Library") == 0 ||
          strcmp(guest, "/Applications") == 0 || strncmp(guest, "/Applications/", 14) == 0 || strncmp(guest, "/etc/", 5) == 0 ||
-         strncmp(guest, "/private/etc/", 13) == 0 || strncmp(guest, "/usr/share/", 11) == 0))
+         strncmp(guest, "/private/etc/", 13) == 0 || strncmp(guest, "/usr/share/", 11) == 0 || is_time_zone(guest)))
         return guest;
     if (strcmp(guest, TRAMPOLINES) == 0) return trampolines_file();
     // Other files of the cache set, which dyld may open for itself.
@@ -351,6 +357,19 @@ static void close_fds(void) {
 static void guest_open(ik_frame *f, const char *path, int flags, int mode) {
     ik_log("  path: %s\n", path);
     int fd;
+    // What this iPhone is and has, as iOS wrote it down for all programs. Apps may read it as well.
+    if (P->managed && !(flags & O_ACCMODE) && g_fd_count < MAX_FDS && strncmp(path, "/private/var/", 13) == 0 &&
+        strstr(path, "/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist")) {
+        fd = open("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist", O_RDONLY);
+        ik_log("  iOS's own: %s\n", fd < 0 ? strerror(errno) : "ok");
+        if (fd >= 0) {
+            strlcpy(g_fd_paths[g_fd_count], path, sizeof g_fd_paths[0]);
+            P->fd_inherited[g_fd_count] = false;
+            g_fds[g_fd_count++] = fd;
+            done(f, (uint64_t)fd);
+            return;
+        }
+    }
     if (g_remote.open_file && (is_data(path) || strncmp(path, "/etc/", 5) == 0) && g_fd_count < MAX_FDS) {
         fd = g_remote.open_file(path, flags & ~0x20000000, mode);
         if (fd < 0) { fail(f, -fd); return; }
@@ -474,7 +493,12 @@ static const char *guest_string(uint64_t at) {
     size_t n = 0;
     while (n < sizeof s - 1 && copy_in(&s[n], at + n, 1) && s[n]) n++;
     s[n] = 0;
-    return s[0] == '/' ? without_our_folder(s) : s;
+    if (s[0] != '/') return s;
+    // Two slashes are as good as one. (CoreEmoji asks for its folder as "//System/...".)
+    n = 0;
+    for (size_t i = 0; s[i]; i++) if (s[i] != '/' || s[i + 1] != '/') s[n++] = s[i];
+    s[n] = 0;
+    return without_our_folder(s);
 }
 
 static const char *name_of(int64_t num) {
@@ -1718,6 +1742,20 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
             if (asked[i] >= 0 && !fd_path((uint64_t)asked[i])) list[i].revents = POLLNVAL;
         }
         if (b && !copy_out(a, list, b * sizeof list[0])) fail(f, EFAULT); else done(f, (uint64_t)(n + strange));
+        return true;
+    }
+    case 92: case 406: { // fcntl(fd, command, lock): only the commands about locks, which may wait
+        // 7 to 9 are for the whole process, 90 to 92 for this opening of the file; 10 and 93
+        // have a time limit behind the lock, 66 and 94 name the owner. SQLite uses 90 and 92.
+        struct { struct flock part; struct timespec limit; } lock;
+        const bool timed = b == 10 || b == 93, asks = b == 7 || b == 66 || b == 92 || b == 94;
+        if (!timed && !asks && b != 8 && b != 9 && b != 90 && b != 91) return false;
+        const size_t size = timed ? sizeof lock : sizeof lock.part;
+        if (!owns_fd(a)) { fail(f, EBADF); return true; }
+        if (!copy_in(&lock, c, size)) { fail(f, EFAULT); return true; }
+        if (fcntl((int)a, (int)b, &lock) < 0) fail(f, errno);
+        else if (asks && !copy_out(c, &lock.part, sizeof lock.part)) fail(f, EFAULT);
+        else done(f, 0);
         return true;
     }
     case 131: { // flock(fd, how)
@@ -3981,6 +4019,13 @@ static void process_ended(process *p, int code) {
     ik_mute_log(false);
     ik_hush(false);
     ik_log("process %d ended with code %d\n", p->number, code);
+    // Its files stay open, as its other threads may still be at them, but not locked: it may be started again.
+    for (int i = 0; p->managed && i < p->fd_count; i++) {
+        struct flock whole = { .l_type = F_UNLCK, .l_whence = SEEK_SET };
+        if (p->fd_inherited[i]) continue;
+        flock(p->fds[i], LOCK_UN);
+        fcntl(p->fds[i], 90 /* F_OFD_SETLK */, &whole);
+    }
     pthread_mutex_lock(&g_exit_lock);
     p->exit_code = code;
     p->finished = true;
