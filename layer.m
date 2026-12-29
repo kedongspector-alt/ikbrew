@@ -57,7 +57,7 @@ static long call1(long number, long argument) {
 
 static IOSurfaceRef new_surface(int width, int height) {
     NSDictionary *shape = @{ (__bridge id)kIOSurfaceWidth: @(width), (__bridge id)kIOSurfaceHeight: @(height),
-                             (__bridge id)kIOSurfaceBytesPerElement: @4, (__bridge id)kIOSurfacePixelFormat: @('BGRA') };
+                             (__bridge id)kIOSurfaceBytesPerElement: @4, (__bridge id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') };
     return IOSurfaceCreate((__bridge CFDictionaryRef)shape);
 }
 

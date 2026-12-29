@@ -48,6 +48,7 @@
 #define MAX_CALLS   60000  // of a test program; for services, how many are logged
 #define FILE_CALLS  4000   // calls of a service after which its file calls are not logged
 #define PLATFORM    0x80000000u
+_Static_assert(IK_CALL_INPUT < IK_CALL_REGISTER && IK_CALL_LOOKUP < IK_CALL_SHOW, "calls of our own have different numbers");
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 

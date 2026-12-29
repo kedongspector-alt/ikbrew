@@ -13,7 +13,7 @@
 
 // For a program that has a picture of what the window server would show: an IOSurface's id
 // goes on Brew's screen. Returns how many pictures the server itself has shown.
-#define IK_CALL_SHOW    4099 // (surface id)
+#define IK_CALL_SHOW    4110 // (surface id); 4099 and up are service.h's
 
 #define IK_INPUT_NONE 0
 #define IK_INPUT_TAP  1
