@@ -100,6 +100,10 @@ static int files_and_waiting(void) {
     sem_t *turn = sem_open("brew.turn", O_CREAT | O_EXCL, 0600, 1);
     if (turn == SEM_FAILED || sem_wait(turn) || sem_trywait(turn) != -1 || errno != EAGAIN) return 16;
     if (sem_post(turn) || sem_wait(turn) || sem_close(turn) || sem_unlink("brew.turn")) return 17;
+    // UIKit has one for its pictures, of this kind, and does not go on without.
+    int (*make_interval)(void **, uint32_t) = dlsym(RTLD_DEFAULT, "work_interval_create");
+    void *interval = NULL;
+    if (!make_interval || make_interval(&interval, 0x30000000) || !interval) return 18;
     return 0;
 }
 

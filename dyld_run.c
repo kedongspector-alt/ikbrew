@@ -2701,6 +2701,28 @@ static bool more_calls(ik_frame *f, int64_t num) {
         if (keep_fd((int)result, path)) done(f, result); else fail(f, EMFILE);
         return true;
     }
+    case 499: { // work_interval_ctl(operation, id, details, size): which threads work on one picture
+        static uint64_t next = 0x7000000000000000ull;
+        uint8_t details[256];
+        if (P->managed && strstr(P->exec_path, "/backboardd")) return false; // draws smoothly as it is
+        if (d > sizeof details) { fail(f, EINVAL); return true; }
+        if (d && !copy_in(details, c, (size_t)d)) { fail(f, EFAULT); return true; }
+        uint64_t args[8] = { a, b, d ? (uint64_t)details : 0, d };
+        bool failed = b >= 0x7000000000000000ull;
+        uint64_t result = failed ? 0 : raw_syscall(499, args, &failed);
+        // iOS gives some kinds only to its own programs. They just help it to plan, but
+        // UIKit ends a program that cannot have one.
+        uint32_t wanted = 0;
+        if (a == 4 && d == 16) memcpy(&wanted, details + 12, sizeof wanted);
+        if (failed && a == 4 && d == 16 && !(wanted & 1 /* others may join: needs a port */)) {
+            ik_log("  a work interval of kind 0x%x: iOS says %s, so one that does nothing\n", wanted, strerror((int)result));
+            memcpy(details, &next, sizeof next);
+            memset(details + 8, 0, 4);
+            next++;
+        } else if (failed && b < 0x7000000000000000ull) { fail(f, (int)result); return true; }
+        if (d && !copy_out(c, details, (size_t)d)) fail(f, EFAULT); else done(f, failed ? 0 : result);
+        return true;
+    }
     case 178: case 179: case 180: done(f, 0); return true; // kdebug_trace and relatives: nobody records it
     case 79: { // getgroups(room, *list)
         const gid_t group = P->managed ? P->uid : 501;
