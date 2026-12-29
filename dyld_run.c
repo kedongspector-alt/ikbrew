@@ -4178,8 +4178,11 @@ bool ik_run_dyld(const char *dyld_path, const char *main_path, char *log, size_t
 bool ik_run_service(const char *dyld_path, const char *main_path, const char *exec_path,
                     const char *client_path, int seconds, char *log, size_t log_size) {
     static bool used;
+    if (used) { // the log of the run before is still being written, and wanted
+        snprintf(log, log_size, "Close Brew and open it again before the next run.\ntrace.txt still has the last one.\n");
+        return false;
+    }
     ik_begin_log(log, log_size);
-    if (used) { ik_log("close and reopen Brew before running another service\n"); return false; }
     if (!ik_jit_ready()) { ik_log("blocked: no JIT. Enable it with StikDebug, then run again.\n"); return false; }
     if (access(main_path, R_OK) != 0) { ik_log("not found: %s\nPut the file in Brew's folder in Files.\n", main_path); return false; }
     if (!cache_open()) return false;
@@ -4306,6 +4309,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     if (service.finished) ik_log("%s exited with code %d", exec_path, service.exit_code);
     else ik_log("%s is still running after %d s", exec_path, seconds);
     ik_log(", %d calls logged (+%d routine)\n", g_calls, g_quiet);
+    if (ik_panel_show(0) >= 0) ik_log("display: the window server has shown %d pictures by itself\n", ik_panel_frames());
     if (service.managed)
         for (int i = 1; i < g_process_count; i++) {
             const process *p = g_processes[i];
