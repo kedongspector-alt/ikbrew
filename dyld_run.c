@@ -895,7 +895,7 @@ static void log_whereabouts(void) {
             if (!w->taken || w->number != number || !since || now < since + long_time) continue;
             const int seconds = (int)((now - since) / 1000000000);
             if (w->inside) {
-                if (w->call == 368 || w->call == 374 || w->call == 375) continue; // a worker without work
+                if (w->call == 368) continue; // a worker without work
                 ik_log("[%d] waits for %d s in call %lld(0x%llx, 0x%llx, 0x%llx, 0x%llx)\n", number, seconds, (long long)w->call,
                        (unsigned long long)w->x[0], (unsigned long long)w->x[1], (unsigned long long)w->x[2], (unsigned long long)w->x[3]);
                 ik_log_stack(w->lr, w->fp);
@@ -906,8 +906,9 @@ static void log_whereabouts(void) {
             if (thread_suspend(w->thread) != KERN_SUCCESS) continue;
             kern_return_t kr = thread_get_state(w->thread, ARM_THREAD_STATE64, (thread_state_t)&state, &words);
             thread_resume(w->thread);
-            if (kr != KERN_SUCCESS || !ik_in_guest_image(state.__pc)) continue; // between two pieces of work
-            ik_log("[%d] has made no call for %d s, busy with its own code\n", number, seconds);
+            if (kr != KERN_SUCCESS) continue;
+            ik_log("[%d] has made no call for %d s, busy with %s code\n", number, seconds,
+                   ik_in_guest_image(state.__pc) ? "its own" : "Brew's");
             ik_log_stack(state.__pc, state.__fp);
         }
 }
@@ -1028,12 +1029,20 @@ typedef struct {
 
 typedef struct { bool used; int16_t filter; uint64_t ident, udata, loop; int32_t qos; } knote;
 
+// A thread's place in the line for a queue (dispatch_sync), from when it starts to wait, or
+// is told to go on before it even waits, until the place is given up.
+typedef struct {
+    bool used, waiting, woken, gone; // gone: given up while the thread was still waiting
+    uint64_t loop, ident;            // the queue, and the thread
+} queue_place;
+#define MAX_PLACES 256
+
 typedef struct event_queue {
     int fd;
     event_loop loops[MAX_LOOPS]; // [0] process-wide, [1] its manager
     knote notes[MAX_KNOTES];
-    uint64_t woken[32];
-    int woken_count;
+    queue_place places[MAX_PLACES];
+    bool woke; // somebody in `places` may go on
 } event_queue;
 
 // What the current worker is serving, and errors to hand it on its next entry.
@@ -1186,7 +1195,13 @@ static event_queue *event_queue_of(process *p) {
 
 // A workloop's own requests. libdispatch keeps the queue's state in one word and
 // sends the value it acted on; if the word has moved on, the request is stale.
-static int change_workloop(event_queue *q, event_loop *l, guest_event *e, uint64_t *wait_for) {
+static queue_place *find_place(event_queue *q, uint64_t loop, uint64_t ident) {
+    for (int i = 0; i < MAX_PLACES; i++)
+        if (q->places[i].used && q->places[i].loop == loop && q->places[i].ident == ident) return &q->places[i];
+    return NULL;
+}
+
+static int change_workloop(event_queue *q, event_loop *l, guest_event *e, queue_place **wait_for) {
     uint64_t state = 0;
     int error = 0;
     if (e->ext[1]) {
@@ -1197,26 +1212,41 @@ static int change_workloop(event_queue *q, event_loop *l, guest_event *e, uint64
     // An outdated request changes nothing. WL_IGNORE_STALE only hides the error.
     if (error) return e->fflags & WL_IGNORE_STALE ? 0 : error;
 
+    // A place that is given up for another thread, to let that one go on, has to be there:
+    // if it is not, the thread is not in line yet, and libdispatch tries again.
+    const uint32_t command = e->fflags & WL_COMMANDS;
+    queue_place *place = command == WL_SYNC_WAIT || command == WL_SYNC_WAKE ? find_place(q, l->id, e->ident) : NULL;
+    if (command == WL_SYNC_WAKE && (e->flags & EVENT_DELETE) && !place &&
+        e->ident != pthread_mach_thread_np(pthread_self())) return ENOENT;
+
     if (e->fflags & WL_END_OWNER) l->owner = 0;
     if (e->fflags & WL_FIND_OWNER) {
         l->owner = (uint32_t)state & ~3u ? (uint32_t)state | 3u : 0;
         if (l->served && l->owner == (l->server | 3u)) l->owner = 0;
     }
     bool removes = e->flags & EVENT_DELETE;
-    switch (e->fflags & WL_COMMANDS) {
+    switch (command) {
     case WL_REQUEST:
         l->requested = !removes;
         if (!removes) l->request = *e;
         break;
     case WL_SYNC_WAIT:
     case WL_SYNC_WAKE:
-        // `ident` is the waiting thread. When it is done it removes its entry;
-        // a wake left behind would let its next wait through too early.
-        for (int i = q->woken_count - 1; i >= 0; i--)
-            if (removes && q->woken[i] == e->ident) q->woken[i] = q->woken[--q->woken_count];
-        if (removes) break;
-        if ((e->fflags & WL_COMMANDS) == WL_SYNC_WAIT) *wait_for = e->ident;
-        else if (q->woken_count < 32) q->woken[q->woken_count++] = e->ident;
+        // `ident` is the waiting thread. It gives its place up when it is done. If another
+        // thread does so, the one that waits is woken by it (filt_wlupdate, FILT_WLDROP).
+        if (removes) {
+            if (place && place->waiting) place->woken = place->gone = q->woke = true;
+            else if (place) place->used = false;
+            break;
+        }
+        for (int i = 0; !place && i < MAX_PLACES; i++) {
+            if (q->places[i].used) continue;
+            place = &q->places[i];
+            *place = (queue_place){ .used = true, .loop = l->id, .ident = e->ident };
+        }
+        if (!place) { ik_log("no room for a thread that waits for a queue\n"); return ENOMEM; }
+        if (command == WL_SYNC_WAKE) place->woken = q->woke = true;
+        else if (!place->woken) { place->waiting = true; *wait_for = place; }
         break;
     }
     return 0;
@@ -1327,7 +1357,7 @@ static int change_note(event_queue *q, uint64_t loop, guest_event *e) {
 // Applies a list of changes. Failed ones are written to `errors`, as the kernel does.
 static int apply_changes(process *p, uint64_t loop, uint64_t list, int count, guest_event *errors, int room) {
     int failed = 0;
-    uint64_t wait_for = 0;
+    queue_place *wait_for = NULL;
     if (count <= 0) return 0;
     pthread_mutex_lock(&p->wq_lock);
     event_queue *q = event_queue_of(p);
@@ -1346,12 +1376,11 @@ static int apply_changes(process *p, uint64_t loop, uint64_t list, int count, gu
         }
     }
     provide_workers(p);
-    if (q && q->woken_count) pthread_cond_broadcast(&p->wq_wake);
-    while (q && wait_for && !failed && !p->wq_stop) { // until the queue is handed to this thread
-        int at = -1;
-        for (int i = 0; i < q->woken_count; i++) if (q->woken[i] == wait_for) at = i;
-        if (at >= 0) { q->woken[at] = q->woken[--q->woken_count]; break; }
-        pthread_cond_wait(&p->wq_wake, &p->wq_lock);
+    if (q && q->woke) { q->woke = false; pthread_cond_broadcast(&p->wq_wake); }
+    if (wait_for) { // until the queue is handed to this thread
+        while (!failed && !p->wq_stop && !wait_for->woken) pthread_cond_wait(&p->wq_wake, &p->wq_lock);
+        wait_for->waiting = false;
+        if (wait_for->gone) wait_for->used = false;
     }
     pthread_mutex_unlock(&p->wq_lock);
     return failed;
