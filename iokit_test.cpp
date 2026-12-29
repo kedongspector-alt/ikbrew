@@ -223,6 +223,34 @@ int main() {
     CHECK(ask(words[1], 2816).ret == 0 && ask(words[1], 2826, Data().cstr("IOService")).ret != 0);
   }
 
+  // Who signs up for news of the phone's sleep hears it from Brew.
+  {
+    const uint32_t service = find(0, matching("IOPMrootDomain"));
+    mach_port_t wake = MACH_PORT_NULL;
+    CHECK(mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &wake) == KERN_SUCCESS &&
+          mach_port_insert_right(mach_task_self(), wake, wake, MACH_MSG_TYPE_MAKE_SEND) == KERN_SUCCESS);
+    Data d;
+    d.cstr("IOAppPowerStateInterest").u32(8);
+    for (uint64_t i = 0; i < 8; ++i) d.u64(0x1111111100000000 + i);
+    a = ask(service, 2869, d, {wake});
+    CHECK(a.ours && a.ports.size() == 1 && a.ports[0]);
+    const uint32_t notifier = a.ports.empty() ? 0 : a.ports[0];
+    CHECK(!ask(service, 2869, Data().cstr("IOGeneralInterest").u32(0), {wake}).ours);
+    CHECK(ik_power_news(IK_POWER_SLEEP) == 1);
+    uint8_t got[256] = {};
+    auto* head = reinterpret_cast<mach_msg_header_t*>(got);
+    CHECK(mach_msg(head, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof got, wake, 1000, MACH_PORT_NULL) == MACH_MSG_SUCCESS);
+    uint32_t words[2], what;
+    uint64_t ref;
+    memcpy(words, got + 40, 8);
+    memcpy(&ref, got + 48 + 8 * 7, 8);
+    memcpy(&what, got + 48 + 64, 4);
+    CHECK(head->msgh_id == 53 && head->msgh_size == 124 && words[0] == 12 && words[1] == 160 && ref == 0x1111111100000007 &&
+          what == IK_POWER_SLEEP);
+    mach_msg_destroy(head);
+    CHECK(mach_port_deallocate(mach_task_self(), notifier) == KERN_SUCCESS && ik_power_news(IK_POWER_AWAKE) == 0);
+  }
+
   // Objects nobody holds any more are cleared away; the ones in use are not.
   g_loud = false;
   for (int i = 0; i < 2000; ++i) {

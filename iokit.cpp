@@ -505,7 +505,8 @@ struct Node {
   uint32_t port = 0;               // once somebody asked for it
 };
 
-enum class Kind { kNode, kIterator, kConnection, kStandIn };  // kStandIn: connected to a service of iOS's
+// kStandIn: connected to a service of iOS's. kNotifier: somebody signed up for news of the power.
+enum class Kind { kNode, kIterator, kConnection, kStandIn, kNotifier };
 
 struct Object {
   Kind kind;
@@ -513,6 +514,8 @@ struct Object {
   std::vector<size_t> items;  // an iterator's nodes
   size_t next = 0;
   std::string cls;            // of the service a stand-in is for
+  uint32_t wake = 0, service = 0;  // where a notifier's news goes, and whom it is from
+  uint64_t refs[8] = {};           // what IOKitLib wants to find in it
 };
 
 std::mutex g_lock;  // everything below
@@ -604,16 +607,20 @@ bool give_send_right(uint32_t port) {
   return kr == KERN_SUCCESS || kr == KERN_UREFS_OVERFLOW;  // the guest has more of them than are counted
 }
 
+bool is_held(uint32_t port) {
+  mach_port_status_t status;
+  mach_msg_type_number_t words = MACH_PORT_RECEIVE_STATUS_COUNT;
+  return mach_port_get_attributes(mach_task_self(), port, MACH_PORT_RECEIVE_STATUS,
+                                  reinterpret_cast<mach_port_info_t>(&status), &words) != KERN_SUCCESS || status.mps_srights;
+}
+
 // Iterators and connections nobody has a right to any more. The guest lets go of them with
 // calls of its own to iOS, which does not tell us.
 void sweep() {
   for (auto it = g_objects.begin(); it != g_objects.end();) {
-    mach_port_status_t status;
-    mach_msg_type_number_t words = MACH_PORT_RECEIVE_STATUS_COUNT;
-    if (it->second.kind != Kind::kNode &&
-        mach_port_get_attributes(mach_task_self(), it->first, MACH_PORT_RECEIVE_STATUS,
-                                 reinterpret_cast<mach_port_info_t>(&status), &words) == KERN_SUCCESS &&
-        !status.mps_srights) {
+    if (it->second.kind != Kind::kNode && !is_held(it->first)) {
+      if (it->second.wake) mach_port_deallocate(mach_task_self(), it->second.wake);
+      if (it->second.service) mach_port_deallocate(mach_task_self(), it->second.service);
       mach_port_mod_refs(mach_task_self(), it->first, MACH_PORT_RIGHT_RECEIVE, -1);
       it = g_objects.erase(it);
     } else {
@@ -984,7 +991,33 @@ void give_property(const Value& v, bool as_xml, Reader& rd, bool into_buffer, Re
   out.u32(static_cast<uint32_t>(size));
 }
 
+// io_service_add_interest_notification(_64)(type, wake port, references), sent to the power
+// manager. False: it is about something else than sleep, and for iOS.
+bool sign_up(Request& rq, uint32_t service, Reply& out) {
+  Reader rd(rq);
+  const std::string type = rd.cstr();
+  if ((type != "IOAppPowerStateInterest" && type != "IOPriorityPowerStateInterest") || rq.nports != 1 || !rq.ports[0])
+    return false;
+  Object o{Kind::kNotifier};
+  const uint32_t count = rd.u32();
+  for (uint32_t i = 0; i < count && i < 8; ++i) o.refs[i] = rq.id == 2869 ? rd.u64() : rd.u32();
+  // A right of our own to send there, however the guest offered it.
+  o.wake = rq.ports[0];
+  if (rq.kinds[0] == MACH_MSG_TYPE_MOVE_SEND) rq.kinds[0] = 0;
+  else if (rq.kinds[0] == MACH_MSG_TYPE_MAKE_SEND) mach_port_insert_right(mach_task_self(), o.wake, o.wake, MACH_MSG_TYPE_MAKE_SEND);
+  else mach_port_mod_refs(mach_task_self(), o.wake, MACH_PORT_RIGHT_SEND, 1);
+  if (mach_port_mod_refs(mach_task_self(), service, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS) o.service = service;
+  ik_log("  IOKit: news of the phone's power will come from Brew\n");
+  out.ports.push_back(add_object(std::move(o)));
+  return true;
+}
+
 void stand_in(const Object& object, const Request& rq, Reply& out) {
+  if (object.kind == Kind::kNotifier) {
+    if (rq.id == 2800) out.cstr("IOServiceMessageUserNotification");
+    else out.ret = kIOReturnUnsupported;
+    return;
+  }
   switch (rq.id) {
     case 2800: out.cstr("IOUserClient"); return;            // io_object_get_class
     case 2816: case 2818: case 2867: case 2864: return;     // close, set_notification_port(_64), unmap_memory
@@ -997,7 +1030,7 @@ void stand_in(const Object& object, const Request& rq, Reply& out) {
 }
 
 void serve(uint32_t port, Object& object, const Request& rq, Reply& out) {
-  if (object.kind == Kind::kStandIn) return stand_in(object, rq, out);
+  if (object.kind == Kind::kStandIn || object.kind == Kind::kNotifier) return stand_in(object, rq, out);
   Reader rd(rq);
   const Node& n = g_nodes[object.node];
   const bool node = object.kind == Kind::kNode, connection = object.kind == Kind::kConnection;
@@ -1131,6 +1164,13 @@ const ClassOf g_class_of = [] {
   return reinterpret_cast<ClassOf>(kit ? dlsym(kit, "IOObjectGetClass") : nullptr);
 }();
 
+// Only for a service of iOS's: one of ours would have to answer the question itself.
+std::string class_of(uint32_t service) {
+  char cls[128] = "?";  // io_name_t
+  if (g_class_of && service) g_class_of(service, cls);
+  return cls;
+}
+
 uint32_t find_main_port() {
   void* kit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
   void* get = kit ? dlsym(kit, "IOMainPort") : nullptr;
@@ -1159,12 +1199,18 @@ int ik_panel_frames(void) {
 
 bool ik_iokit_message(const ik_iokit_request* message, uint64_t* result) {
   if (message->id < 2800 || message->id > 2899) return false;
-  std::lock_guard<std::mutex> hold(g_lock);
+  std::unique_lock<std::mutex> hold(g_lock);
+  bool power = false;
+  if ((message->id == 2850 || message->id == 2869) && !g_objects.count(message->to)) {
+    hold.unlock();
+    power = class_of(message->to) == "IOPMrootDomain";
+    hold.lock();
+  }
   const auto it = g_objects.find(message->to);
   const bool ours = it != g_objects.end();
   // The display's framework also asks what is above our display, which is nothing.
   const bool nothing = !ours && !message->to && g_panel.width && (message->id == 2879 || message->id == 2889);
-  if (!ours && !nothing && (!g_panel.width || !g_main_port || message->to != g_main_port)) return false;
+  if (!ours && !nothing && !power && (!g_panel.width || !g_main_port || message->to != g_main_port)) return false;
 
   std::vector<uint8_t> bytes;
   Request rq;
@@ -1186,7 +1232,7 @@ bool ik_iokit_message(const ik_iokit_request* message, uint64_t* result) {
   if (ours) {
     if (readable) serve(it->first, it->second, rq, out);
     else out.ret = MIG_BAD_ARGUMENTS;
-  } else if (!readable || !search(rq, out)) {
+  } else if (!readable || !(power ? sign_up(rq, message->to, out) : search(rq, out))) {
     return false;
   }
   for (uint32_t i = 0; i < rq.nports; ++i)  // rights that were ours to keep
@@ -1202,10 +1248,9 @@ bool ik_iokit_message(const ik_iokit_request* message, uint64_t* result) {
 }
 
 bool ik_iokit_refused(const ik_iokit_request* message) {
-  char cls[128] = "?";  // io_name_t
-  if (g_class_of && message->to) g_class_of(message->to, cls);
-  const bool ours = strcmp(cls, "IOPMrootDomain") == 0;
-  ik_log("  IOKit: iOS does not open %s for an app%s\n", cls, ours ? ", Brew stands in" : "");
+  const std::string cls = class_of(message->to);
+  const bool ours = cls == "IOPMrootDomain";
+  ik_log("  IOKit: iOS does not open %s for an app%s\n", cls.c_str(), ours ? ", Brew stands in" : "");
   if (!ours) return false;
   std::lock_guard<std::mutex> hold(g_lock);
   Object o{Kind::kStandIn};
@@ -1215,6 +1260,44 @@ bool ik_iokit_refused(const ik_iokit_request* message) {
   out.u32(0);  // result
   const std::vector<uint8_t> reply = out.message(message->id, message->reply);
   return out.ports[0] && reply.size() <= message->room && ik_copy_out(message->into, reply.data(), reply.size());
+}
+
+int ik_power_news(uint32_t what) {
+#pragma pack(push, 4)
+  struct {
+    mach_msg_header_t head;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t service;
+    uint32_t size, type;  // OSNotificationHeader64
+    uint64_t refs[8];
+    uint32_t what;        // IOServiceInterestContent64
+    uint64_t argument;
+  } news;
+#pragma pack(pop)
+  static uint64_t serial = 0;
+  int told = 0;
+  std::lock_guard<std::mutex> hold(g_lock);
+  for (const auto& [port, object] : g_objects) {
+    if (object.kind != Kind::kNotifier || !is_held(port)) continue;
+    memset(&news, 0, sizeof news);
+    news.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+    news.head.msgh_size = sizeof news;
+    news.head.msgh_remote_port = object.wake;
+    news.head.msgh_id = 53;  // kOSNotificationMessageID
+    news.body.msgh_descriptor_count = 1;
+    news.service.name = object.service;
+    news.service.disposition = MACH_MSG_TYPE_COPY_SEND;
+    news.service.type = MACH_MSG_PORT_DESCRIPTOR;
+    news.size = 12;   // of what follows the references
+    news.type = 160;  // kIOServiceMessageNotificationType
+    memcpy(news.refs, object.refs, sizeof news.refs);
+    news.what = what;
+    news.argument = ++serial;  // the guest names it when it agrees
+    told += mach_msg(&news.head, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof news, 0, MACH_PORT_NULL, 100, MACH_PORT_NULL) ==
+            MACH_MSG_SUCCESS;
+  }
+  ik_log("power news 0x%x for %d programs\n", what, told);
+  return told;
 }
 
 bool ik_iokit_trap(uint32_t connection, uint64_t* result) {

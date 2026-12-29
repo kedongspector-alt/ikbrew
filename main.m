@@ -7,6 +7,7 @@
 #include "iokit.h"
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
+#include <unistd.h>
 
 extern const uint8_t guest_blob[], guest_blob_end[];
 extern const uint8_t hello_blob[], hello_blob_end[];
@@ -462,6 +463,10 @@ static BOOL running; // one guest run at a time; main thread only
 @end
 
 @implementation AppDelegate
+// Brew is about to be closed: its iOS hears that the phone is going to be switched off.
+- (void)applicationWillTerminate:(UIApplication *)application {
+    if (ik_power_news(IK_POWER_OFF)) usleep(1500000); // iOS gives us about five seconds
+}
 @end
 
 int main(int argc, char *argv[]) {

@@ -36,6 +36,15 @@ bool ik_iokit_message(const ik_iokit_request *message, uint64_t *result);
 // do without, the answer at `into` becomes a connection of ours that agrees to everything.
 bool ik_iokit_refused(const ik_iokit_request *message);
 
+// News of the phone's power, for the guests that signed up for it. They sign up with Brew:
+// iOS waits up to 30 seconds for the consent of each that signs up with it, and the consent
+// goes to the stand-in. Returns how many were told.
+#define IK_POWER_OFF        0xe0000250u // kIOMessageSystemWillPowerOff
+#define IK_POWER_SLEEP      0xe0000280u // kIOMessageSystemWillSleep
+#define IK_POWER_WAKING     0xe0000320u // kIOMessageSystemWillPowerOn
+#define IK_POWER_AWAKE      0xe0000300u // kIOMessageSystemHasPoweredOn
+int ik_power_news(uint32_t message);
+
 // The same for iokit_user_client_trap, a call without a message.
 bool ik_iokit_trap(uint32_t connection, uint64_t *result);
 
