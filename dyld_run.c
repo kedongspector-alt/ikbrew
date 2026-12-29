@@ -102,6 +102,7 @@ typedef struct process {
     // Set up by whoever launches the process.
     int number, argc;
     _Atomic int calls;
+    int said; // lines for a terminal
     char args[MAX_ARGS][128];
     char env[2][160];
     uint8_t *stack;
@@ -368,7 +369,10 @@ static int g_calls, g_quiet;
 static void guest_write(ik_frame *f, uint64_t fd, const uint8_t *bytes, size_t len) {
     const int shown = (int)(len < 400 ? len : 400);
     if (!owns_fd(fd) || !(is_data(fd_path(fd)) || is_pipe(fd))) {
+        const bool hushed = ik_hush(false); // what a program says is worth reading, up to a point
+        if (++P->said > 200) ik_hush(hushed);
         ik_log("  output[%d]: %.*s\n", P->number, (int)(len < 511 ? len : 511), (const char *)bytes);
+        ik_hush(hushed);
         done(f, len);
         return;
     }
@@ -3679,6 +3683,37 @@ static void write_users(void) {
     }
 }
 
+// backboardd takes it that the Apple logo is on the screen since the phone was switched on,
+// and keeps the window server from changing the screen until SpringBoard has started. It has
+// a setting for doing without the logo. The setting's key is in a framework: one of these.
+static void hide_boot_logo(void) {
+    static const char file[] = "/data/private/var/mobile/Library/Preferences/com.apple.backboardd.plist";
+    static uint8_t bytes[1u << 16];
+    CFMutableDictionaryRef settings = NULL;
+    int fd = open(host_path(file), O_RDONLY);
+    ssize_t n = fd < 0 ? 0 : read(fd, bytes, sizeof bytes);
+    if (fd >= 0) close(fd);
+    CFDataRef data = n > 0 && n < (ssize_t)sizeof bytes ? CFDataCreate(NULL, bytes, n) : NULL;
+    CFPropertyListRef old = data ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
+    if (n > 0 && !old) { ik_log("backboardd's settings cannot be read; left alone\n"); if (data) CFRelease(data); return; }
+    if (old && CFGetTypeID(old) == CFDictionaryGetTypeID()) settings = CFDictionaryCreateMutableCopy(NULL, 0, old);
+    if (!settings) settings = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(settings, CFSTR("BKHideAppleLogoOnLaunch"), kCFBooleanTrue);
+    CFDictionarySetValue(settings, CFSTR("hideAppleLogoOnLaunch"), kCFBooleanTrue);
+    CFDataRef made = CFPropertyListCreateData(NULL, settings, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+    bool ok = false;
+    if (made) {
+        fd = open(host_path(file), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        ok = fd >= 0 && write(fd, CFDataGetBytePtr(made), (size_t)CFDataGetLength(made)) == CFDataGetLength(made);
+        if (fd >= 0) close(fd);
+        CFRelease(made);
+    }
+    ik_log("backboardd is told to do without the Apple logo: %s\n", ok ? "ok" : strerror(errno));
+    CFRelease(settings);
+    if (old) CFRelease(old);
+    if (data) CFRelease(data);
+}
+
 static bool is_text(CFTypeRef value, CFStringRef text) {
     return value && CFGetTypeID(value) == CFStringGetTypeID() && CFEqual(value, text);
 }
@@ -4210,6 +4245,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     const char *client_file = client_path ? strrchr(client_path, '/') : NULL;
     strlcpy(S->wanted, client_file && strcmp(client_file, "/layer.macho") == 0 ? "com.apple.backboard.display.services" : "",
             sizeof S->wanted);
+    if (S->wanted[0]) hide_boot_logo();
     pthread_t host;
     pthread_attr_t attr;
     pthread_attr_init(&attr);

@@ -69,17 +69,22 @@ static uint32_t pixel(IOSurfaceRef surface, int x, int y) {
     return value;
 }
 
-// Is the display on, as backboardd sees it? Asks for it to be.
-static void wake_display(void) {
-    void *kit = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
-    int (*is_blanked)(void) = kit ? dlsym(kit, "BKSDisplayServicesDisplayIsBlanked") : NULL;
-    void (*set_blanked)(int) = kit ? dlsym(kit, "BKSDisplayServicesSetScreenBlanked") : NULL;
-    if (is_blanked) say("the display is %s\n", is_blanked() ? "off" : "on");
-    else say("no BKSDisplayServicesDisplayIsBlanked\n");
-    if (!set_blanked) { say("no BKSDisplayServicesSetScreenBlanked\n"); return; }
-    say("asking for the display to be on\n");
-    set_blanked(0);
-    if (is_blanked) say("the display is %s\n", is_blanked() ? "off" : "on");
+@interface BKSDefaults : NSObject // private, in BackBoardServices
++ (id)localDefaults;
+@end
+@protocol BootLogoSetting
+@property BOOL hideAppleLogoOnLaunch;
+@end
+
+// Until SpringBoard has started, backboardd keeps the screen as it is, for the Apple logo
+// that iOS boots with. Brew writes its setting to do without; here it is set by its owner,
+// under the right name whatever that is. It counts from backboardd's next start on.
+static void do_without_logo(void) {
+    dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
+    id<BootLogoSetting> settings = [NSClassFromString(@"BKSDefaults") localDefaults];
+    if (![(id)settings respondsToSelector:@selector(setHideAppleLogoOnLaunch:)]) { say("no setting for the boot logo\n"); return; }
+    say("the boot logo was %s\n", settings.hideAppleLogoOnLaunch ? "off" : "on");
+    settings.hideAppleLogoOnLaunch = YES;
 }
 
 int main(void) {
@@ -135,16 +140,17 @@ int main(void) {
         // The server can also be asked for a picture of the display, as for a screenshot.
         void (*render)(mach_port_t, CFStringRef, IOSurfaceRef, int, int) = dlsym(RTLD_DEFAULT, "CARenderServerRenderDisplay");
         const int w = (int)width, h = (int)height;
-        IOSurfaceRef pictures[2] = { new_surface(w, h), new_surface(w, h) };
+        IOSurfaceRef pictures[3] = { new_surface(w, h), new_surface(w, h), new_surface(w, h) };
         CFStringRef screen = (__bridge CFStringRef)(display.name ?: @"LCD");
-        if (!render || !pictures[0] || !pictures[1]) { say("no way to ask for a picture\n"); render = NULL; }
+        if (!render || !pictures[0] || !pictures[1] || !pictures[2]) { say("no way to ask for a picture\n"); render = NULL; }
         else {
             say("asking the server for a picture\n");
             render(MACH_PORT_NULL, screen, pictures[0], 0, 0);
+            usleep(300000); // the GPU may still be at it
             say("it drew: corner %08x, middle %08x, foot %08x\n", pixel(pictures[0], 4, 4),
                 pixel(pictures[0], w / 2, h / 2), pixel(pictures[0], w / 2, h - 4));
         }
-        wake_display();
+        do_without_logo();
         sleep(1);
         say("the server has shown %ld pictures\n", call1(IK_CALL_SHOW, 0));
 
@@ -155,9 +161,18 @@ int main(void) {
                 shown = call1(IK_CALL_SHOW, 0);
                 if (shown > 0 || !render) usleep(100000); // it does so by itself
                 else {
-                    render(MACH_PORT_NULL, screen, pictures[frame % 2], 0, 0);
-                    call1(IK_CALL_SHOW, (long)IOSurfaceGetID(pictures[frame % 2]));
+                    // The one before is finished by now; this one may not be.
+                    render(MACH_PORT_NULL, screen, pictures[frame % 3], 0, 0);
+                    IOSurfaceRef ready = pictures[(frame + 2) % 3];
+                    if (frame) call1(IK_CALL_SHOW, (long)IOSurfaceGetID(ready));
                     usleep(20000);
+                    static int second = -1;
+                    const int now = (int)(CACurrentMediaTime() - begin);
+                    if (frame && now != second) {
+                        second = now;
+                        say("%d s, picture %d: corner %08x, middle %08x, foot %08x\n", now, frame, pixel(ready, 4, 4),
+                            pixel(ready, w / 2, h / 2), pixel(ready, w / 2, h - 4));
+                    }
                 }
                 const int step = (int)((CACurrentMediaTime() - begin) / 4) % 4;
                 static int last = -1;
