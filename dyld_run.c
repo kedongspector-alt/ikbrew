@@ -749,6 +749,17 @@ static bool iokit_answers(ik_frame *f, uint32_t id) {
     return true;
 }
 
+// iOS has answered io_service_open_extended: did it say no?
+static void iokit_opened(const ik_frame *f, uint64_t ports, uint64_t into) {
+    struct { mach_msg_header_t head; uint32_t words[3]; } answer; // count, port; or NDR record, error
+    if (!copy_in(&answer, into, sizeof answer) || answer.head.msgh_id != 2962) return;
+    bool complex = answer.head.msgh_bits & MACH_MSGH_BITS_COMPLEX;
+    if (complex ? answer.words[1] : !answer.words[2]) return;
+    ik_iokit_request message = { .into = into, .room = (uint32_t)f->x[6], .to = (uint32_t)ports,
+                                 .reply = (uint32_t)(ports >> 32), .id = 2862 };
+    ik_iokit_refused(&message);
+}
+
 // host_get_exception_ports: who handles crashes of the whole system. The reply
 // has room for 32 handlers; we say there is one entry and nobody in it.
 static bool host_exception_ports(uint64_t message, const mach_msg_header_t *header) {
@@ -2724,6 +2735,7 @@ static void handle_syscall(ik_frame *f) {
             if (renamed && copy_in(&now, renamed, 1) && now == '?') copy_out(renamed, &last, 1); // unless the answer is there
             if (note >= 0 && f->x[0] >= 0x10000001 && f->x[0] < 0x10004000) forget_send(note); // not sent
             if (receives_at && !f->x[0]) correct_received(receives_at);
+            if (request_id == 2862 && !f->x[0] && !(f->x[1] & 0x100000000ull)) iokit_opened(f, own_port, message);
             if (request_id == XPC_CHECK_IN && P->managed && !P->first_process && !f->x[0]) {
                 mach_msg_header_t answer; // with a port in it, unless it was refused
                 if (copy_in(&answer, message, sizeof answer) && (answer.msgh_bits & MACH_MSGH_BITS_COMPLEX)) g_checked_in = true;

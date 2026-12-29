@@ -202,6 +202,27 @@ int main() {
   CHECK(ik_iokit_trap(client, &result) && result == 0xe00002c7);
   CHECK(!ik_iokit_trap(mach_task_self(), &result));
 
+  // A service that iOS keeps from apps: the real one's class decides.
+  void* kit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+  const auto matching = reinterpret_cast<const void* (*)(const char*)>(dlsym(kit, "IOServiceMatching"));
+  const auto find = reinterpret_cast<uint32_t (*)(mach_port_t, const void*)>(dlsym(kit, "IOServiceGetMatchingService"));
+  for (const char* cls : {"IOPMrootDomain", "IOResources"}) {
+    const uint32_t service = find(0, matching(cls));
+    CHECK(service != 0);
+    std::vector<uint8_t> into(256);
+    ik_iokit_request m = {0, reinterpret_cast<uint64_t>(into.data()), 0, 256, service, 0x1234, 2862};
+    const bool played = ik_iokit_refused(&m);
+    CHECK(played == !strcmp(cls, "IOPMrootDomain"));
+    if (!played) continue;
+    uint32_t words[7];
+    memcpy(words, &into[sizeof(mach_msg_header_t)], sizeof words);
+    CHECK(words[0] == 1 && words[1] != 0 && words[6] == 0);
+    a = call(words[1], 17, {}, "", 1, 0);
+    CHECK(a.ret == 0 && a.u64(8) == 1);
+    CHECK(call(words[1], 3, {1}, "", 0, 0).ret == 0);
+    CHECK(ask(words[1], 2816).ret == 0 && ask(words[1], 2826, Data().cstr("IOService")).ret != 0);
+  }
+
   // Objects nobody holds any more are cleared away; the ones in use are not.
   g_loud = false;
   for (int i = 0; i < 2000; ++i) {

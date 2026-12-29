@@ -11,6 +11,7 @@
 // - An object is a real Mach port of the app's, given to the guest as a send right.
 // - The display shows an IOSurface by its id, without a compositor or timing of its own.
 // - The place of the swap id in the swap's state is looked for, as it moves between versions.
+// - A service that iOS refuses to open (the power manager) is played as a connection only.
 // - The XML reader no longer writes before its buffer at the tag "</>".
 // - Left out: the device tree, input, storage, power, keys, audio, network and the Mac's parts.
 #include "iokit.h"
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -503,13 +505,14 @@ struct Node {
   uint32_t port = 0;               // once somebody asked for it
 };
 
-enum class Kind { kNode, kIterator, kConnection };
+enum class Kind { kNode, kIterator, kConnection, kStandIn };  // kStandIn: connected to a service of iOS's
 
 struct Object {
   Kind kind;
   size_t node = 0;            // what it is, or is connected to
   std::vector<size_t> items;  // an iterator's nodes
   size_t next = 0;
+  std::string cls;            // of the service a stand-in is for
 };
 
 std::mutex g_lock;  // everything below
@@ -897,7 +900,12 @@ bool search(const Request& rq, Reply& out) {
     default: return false;
   }
   Value m;
-  if (!parse_matching(binary ? rd.inband() : rd.cstr(), &m) || !is_ours(m)) return false;
+  if (!parse_matching(binary ? rd.inband() : rd.cstr(), &m)) return false;
+  if (!is_ours(m)) {  // iOS answers; each question is worth one line
+    static std::set<std::string> asked;
+    if (asked.size() < 200 && asked.insert(describe(m)).second) ik_log("  IOKit: iOS is asked for %s\n", describe(m).c_str());
+    return false;
+  }
   std::vector<size_t> found;
   if (type != "IOServiceTerminate") found = match_all(m);
   ik_log("  IOKit: %s%s: %zu of ours\n", notification ? "news of " : "", describe(m).c_str(), found.size());
@@ -907,7 +915,18 @@ bool search(const Request& rq, Reply& out) {
   return true;
 }
 
-void method(const Object& connection, const Request& rq, Reply& out) {
+// A call of the power manager's client. Brew's guests have no say in the phone's sleep.
+int32_t power_call(uint32_t selector, const std::vector<uint64_t>&, const std::string&, std::vector<uint64_t>& numbers,
+                   std::vector<uint8_t>&) {
+  // kPMRequestIdleSleepRevert: 1 says it is awake. After 0 powerd waits for the next wake.
+  if (selector == 17 && !numbers.empty()) numbers[0] = 1;
+  return 0;
+}
+
+using Client = int32_t (*)(uint32_t, const std::vector<uint64_t>&, const std::string&, std::vector<uint64_t>&,
+                           std::vector<uint8_t>&);
+
+void method(const std::string& name, Client client, const Request& rq, Reply& out) {
   Reader rd(rq);
   if (rq.id == 2866) {  // asynchronous: nothing here completes later, so the references go unused
     const uint32_t references = rd.u32();
@@ -927,10 +946,10 @@ void method(const Object& connection, const Request& rq, Reply& out) {
   }
   std::vector<uint64_t> numbers(numbers_wanted);
   std::vector<uint8_t> bytes(bytes_wanted);
-  if (selector < 4 || selector > 6 || g_frames < 3)
-    ik_log("  %s call %u (in %zu numbers, %zu bytes, out %u, %u)\n", g_nodes[connection.node].name.c_str(), selector,
+  if (client != display_call || selector < 4 || selector > 6 || g_frames < 3)
+    ik_log("  %s call %u (in %zu numbers, %zu bytes, out %u, %u)\n", name.c_str(), selector,
            scalars.size(), in.size(), numbers_wanted, bytes_wanted);
-  out.ret = display_call(selector, scalars, in, numbers, bytes);
+  out.ret = client(selector, scalars, in, numbers, bytes);
   if (out.ret) return;
   out.inband(bytes.data(), bytes.size());
   out.u32(numbers_wanted);
@@ -965,7 +984,20 @@ void give_property(const Value& v, bool as_xml, Reader& rd, bool into_buffer, Re
   out.u32(static_cast<uint32_t>(size));
 }
 
+void stand_in(const Object& object, const Request& rq, Reply& out) {
+  switch (rq.id) {
+    case 2800: out.cstr("IOUserClient"); return;            // io_object_get_class
+    case 2816: case 2818: case 2867: case 2864: return;     // close, set_notification_port(_64), unmap_memory
+    case 2821: out.u32(0); return;                          // io_connect_set_properties
+    case 2865: case 2866: return method(object.cls, power_call, rq, out);
+    default:
+      ik_log("  IOKit: request %u of a stand-in for %s is not known\n", rq.id, object.cls.c_str());
+      out.ret = kIOReturnUnsupported;
+  }
+}
+
 void serve(uint32_t port, Object& object, const Request& rq, Reply& out) {
+  if (object.kind == Kind::kStandIn) return stand_in(object, rq, out);
   Reader rd(rq);
   const Node& n = g_nodes[object.node];
   const bool node = object.kind == Kind::kNode, connection = object.kind == Kind::kConnection;
@@ -1008,7 +1040,7 @@ void serve(uint32_t port, Object& object, const Request& rq, Reply& out) {
       return;
     case 2865: case 2866:  // io_connect_method, _async_method
       if (!connection) return refuse(kIOReturnBadArgument);
-      return method(object, rq, out);
+      return method(n.name, display_call, rq, out);
     default:
       break;
   }
@@ -1092,6 +1124,13 @@ void serve(uint32_t port, Object& object, const Request& rq, Reply& out) {
   }
 }
 
+// Found when Brew starts: later there may be a guest on the thread.
+using ClassOf = kern_return_t (*)(mach_port_t, char*);
+const ClassOf g_class_of = [] {
+  void* kit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+  return reinterpret_cast<ClassOf>(kit ? dlsym(kit, "IOObjectGetClass") : nullptr);
+}();
+
 uint32_t find_main_port() {
   void* kit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
   void* get = kit ? dlsym(kit, "IOMainPort") : nullptr;
@@ -1160,6 +1199,22 @@ bool ik_iokit_message(const ik_iokit_request* message, uint64_t* result) {
   if (reply.size() > message->room) *result = MACH_RCV_TOO_LARGE;
   else if (!ik_copy_out(message->into, reply.data(), reply.size())) *result = MACH_RCV_INVALID_DATA;
   return true;
+}
+
+bool ik_iokit_refused(const ik_iokit_request* message) {
+  char cls[128] = "?";  // io_name_t
+  if (g_class_of && message->to) g_class_of(message->to, cls);
+  const bool ours = strcmp(cls, "IOPMrootDomain") == 0;
+  ik_log("  IOKit: iOS does not open %s for an app%s\n", cls, ours ? ", Brew stands in" : "");
+  if (!ours) return false;
+  std::lock_guard<std::mutex> hold(g_lock);
+  Object o{Kind::kStandIn};
+  o.cls = cls;
+  Reply out;
+  out.ports.push_back(add_object(std::move(o)));
+  out.u32(0);  // result
+  const std::vector<uint8_t> reply = out.message(message->id, message->reply);
+  return out.ports[0] && reply.size() <= message->room && ik_copy_out(message->into, reply.data(), reply.size());
 }
 
 bool ik_iokit_trap(uint32_t connection, uint64_t* result) {

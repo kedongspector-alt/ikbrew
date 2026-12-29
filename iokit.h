@@ -32,6 +32,10 @@ typedef struct { // a message a guest sends, and where it waits for the answer
 // message call then returns. False: it is for iOS.
 bool ik_iokit_message(const ik_iokit_request *message, uint64_t *result);
 
+// iOS did not open the service `to` for an app. For the few that iOS's own programs cannot
+// do without, the answer at `into` becomes a connection of ours that agrees to everything.
+bool ik_iokit_refused(const ik_iokit_request *message);
+
 // The same for iokit_user_client_trap, a call without a message.
 bool ik_iokit_trap(uint32_t connection, uint64_t *result);
 
