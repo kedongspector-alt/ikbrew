@@ -2232,6 +2232,18 @@ static uint64_t lend_compiler(uint64_t message, size_t size, uint64_t *guest) {
     return at;
 }
 
+// Whether this asks for the service that shows log lines as they are written. While somebody
+// follows the phone's log, iOS has every program send it each line and wait if it is slow. So
+// iOS's own is lent: a stand-in's port fills up after a few lines, and then nobody gets on.
+static bool wants_log_viewer(uint64_t message, size_t size) {
+    uint8_t bytes[512];
+    char name[64];
+    if (size < 40 || size > sizeof bytes || !copy_in(bytes, message, size) || !service_name(bytes, size, name, sizeof name) ||
+        strcmp(name, "com.apple.diagnosticd") != 0) return false;
+    ik_log("  process %d is lent iOS's log viewer\n", P->number);
+    return true;
+}
+
 // Guest services never reach the real launchd: we give each its own port. A
 // look-up of a name no guest offers is left to the real one, which applies the
 // app's own sandbox to it.
@@ -2849,6 +2861,7 @@ static void handle_syscall(ik_frame *f) {
             uint64_t receives_at = 0, renamed = 0;
             char last = 0; // the letter that was changed
             uint64_t lent = 0, guest_pid = 0, own_port = f->x[3];
+            bool aside = false; // sent to iOS's launchd as it is
             bool counts = true; // this check-in, for those who wait for one
             if (num == -47 && P->managed) {
                 bool kernel = f->x[1] & 0x200000000ull; // to iOS's kernel, not to a program
@@ -2860,6 +2873,9 @@ static void handle_syscall(ik_frame *f) {
                     (lent = lend_compiler(vector.from, vector.size, &guest_pid))) {
                     f->x[3] = (own_port & ~0xFFFFFFFFull) | bootstrap_port;
                     kernel = true; // to nobody we keep notes about
+                } else if ((f->x[1] & 1) && !P->first_process && request_id == XPC_FIND && wants_log_viewer(vector.from, vector.size)) {
+                    f->x[3] = (own_port & ~0xFFFFFFFFull) | bootstrap_port;
+                    kernel = aside = true;
                 } else if ((f->x[1] & 1) && !P->first_process && (request_id == XPC_FIND || request_id == XPC_LOOK_UP) &&
                     (renamed = unserved_name(vector.from, vector.size)) && copy_in(&last, renamed, 1)) copy_out(renamed, "?", 1);
                 if ((f->x[1] & 1) && !kernel && !P->first_process) log_request(vector.from, vector.size, (uint32_t)f->x[3], request_id);
@@ -2889,6 +2905,7 @@ static void handle_syscall(ik_frame *f) {
             const int note = !noted.wanted ? -1 : note_send((uint32_t)f->x[2], (uint32_t)f->x[3], (uint32_t)(f->x[3] >> 32),
                                                             (uint32_t)(f->x[4] >> 32), noted.size, noted.from);
             f->x[0] = ik_raw_trap(f->x, num);
+            if (aside) f->x[3] = own_port;
             if (lent) {
                 uint64_t there = 0, brew = (uint64_t)getpid(), at;
                 f->x[3] = own_port;
@@ -4162,8 +4179,8 @@ int ik_on_shared_file(int what, const char *path, const char *other, uint32_t ho
     return result;
 }
 
-// What launchd wants a program's environment to be, when it starts one itself. The last two
-// have what the program tells the system's log copied to its error output, and so into ours.
+// What launchd wants a program's environment to be, when it starts one itself. The last one
+// has what CoreFoundation tells the system's log copied to its error output, and so into ours.
 static char g_spawn_env[12][160];
 static void note_environment(uint64_t envp) {
     memset(g_spawn_env, 0, sizeof g_spawn_env);
@@ -4175,8 +4192,7 @@ static void note_environment(uint64_t envp) {
         ik_log("    environment: %s\n", text);
         if (n < 10 && strncmp(text, "XPC_SERVICE_NAME=", 17) != 0) strlcpy(g_spawn_env[n++], text, sizeof g_spawn_env[0]);
     }
-    strlcpy(g_spawn_env[n++], "CFLOG_FORCE_STDERR=YES", sizeof g_spawn_env[0]);
-    strlcpy(g_spawn_env[n], "OS_ACTIVITY_DT_MODE=enable", sizeof g_spawn_env[0]);
+    strlcpy(g_spawn_env[n], "CFLOG_FORCE_STDERR=YES", sizeof g_spawn_env[0]);
 }
 
 static bool start_service(const char *label, int pid, mach_port_t bootstrap) {

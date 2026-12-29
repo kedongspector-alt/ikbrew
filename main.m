@@ -7,6 +7,7 @@
 #include "iokit.h"
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 extern const uint8_t guest_blob[], guest_blob_end[];
@@ -149,6 +150,68 @@ static int readInput(int32_t point[2]) {
 }
 @end
 
+// ---- For a computer on the cable. want.txt in Brew's folder names parts of iOS's own files,
+// each on a line: the path, where to begin, how much, with tabs between. They are put into
+// out/ in numbered pieces, never more than a few at once: the computer takes them away as
+// they come, so a full phone is no trouble. The last one is called "done".
+#define PIECE (32u << 20)
+static BOOL serving; // main thread only
+static void serveComputer(NSString *docs, void (^tell)(NSString *text)) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *list = [docs stringByAppendingPathComponent:@"want.txt"], *out = [docs stringByAppendingPathComponent:@"out"];
+    if (serving || ![files fileExistsAtPath:list]) return;
+    serving = YES;
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *text = [NSString stringWithContentsOfFile:list encoding:NSUTF8StringEncoding error:NULL] ?: @"";
+        [files removeItemAtPath:list error:NULL];
+        [files removeItemAtPath:out error:NULL];
+        [files createDirectoryAtPath:out withIntermediateDirectories:YES attributes:nil error:NULL];
+        NSString *half = [docs stringByAppendingPathComponent:@"out.half"]; // one that is still being written
+        uint8_t *bytes = malloc(1u << 20);
+        unsigned piece = 0;
+        unsigned long long given = 0;
+        BOOL alone = bytes == NULL;
+        for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+            NSArray<NSString *> *parts = [line componentsSeparatedByString:@"\t"];
+            if (alone || parts.count != 3 || ![parts[0] hasPrefix:@"/System/"] || [parts[0] containsString:@".."]) continue;
+            int from = open(parts[0].fileSystemRepresentation, O_RDONLY);
+            unsigned long long at = strtoull(parts[1].UTF8String, NULL, 10), left = strtoull(parts[2].UTF8String, NULL, 10);
+            while (from >= 0 && left && !alone) {
+                int waits = 0; // the computer is given two minutes for each
+                while ([files contentsOfDirectoryAtPath:out error:NULL].count >= 3 && ++waits < 6000) usleep(20000);
+                if ((alone = waits >= 6000)) break;
+                int to = open(half.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                size_t want = left < PIECE ? (size_t)left : PIECE, have = 0;
+                while (to >= 0 && have < want) {
+                    ssize_t n = pread(from, bytes, want - have < (1u << 20) ? want - have : (1u << 20), (off_t)(at + have));
+                    if (n <= 0 || write(to, bytes, (size_t)n) != n) break;
+                    have += (size_t)n;
+                }
+                if (to >= 0) close(to);
+                if (!have) break;
+                [files moveItemAtPath:half toPath:[out stringByAppendingPathComponent:[NSString stringWithFormat:@"%05u", piece++]] error:NULL];
+                at += have;
+                left -= have;
+                given += have;
+                if (have < want) break; // the file ends here
+                NSString *so_far = [NSString stringWithFormat:@"The computer reads iOS's library: %llu MB. Please leave Brew open.", given >> 20];
+                dispatch_async(dispatch_get_main_queue(), ^{ tell(so_far); });
+            }
+            if (from >= 0) close(from);
+        }
+        free(bytes);
+        [files removeItemAtPath:half error:NULL];
+        [[NSString stringWithFormat:@"%llu", given] writeToFile:[out stringByAppendingPathComponent:@"done"] atomically:NO
+                                                       encoding:NSUTF8StringEncoding error:NULL];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            serving = NO;
+            UIApplication.sharedApplication.idleTimerDisabled = NO;
+            tell([NSString stringWithFormat:@"The computer has read %llu MB of iOS's library.", given >> 20]);
+        });
+    });
+}
+
 static BOOL running; // one guest run at a time; main thread only
 
 @interface ViewController : UIViewController
@@ -256,6 +319,12 @@ static BOOL running; // one guest run at a time; main thread only
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
     ]];
+
+    // A computer can ask for something at any time while Brew is open and nothing runs.
+    [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) {
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (!running) serveComputer(docs, ^(NSString *text) { self.output.text = text; });
+    }];
 }
 
 // launchd and the test program here, Apple's notifyd in a second process.

@@ -167,6 +167,19 @@ bool ik_in_guest_image(uint64_t address) {
     return false;
 }
 
+static void log_note(const char *library, const char *text) { ik_log("  %s says: %s\n", library, text); }
+
+// The instructions around `pc`, to be read elsewhere: what a check that failed looked at.
+static void log_code(uint64_t pc) {
+    uint32_t words[8];
+    for (uint64_t at = (pc & ~31ull) - 800; at < pc + 64; at += sizeof words) {
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)at, sizeof words, (vm_address_t)words, &got) != KERN_SUCCESS) continue;
+        ik_log("  code 0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x\n", (unsigned long long)at, words[0], words[1], words[2],
+               words[3], words[4], words[5], words[6], words[7]);
+    }
+}
+
 // A faulting guest is reported and abandoned instead of taking the app down.
 static void on_fault(int sig, siginfo_t *info, void *context) {
     if (ik_may_fault) siglongjmp(ik_way_out, 1);
@@ -180,6 +193,17 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     log_address("pc is", pc);
     log_address("lr is", lr);
     log_backtrace(uc->uc_mcontext->__ss.__fp);
+    for (int i = 0; i < 28; i += 4)
+        ik_log("  x%d: 0x%llx 0x%llx 0x%llx 0x%llx\n", i, (unsigned long long)uc->uc_mcontext->__ss.__x[i],
+               (unsigned long long)uc->uc_mcontext->__ss.__x[i + 1], (unsigned long long)uc->uc_mcontext->__ss.__x[i + 2],
+               (unsigned long long)uc->uc_mcontext->__ss.__x[i + 3]);
+    if (ik_in_guest_image(pc)) {
+        log_code(pc);
+        for (int i = 0; i < g_image_count; i++) {
+            const uint64_t base = (uint64_t)g_images[i].base;
+            if (strcmp(g_images[i].name, "cache") == 0 && pc >= base && pc - base < g_images[i].size) ik_crash_notes(base, log_note);
+        }
+    }
     if (g_in_guest) siglongjmp(g_fault, 1);
     signal(sig, SIG_DFL);
 }
