@@ -2291,6 +2291,8 @@ static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
     ik_hush(hushed);
 }
 
+#define SERVICE_LIST "/System/Library/xpc/launchd.plist" // all of launchd's services, in one file
+
 // The names that programs find services by, from iOS's own descriptions, and whether
 // the program behind each is in Brew's folder. Filled in before launchd starts.
 static void copy_text(CFTypeRef value, char *to, size_t room);
@@ -4378,7 +4380,6 @@ static void *child_main(void *context) {
 // /programs/<name> is the file <name>.macho beside the parent program.
 // The one boot task whose work we do. launchd shares a block of memory with it,
 // sized for iOS's list of services, and expects the list to be read into it.
-#define SERVICE_LIST "/System/Library/xpc/launchd.plist"
 
 // The ports a program is started with. struct _posix_spawn_args_desc holds the
 // size and address of the attributes, the file actions, then the port actions;

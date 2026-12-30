@@ -156,7 +156,7 @@
             }
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 kern_return_t sent = brew_send(theirs, mine, 1000);
-                brew_note_received note;
+                brew_note_received note = { 0 };
                 int from = 0;
                 kern_return_t got = sent ? sent : brew_receive(mine, &note, &from);
                 dispatch_async(dispatch_get_main_queue(), ^{
