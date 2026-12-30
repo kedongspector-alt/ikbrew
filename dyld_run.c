@@ -799,6 +799,38 @@ static bool guest_owns(vm_address_t at, vm_size_t size) {
     return false;
 }
 
+static void forget_owned(vm_address_t at, vm_size_t size) {
+    const vm_address_t end = at + size;
+    for (int i = 0; i < g_owned_count;) {
+        const vm_address_t from = g_owned[i].at, to = from + g_owned[i].size;
+        if (to <= at || from >= end) { i++; continue; }
+        if (from < at && to > end) { // a hole in the middle
+            g_owned[i].size = at - from;
+            note_owned(end, to - end);
+            return;
+        }
+        if (from < at) g_owned[i++].size = at - from;
+        else if (to > end) { g_owned[i].at = end; g_owned[i++].size = to - end; }
+        else g_owned[i] = g_owned[--g_owned_count];
+    }
+}
+
+// What a program gives back is really given back: its addresses are few, and SpringBoard
+// alone turns over gigabytes. Its library copy, its own code and its first stack stay.
+// Called with g_syscall_lock held.
+static bool guest_releases(uint64_t address, uint64_t length) {
+    const uint64_t page = (uint64_t)getpagesize(), at = address & ~(page - 1), end = (address + length + page - 1) & ~(page - 1);
+    if (!length || !at || end <= at) return true;
+    if (ik_in_guest_image(at) || ik_in_guest_image(end - 1)) return true;
+    for (int i = 0; i < g_process_count; i++) {
+        const uint64_t stack = (uint64_t)g_processes[i]->stack;
+        if (stack && at < stack + STACK_BYTES && stack < end) return true;
+    }
+    if (vm_deallocate(mach_task_self(), (vm_address_t)at, (vm_size_t)(end - at)) != KERN_SUCCESS) return false;
+    forget_owned((vm_address_t)at, (vm_size_t)(end - at));
+    return true;
+}
+
 // The kernel lets a task register its restartable ranges once, and the app's
 // own Objective-C runtime already has. Answer the guest's request ourselves
 // (task_restartable.defs, subsystem 8000) with a plain MIG success reply.
@@ -1064,6 +1096,8 @@ static void log_work(void) {
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&memory, &words) == KERN_SUCCESS)
         ik_log("memory: uses %llu MB (at most %lld so far), may use %llu MB more\n", (unsigned long long)memory.phys_footprint >> 20,
                (long long)memory.ledger_phys_footprint_peak >> 20, (unsigned long long)memory.limit_bytes_remaining >> 20);
+    if (memory.virtual_size) ik_log("addresses: %llu MB in use, %llu MB of them for the library\n", (unsigned long long)memory.virtual_size >> 20,
+                                    (unsigned long long)(cache_reserved() >> 20));
     int busy[64] = { 0 }; // tenths of a percent of one core
     for (int i = 0; i < 512; i++) {
         const whereabouts *w = &g_whereabouts[i];
@@ -1172,6 +1206,9 @@ static int run_guest(const void *entry, void *sp, const uint64_t regs[6]) {
     return code;
 }
 
+// What an ended thread asked to have released, its stack mostly.
+static _Thread_local uint64_t t_left_stack, t_left_size;
+
 static void *thread_main(void *context) {
     new_thread t = *(new_thread *)context;
     free(context);
@@ -1182,6 +1219,11 @@ static void *thread_main(void *context) {
     ik_log("thread %x started\n", port);
     run_guest((const void *)g_thread_start, (void *)(t.stack & ~15ull), regs);
     ik_log("thread %x finished\n", port);
+    if (t_left_stack && t_left_size) {
+        pthread_mutex_lock(&g_syscall_lock);
+        guest_releases(t_left_stack, t_left_size);
+        pthread_mutex_unlock(&g_syscall_lock);
+    }
     return NULL;
 }
 
@@ -1819,7 +1861,9 @@ static bool thread_syscall(ik_frame *f, int64_t num) {
         return true;
     }
     case 361: // bsdthread_terminate(free_address, size, port, join_semaphore)
-        // The stack is left allocated: we are still standing near it.
+        // We still stand on the stack that is to go: thread_main sees to it.
+        t_left_stack = a;
+        t_left_size = b;
         if (f->x[3]) semaphore_signal((semaphore_t)f->x[3]);
         // dispatch_main() ends the main thread and lives on in worker threads.
         if (pthread_equal(pthread_self(), P->main_thread)) P->main_left = true;
@@ -3188,7 +3232,7 @@ static void handle_syscall(ik_frame *f) {
             f->x[0] = (uint64_t)kr;
             return;
         }
-        case -12: f->x[0] = KERN_SUCCESS; return;
+        case -12: f->x[0] = guest_releases(b, c) ? KERN_SUCCESS : KERN_INVALID_ADDRESS; return;
         case -48: case -49: case -51: case -52: case -53: // swap files: the host has its own
             if (!P->first_process) { f->x[0] = KERN_FAILURE; return; }
             ik_log("  acknowledged\n");
@@ -3520,7 +3564,7 @@ static void handle_syscall(ik_frame *f) {
         return;
     }
     case 95: done(f, 0); return; // fsync: the guest only writes to sinks
-    case 73: done(f, 0); return; // munmap: left in place
+    case 73: if (guest_releases(a, b)) done(f, 0); else fail(f, EINVAL); return; // munmap
     case 74: guest_protect(a, b, (int)c); done(f, 0); return;
     case 197: { // mmap(addr, len, prot, flags, fd, offset): data only, as a copy
         uint64_t fd = f->x[4], offset = f->x[5];
@@ -4414,6 +4458,32 @@ static void ready_for_home_screen(void) {
     ik_log("settings of a phone that has been set up: %s\n", ok ? "ok" : "NOT all written");
 }
 
+// lsd keeps the list of apps in a file of its. When it was stopped in the middle of a change
+// (every run ends that way), it leaves a note, and at its next start fills an empty list on
+// the side without making anybody wait: SpringBoard then misses itself in it, which ends it.
+// With Apple's own "recreate" file lsd starts over, and who asks waits until the list is done.
+static void renew_app_list(void) {
+    static const char daemons[] = "/private/var/mobile/Containers/Data/InternalDaemon";
+    static const char *const notes[] = { "com.apple.LaunchServices.dirty", "com.apple.LaunchServices.syncInterrupted", "com.apple.LaunchServices.error" };
+    DIR *folder = opendir(host_path(daemons));
+    struct dirent *entry;
+    while (folder && (entry = readdir(folder))) {
+        if (entry->d_name[0] == '.') continue;
+        int left = 0;
+        char path[600];
+        for (size_t i = 0; i < sizeof notes / sizeof notes[0]; i++) {
+            snprintf(path, sizeof path, "%s/%s/Library/Caches/%s", daemons, entry->d_name, notes[i]);
+            left += unlink(host_path(path)) == 0;
+        }
+        if (!left) continue;
+        snprintf(path, sizeof path, "%s/%s/Library/Caches/com.apple.launchservices.recreate", daemons, entry->d_name);
+        const int fd = open(host_path(path), O_WRONLY | O_CREAT, 0644);
+        ik_log("the list of apps was left unfinished, lsd makes a new one: %s\n", fd < 0 ? strerror(errno) : "ok");
+        if (fd >= 0) close(fd);
+    }
+    if (folder) closedir(folder);
+}
+
 static bool is_text(CFTypeRef value, CFStringRef text) {
     return value && CFGetTypeID(value) == CFStringGetTypeID() && CFEqual(value, text);
 }
@@ -4988,6 +5058,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
             sizeof S->wanted);
     if (S->wanted[0] || g_with_shell) hide_boot_logo();
     if (g_with_shell) ready_for_home_screen();
+    renew_app_list();
     pthread_t host;
     pthread_attr_t attr;
     pthread_attr_init(&attr);

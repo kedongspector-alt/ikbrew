@@ -273,12 +273,20 @@ static void install_fault_handler(void) {
     g_handles_faults = true;
 }
 
-bool ik_large_addresses(void) {
+// Asked once: later on, something may be in that place.
+static bool g_large_addresses;
+static void try_large_addresses(void) {
     size_t page = (size_t)getpagesize();
     vm_address_t at = 0xF00000000ull;
-    if (vm_allocate(mach_task_self(), &at, page, VM_FLAGS_FIXED) != KERN_SUCCESS) return false;
+    if (vm_allocate(mach_task_self(), &at, page, VM_FLAGS_FIXED) != KERN_SUCCESS) return;
     vm_deallocate(mach_task_self(), at, page);
-    return true;
+    g_large_addresses = true;
+}
+
+bool ik_large_addresses(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, try_large_addresses);
+    return g_large_addresses;
 }
 
 int ik_rooms(void) {

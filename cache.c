@@ -73,6 +73,7 @@ typedef struct {
     uint8_t *wanted; // protection the guest asked for, plus 1; 0 = none
     uint64_t filled, code_filled;
     uint64_t base;   // where it goes, chosen when the copy is made
+    bool reserved;   // the whole span is ours, so nothing else can land in it
     uint16_t *taken; // bytes used of each gap
     jump *jumps;
     int jump_count, jump_room, traps;
@@ -90,6 +91,12 @@ const char *cache_path(void) { return g_main_file; }
 
 uint8_t *cache_base(int copy) { return (uint8_t *)COPY_BASE(copy); }
 size_t cache_span(void) { return (size_t)g_span; }
+
+uint64_t cache_reserved(void) {
+    uint64_t all = 0;
+    for (int i = 0; i < CACHE_COPIES; i++) all += g_copies[i].reserved ? g_span : 0;
+    return all;
+}
 
 // The copy an address falls in, or -1.
 static int copy_of(uint64_t address) {
@@ -239,6 +246,8 @@ static const jump *new_jump(copy_t *c, uint64_t site, uint32_t reg) {
     return NULL;
 }
 
+static void reserve_places(void);
+
 bool cache_open(void) {
     // Opening twice would run out of file slots and miss the main file.
     if (g_region_count) {
@@ -273,17 +282,17 @@ bool cache_open(void) {
     ik_log("cache: %d files, %d mappings, %llu MB per copy\n", g_fd_count, g_region_count,
            (unsigned long long)(g_span >> 20));
     find_gaps();
+    reserve_places();
     return true;
 }
 
-// The first span of addresses with nothing in it. It cannot be reserved (the
-// phone's limit on mapped memory is little more than one span), and the app's
-// own memory lands somewhere else on every launch, so look each time.
+// The first span of addresses with nothing in it. The app's own memory lands
+// somewhere else on every launch, so look each time.
 static uint64_t free_span_in(uint64_t base, uint64_t to) {
     while (base + g_span <= to) {
         uint64_t end = 0;
-        for (int i = 0; i < CACHE_COPIES; i++) // other copies are mostly unmapped
-            if (g_copies[i].state && base < COPY_BASE(i) + g_span && COPY_BASE(i) < base + g_span)
+        for (int i = 0; i < CACHE_COPIES; i++) // other copies may be mostly unmapped
+            if ((g_copies[i].state || g_copies[i].reserved) && base < COPY_BASE(i) + g_span && COPY_BASE(i) < base + g_span)
                 end = COPY_BASE(i) + g_span;
         if (!end) {
             vm_address_t at = (vm_address_t)base;
@@ -320,9 +329,38 @@ static uint64_t free_span(void) {
     return base;
 }
 
+// Most pages of a copy are never touched. Left empty, they are where the system puts new
+// memory once the addresses below are used up, and a page of the library that is filled
+// later then lands on top of somebody's stack or data. So the span is taken as a whole:
+// it cannot be read or written and costs no memory.
+static bool reserve(copy_t *c, bool again) {
+    vm_address_t at = (vm_address_t)c->base;
+    const kern_return_t kr = vm_map(mach_task_self(), &at, (vm_size_t)g_span, 0, again ? VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE : VM_FLAGS_FIXED,
+                                    MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+    c->reserved = kr == KERN_SUCCESS;
+    if (!c->reserved) ik_log("cache: the place at 0x%llx cannot be reserved: %d\n", (unsigned long long)c->base, kr);
+    return c->reserved;
+}
+
+// All places at once, before the programs' memory has spread. With small addresses there
+// is room for one only, which is taken when it is needed.
+static void reserve_places(void) {
+    int count = 0;
+    if (!ik_large_addresses()) return;
+    for (; count < CACHE_COPIES; count++) {
+        copy_t *c = &g_copies[count];
+        if (!c->reserved && (!(c->base = free_span()) || !reserve(c, false))) break;
+    }
+    ik_log("cache: %d places reserved, from 0x%llx to 0x%llx\n", count, (unsigned long long)g_copies[0].base,
+           (unsigned long long)(count ? g_copies[count - 1].base + g_span : 0));
+}
+
 static bool copy_start(int i) {
     copy_t *c = &g_copies[i];
-    if (!(c->base = free_span())) return false;
+    if (!c->reserved) {
+        if (!(c->base = free_span())) return false;
+        reserve(c, false); // without it the copy works too, as long as nothing lands in it
+    }
     c->filled = c->code_filled = 0;
     c->jump_count = c->jump_room = c->traps = 0;
     c->jumps = NULL;
@@ -343,7 +381,7 @@ int cache_new(void) {
 void cache_drop(int i) {
     copy_t *c = &g_copies[i];
     pthread_mutex_lock(&g_lock);
-    if (c->state)
+    if (c->state && !(c->reserved && reserve(c, true))) // reserved anew, all its pages are gone
         for (uint64_t page = 0; page < g_span / g_page; page++)
             if (c->state[page]) munmap((void *)(COPY_BASE(i) + page * g_page), g_page);
     free(c->state);
@@ -357,7 +395,11 @@ void cache_drop(int i) {
 }
 
 void cache_close(void) {
-    for (int i = 0; i < CACHE_COPIES; i++) cache_drop(i);
+    for (int i = 0; i < CACHE_COPIES; i++) {
+        cache_drop(i);
+        if (g_copies[i].reserved) munmap((void *)COPY_BASE(i), (size_t)g_span);
+        g_copies[i].reserved = false;
+    }
     for (int i = 0; i < g_region_count; i++) free(g_regions[i].slide);
     for (int i = 0; i < g_fd_count; i++) close(g_fds[i]);
     g_region_count = g_fd_count = 0;
@@ -442,15 +484,18 @@ static bool draft_begin(draft *d, bool code) {
 }
 
 // Always to be called after draft_begin, unless there was no memory at all.
-static bool draft_end(draft *d, uint8_t *target, bool code, bool ok) {
+// `ours`: there is a page of the copy in that place, or the place is reserved for one.
+static bool draft_end(draft *d, uint8_t *target, bool code, bool ok, bool ours) {
     if (d->staging == MAP_FAILED) return false;
     vm_prot_t cur = 0, max = 0;
     if (d->alias) vm_deallocate(mach_task_self(), d->alias, g_page);
     if (ok) {
         if (code) sys_icache_invalidate(d->staging, g_page);
         vm_address_t at = (vm_address_t)target;
-        ok = vm_remap(mach_task_self(), &at, g_page, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
-                      (vm_address_t)d->staging, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS;
+        const kern_return_t kr = vm_remap(mach_task_self(), &at, g_page, 0, ours ? VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE : VM_FLAGS_FIXED,
+                                          mach_task_self(), (vm_address_t)d->staging, FALSE, &cur, &max, VM_INHERIT_NONE);
+        ok = kr == KERN_SUCCESS;
+        if (!ok) ik_log("cache: page %p cannot be put in place: %d%s\n", (void *)target, kr, ours ? "" : " (is something else there?)");
     }
     munmap(d->staging, g_page);
     if (ok && code) sys_icache_invalidate(target, g_page);
@@ -473,7 +518,7 @@ static void add_jumps(int copy, int first, uint64_t offset, uint32_t *insn) {
             memcpy(d.writable, target, g_page);
             write_jumps(c, d.writable, page);
         }
-        if (draft_end(&d, target, true, ok)) continue;
+        if (draft_end(&d, target, true, ok, true)) continue;
         for (int k = first; k < c->jump_count; k++) {
             if ((c->jumps[k].stub & ~(uint64_t)(g_page - 1)) != page) continue;
             insn[(c->jumps[k].site - offset) / 4] = BRK(CACHE_BRK_TSD | c->jumps[k].reg);
@@ -550,7 +595,7 @@ static bool fill_locked(uint64_t address) {
         add_jumps(i, first, offset, (uint32_t *)d.writable);
     }
     if (ok && r->slide) rebase_page(d.writable, r->slide, within / g_page, COPY_BASE(i) - g_low);
-    if (!draft_end(&d, target, code, ok)) return false;
+    if (!draft_end(&d, target, code, ok, c->reserved)) return false;
     if (code) {
         c->code_filled++;
     } else {
@@ -592,7 +637,7 @@ bool cache_protect(uint64_t address, uint64_t length, int prot) {
 }
 
 void cache_report(int i) {
-    ik_log("cache copy %d: %llu pages filled (%llu code), thread pointer reads: %d jumps, %d traps\n", i,
+    ik_log("cache copy %d: %llu pages filled (%llu code), %s, thread pointer reads: %d jumps, %d traps\n", i,
            (unsigned long long)g_copies[i].filled, (unsigned long long)g_copies[i].code_filled,
-           g_copies[i].jump_count, g_copies[i].traps);
+           g_copies[i].reserved ? "reserved" : "NOT reserved", g_copies[i].jump_count, g_copies[i].traps);
 }
