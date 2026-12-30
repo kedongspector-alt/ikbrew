@@ -8,14 +8,18 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <os/lock.h>
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 static void say(const char *text) { write(1, text, strlen(text)); }
@@ -124,9 +128,35 @@ static int files_and_waiting(void) {
     return 0;
 }
 
+// How long the things take that every library does all the time.
+static void tell_speed(void) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    void *page = mmap(NULL, (size_t)getpagesize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    enum { ROUNDS = 20000, CALLS = 2000 };
+    uint64_t at[6];
+    at[0] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < ROUNDS; i++) { os_unfair_lock_lock(&lock); os_unfair_lock_unlock(&lock); }
+    at[1] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < ROUNDS; i++) { pthread_mutex_lock(&mutex); pthread_mutex_unlock(&mutex); }
+    at[2] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < ROUNDS; i++) { void *volatile block = malloc(64); free(block); }
+    at[3] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < ROUNDS; i++) @autoreleasepool { (void)[NSMutableArray arrayWithCapacity:1]; }
+    at[4] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < CALLS; i++) madvise(page, (size_t)getpagesize(), MADV_NORMAL);
+    at[5] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    munmap(page, (size_t)getpagesize());
+    char line[200];
+    snprintf(line, sizeof line, "app: speed: lock %llu ns, mutex %llu ns, malloc %llu ns, autoreleased array %llu ns, system call %llu ns\n",
+             (at[1] - at[0]) / ROUNDS, (at[2] - at[1]) / ROUNDS, (at[3] - at[2]) / ROUNDS, (at[4] - at[3]) / ROUNDS, (at[5] - at[4]) / CALLS);
+    say(line);
+}
+
 int main(void) {
     @autoreleasepool {
         say("app: main\n");
+        tell_speed();
         NSArray *words = @[ @"brewed", @"inside", @"an", @"app" ];
         NSString *line = [words componentsJoinedByString:@" "];
         say("app: foundation ");

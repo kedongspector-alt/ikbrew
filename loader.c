@@ -181,9 +181,13 @@ static bool for_each_svc(const uint8_t *file, const layout_t *l, uint8_t *rw, si
                     uint8_t *site = rw + (sec.addr - l->lo) + off;
                     uint8_t *stub = rw + stubs_off + n * STUB_SIZE;
                     // Branch offsets match in both views since the layout is identical.
-                    // A thread pointer read becomes a trap, answered per thread.
                     uint32_t branch;
-                    if (tsd) {
+                    if (tsd && ik_tsd_slot() >= 0) {
+                        uint32_t jump[IK_TSD_JUMP / 4];
+                        ik_write_tsd_jump(jump, insn & 0x1F, site + 4 - stub);
+                        memcpy(stub, jump, sizeof jump);
+                        branch = enc_b(site, stub);
+                    } else if (tsd) {
                         branch = 0xD4200000u | ((CACHE_BRK_TSD | (insn & 0x1F)) << 5);
                     } else {
                         write_stub(stub, site + 4);

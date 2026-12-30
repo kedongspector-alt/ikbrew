@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "cache.h"
 #include "ikernel.h"
+#include "kernel_internal.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -23,6 +24,7 @@
 #define BRK(imm)    (0xD4200000u | ((uint32_t)(imm) << 5))
 
 // Header offsets, from dyld's include/mach-o/dyld_cache_format.h.
+#define HDR_IMAGES_TEXT         136 // offset, count
 #define HDR_SHARED_REGION_START 224
 #define HDR_MAPPING_SLIDE       312 // offset, count
 #define HDR_DYNAMIC_DATA        496 // offset, max size
@@ -49,11 +51,31 @@ typedef struct {
 static region g_regions[MAX_REGIONS];
 static int g_region_count, g_fds[MAX_FILES], g_fd_count;
 static uint64_t g_low, g_span, g_dynamic_at, g_dynamic_size;
+// The libraries' code lies end to end, with a few empty bytes up to the next one's start.
+// A `b` reaches 128 MB, so every thread pointer read has some of these within its reach.
+typedef struct {
+    uint64_t at;            // from the start of the cache
+    uint32_t room, checked; // bytes; whether they were seen to be empty
+} gap;
+static gap *g_gaps;
+static int g_gap_count, g_main_fd = -1;
+#define GAP_MAX  4096u
+#define JUMP_ROOM 16u          // a jump's 12 bytes, kept clear of page ends
+#define REACH    (124ull << 20)
+
+typedef struct {
+    uint64_t site, stub; // from the start of the cache
+    uint32_t reg;
+} jump;
+
 typedef struct {
     uint8_t *state;  // one byte per page, 1 = filled; NULL = copy not in use
     uint8_t *wanted; // protection the guest asked for, plus 1; 0 = none
     uint64_t filled, code_filled;
     uint64_t base;   // where it goes, chosen when the copy is made
+    uint16_t *taken; // bytes used of each gap
+    jump *jumps;
+    int jump_count, jump_room, traps;
 } copy_t;
 static copy_t g_copies[CACHE_COPIES];
 #define COPY_BASE(i) (g_copies[i].base)
@@ -96,7 +118,7 @@ static bool add_file(const char *path, uint64_t *dynamic_at, uint64_t *dynamic_s
     memcpy(&region_start, header + HDR_SHARED_REGION_START, 8);
     memcpy(dynamic, header + HDR_DYNAMIC_DATA, sizeof dynamic);
     bool main_file = !strchr(strrchr(path, '/'), '.');
-    if (main_file) strlcpy(g_main_file, path, sizeof g_main_file);
+    if (main_file) { strlcpy(g_main_file, path, sizeof g_main_file); g_main_fd = fd; }
     if (main_file && dynamic[1]) {
         *dynamic_at = region_start + dynamic[0];
         *dynamic_size = dynamic[1];
@@ -135,6 +157,88 @@ static bool scan(const char *dir, uint64_t *dynamic_at, uint64_t *dynamic_size) 
     return ok && g_region_count > 0;
 }
 
+static const region *region_at(uint64_t unslid) {
+    for (int n = 0; n < g_region_count; n++)
+        if (unslid >= g_regions[n].address && unslid - g_regions[n].address < g_regions[n].size) return &g_regions[n];
+    return NULL;
+}
+
+static int by_address(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+// The main file lists where each library's code starts and how long it is.
+static void find_gaps(void) {
+    typedef struct { uint8_t uuid[16]; uint64_t address; uint32_t size, path; } text;
+    typedef struct { uint64_t address, size; } span;
+    uint64_t table[2]; // offset, count
+    free(g_gaps);
+    g_gaps = NULL;
+    g_gap_count = 0;
+    if (ik_tsd_slot() < 0 || g_main_fd < 0 || !read_at(g_main_fd, table, sizeof table, HDR_IMAGES_TEXT) ||
+        !table[1] || table[1] > 20000) return;
+    const size_t count = (size_t)table[1];
+    text *texts = malloc(count * sizeof *texts);
+    span *spans = malloc(count * sizeof *spans);
+    g_gaps = malloc(count * sizeof *g_gaps);
+    if (texts && spans && g_gaps && read_at(g_main_fd, texts, count * sizeof *texts, table[0])) {
+        for (size_t i = 0; i < count; i++) spans[i] = (span){ texts[i].address, texts[i].size };
+        qsort(spans, count, sizeof *spans, by_address);
+        for (size_t i = 0; i < count; i++) {
+            const region *r = region_at(spans[i].address);
+            if (!r || !(r->prot & VM_PROT_EXECUTE)) continue;
+            const uint64_t from = (spans[i].address + spans[i].size + JUMP_ROOM - 1) & ~(uint64_t)(JUMP_ROOM - 1);
+            uint64_t to = r->address + r->size;
+            if (i + 1 < count && spans[i + 1].address < to) to = spans[i + 1].address;
+            if (to < from + JUMP_ROOM) continue;
+            g_gaps[g_gap_count++] = (gap){ from - g_low, (uint32_t)(to - from < GAP_MAX ? to - from : GAP_MAX), 0 };
+        }
+    }
+    free(texts);
+    free(spans);
+    ik_log("cache: %d gaps between %zu libraries\n", g_gap_count, count);
+}
+
+static bool gap_is_empty(gap *g) {
+    static uint8_t bytes[GAP_MAX];
+    if (g->checked) return g->room > 0;
+    g->checked = 1;
+    const region *r = region_at(g_low + g->at);
+    bool empty = r && read_at(r->fd, bytes, g->room, r->file_offset + (g_low + g->at - r->address));
+    for (uint32_t i = 0; empty && i < g->room; i++) empty = !bytes[i];
+    if (!empty) g->room = 0;
+    return empty;
+}
+
+// Room for one more jump, as near to `site` as there is. NULL: none within reach.
+static const jump *new_jump(copy_t *c, uint64_t site, uint32_t reg) {
+    if (!g_gap_count || !c->taken) return NULL;
+    int high = 0;
+    for (int size = g_gap_count; size > 0;) { // the first gap after `site`
+        const int half = size / 2;
+        if (g_gaps[high + half].at <= site) { high += half + 1; size -= half + 1; } else size = half;
+    }
+    int low = high - 1;
+    while (low >= 0 || high < g_gap_count) {
+        const uint64_t below = low >= 0 ? site - g_gaps[low].at : UINT64_MAX;
+        const uint64_t above = high < g_gap_count ? g_gaps[high].at - site : UINT64_MAX;
+        const int i = below < above ? low-- : high++;
+        if ((below < above ? below : above) > REACH) return NULL;
+        if (!gap_is_empty(&g_gaps[i]) || c->taken[i] + JUMP_ROOM > g_gaps[i].room) continue;
+        if (c->jump_count == c->jump_room) {
+            jump *more = realloc(c->jumps, (size_t)(c->jump_room + 512) * sizeof *more);
+            if (!more) return NULL;
+            c->jumps = more;
+            c->jump_room += 512;
+        }
+        c->jumps[c->jump_count] = (jump){ site, g_gaps[i].at + c->taken[i], reg };
+        c->taken[i] += JUMP_ROOM;
+        return &c->jumps[c->jump_count++];
+    }
+    return NULL;
+}
+
 bool cache_open(void) {
     // Opening twice would run out of file slots and miss the main file.
     if (g_region_count) {
@@ -168,6 +272,7 @@ bool cache_open(void) {
     }
     ik_log("cache: %d files, %d mappings, %llu MB per copy\n", g_fd_count, g_region_count,
            (unsigned long long)(g_span >> 20));
+    find_gaps();
     return true;
 }
 
@@ -219,6 +324,9 @@ static bool copy_start(int i) {
     copy_t *c = &g_copies[i];
     if (!(c->base = free_span())) return false;
     c->filled = c->code_filled = 0;
+    c->jump_count = c->jump_room = c->traps = 0;
+    c->jumps = NULL;
+    c->taken = calloc((size_t)g_gap_count + 1, sizeof *c->taken); // without it, traps have to do
     c->state = calloc((size_t)(g_span / g_page) + 1, 1);
     c->wanted = calloc((size_t)(g_span / g_page) + 1, 1);
     return c->state && c->wanted;
@@ -240,7 +348,11 @@ void cache_drop(int i) {
             if (c->state[page]) munmap((void *)(COPY_BASE(i) + page * g_page), g_page);
     free(c->state);
     free(c->wanted);
+    free(c->taken);
+    free(c->jumps);
     c->state = c->wanted = NULL;
+    c->taken = NULL;
+    c->jumps = NULL;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -249,6 +361,7 @@ void cache_close(void) {
     for (int i = 0; i < g_region_count; i++) free(g_regions[i].slide);
     for (int i = 0; i < g_fd_count; i++) close(g_fds[i]);
     g_region_count = g_fd_count = 0;
+    g_main_fd = -1;
 }
 
 // The kernel normally writes a small "dynamic data" block after the cache.
@@ -286,11 +399,86 @@ static void rebase_page(uint8_t *page, const slide_info5 *info, uint64_t page_in
     }
 }
 
-static void patch_code(uint32_t *insn) {
+static void patch_code(copy_t *c, uint32_t *insn, uint64_t offset) {
     for (size_t i = 0; i < g_page / 4; i++) {
-        if (insn[i] == SVC_80) insn[i] = BRK(CACHE_BRK_SVC);
-        else if ((insn[i] & ~0x1Fu) == MRS_TPIDRRO && (insn[i] & 0x1F) != 31)
-            insn[i] = BRK(CACHE_BRK_TSD | (insn[i] & 0x1F));
+        if (insn[i] == SVC_80) {
+            insn[i] = BRK(CACHE_BRK_SVC);
+        } else if ((insn[i] & ~0x1Fu) == MRS_TPIDRRO && (insn[i] & 0x1F) != 31) {
+            const uint32_t reg = insn[i] & 0x1F;
+            const jump *j = new_jump(c, offset + i * 4, reg);
+            if (j) insn[i] = 0x14000000u | ((uint32_t)((int64_t)(j->stub - j->site) >> 2) & 0x03FFFFFFu);
+            else { insn[i] = BRK(CACHE_BRK_TSD | reg); c->traps++; }
+        }
+    }
+}
+
+// Every jump that lies in the page at `offset`, into the page's bytes.
+static void write_jumps(const copy_t *c, uint8_t *page, uint64_t offset) {
+    for (int i = 0; i < c->jump_count; i++) {
+        const jump *j = &c->jumps[i];
+        if (j->stub - offset < g_page) ik_write_tsd_jump((uint32_t *)(page + (j->stub - offset)), j->reg, (int64_t)(j->site + 4 - j->stub));
+    }
+}
+
+// A page is built elsewhere and moved into place in one step, so another thread never
+// sees it half filled. Code can only be written through a second view of it.
+typedef struct {
+    uint8_t *staging, *writable;
+    vm_address_t alias;
+} draft;
+
+static bool draft_begin(draft *d, bool code) {
+    vm_prot_t cur = 0, max = 0;
+    d->alias = 0;
+    d->staging = mmap(NULL, g_page, code ? PROT_READ | PROT_EXEC : PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (d->staging == MAP_FAILED) return false;
+    d->writable = d->staging;
+    if (!code) return true;
+    const bool ok = vm_remap(mach_task_self(), &d->alias, g_page, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                             (vm_address_t)d->staging, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS &&
+                    mprotect((void *)d->alias, g_page, PROT_READ | PROT_WRITE) == 0;
+    d->writable = (uint8_t *)d->alias;
+    return ok;
+}
+
+// Always to be called after draft_begin, unless there was no memory at all.
+static bool draft_end(draft *d, uint8_t *target, bool code, bool ok) {
+    if (d->staging == MAP_FAILED) return false;
+    vm_prot_t cur = 0, max = 0;
+    if (d->alias) vm_deallocate(mach_task_self(), d->alias, g_page);
+    if (ok) {
+        if (code) sys_icache_invalidate(d->staging, g_page);
+        vm_address_t at = (vm_address_t)target;
+        ok = vm_remap(mach_task_self(), &at, g_page, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                      (vm_address_t)d->staging, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS;
+    }
+    munmap(d->staging, g_page);
+    if (ok && code) sys_icache_invalidate(target, g_page);
+    return ok;
+}
+
+// New jumps, from number `first` on, whose page is in use already: it is replaced by one
+// that has them. Reads whose jump could not be written get a trap after all.
+static void add_jumps(int copy, int first, uint64_t offset, uint32_t *insn) {
+    copy_t *c = &g_copies[copy];
+    for (int i = first; i < c->jump_count; i++) {
+        const uint64_t page = c->jumps[i].stub & ~(uint64_t)(g_page - 1);
+        bool seen = page == offset || !c->state[page / g_page];
+        for (int k = first; k < i && !seen; k++) seen = (c->jumps[k].stub & ~(uint64_t)(g_page - 1)) == page;
+        if (seen) continue;
+        draft d;
+        uint8_t *target = (uint8_t *)(COPY_BASE(copy) + page);
+        const bool ok = draft_begin(&d, true);
+        if (ok) {
+            memcpy(d.writable, target, g_page);
+            write_jumps(c, d.writable, page);
+        }
+        if (draft_end(&d, target, true, ok)) continue;
+        for (int k = first; k < c->jump_count; k++) {
+            if ((c->jumps[k].stub & ~(uint64_t)(g_page - 1)) != page) continue;
+            insn[(c->jumps[k].site - offset) / 4] = BRK(CACHE_BRK_TSD | c->jumps[k].reg);
+            c->traps++;
+        }
     }
 }
 
@@ -348,42 +536,22 @@ static bool fill_locked(uint64_t address) {
         c->state[offset / g_page] = 1;
         return true;
     }
-    const region *r = NULL;
-    for (int n = 0; n < g_region_count && !r; n++)
-        if (unslid >= g_regions[n].address && unslid - g_regions[n].address < g_regions[n].size) r = &g_regions[n];
+    const region *r = region_at(unslid);
     if (!r) return false;
 
     uint64_t within = unslid - r->address;
     bool code = r->prot & VM_PROT_EXECUTE;
-    // Build the page elsewhere and move it into place in one step, so another
-    // thread never sees it half filled.
-    uint8_t *staging = mmap(NULL, g_page, code ? PROT_READ | PROT_EXEC : PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (staging == MAP_FAILED) return false;
-    uint8_t *writable = staging;
-    vm_address_t alias = 0;
-    vm_prot_t cur = 0, max = 0;
-    bool ok = true;
-    if (code) {
-        ok = vm_remap(mach_task_self(), &alias, g_page, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
-                      (vm_address_t)staging, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS &&
-             mprotect((void *)alias, g_page, PROT_READ | PROT_WRITE) == 0;
-        writable = (uint8_t *)alias;
+    draft d;
+    const bool ok = draft_begin(&d, code) && read_at(r->fd, d.writable, g_page, r->file_offset + within);
+    if (ok && code) {
+        const int first = c->jump_count;
+        patch_code(c, (uint32_t *)d.writable, offset);
+        write_jumps(c, d.writable, offset); // others' and its own
+        add_jumps(i, first, offset, (uint32_t *)d.writable);
     }
-    ok = ok && read_at(r->fd, writable, g_page, r->file_offset + within);
-    if (ok && code) patch_code((uint32_t *)writable);
-    if (ok && r->slide) rebase_page(writable, r->slide, within / g_page, COPY_BASE(i) - g_low);
-    if (alias) vm_deallocate(mach_task_self(), alias, g_page);
-    if (ok) {
-        if (code) sys_icache_invalidate(staging, g_page);
-        vm_address_t at = (vm_address_t)target;
-        ok = vm_remap(mach_task_self(), &at, g_page, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
-                      (vm_address_t)staging, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS;
-    }
-    munmap(staging, g_page);
-    if (!ok) return false;
+    if (ok && r->slide) rebase_page(d.writable, r->slide, within / g_page, COPY_BASE(i) - g_low);
+    if (!draft_end(&d, target, code, ok)) return false;
     if (code) {
-        sys_icache_invalidate(target, g_page);
         c->code_filled++;
     } else {
         uint8_t wanted = c->wanted[offset / g_page];
@@ -424,6 +592,7 @@ bool cache_protect(uint64_t address, uint64_t length, int prot) {
 }
 
 void cache_report(int i) {
-    ik_log("cache copy %d: %llu pages filled (%llu code)\n", i, (unsigned long long)g_copies[i].filled,
-           (unsigned long long)g_copies[i].code_filled);
+    ik_log("cache copy %d: %llu pages filled (%llu code), thread pointer reads: %d jumps, %d traps\n", i,
+           (unsigned long long)g_copies[i].filled, (unsigned long long)g_copies[i].code_filled,
+           g_copies[i].jump_count, g_copies[i].traps);
 }

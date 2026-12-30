@@ -25,7 +25,8 @@ void cache_report(int copy);
 bool cache_protect(uint64_t address, uint64_t length, int prot);
 const char *cache_path(void);        // the main cache file
 
-// Cache code is patched with `brk` instead of branches: no stub can be within
-// branch range of everywhere in a region this large.
+// System calls in cache code are patched with `brk`, and so are thread pointer reads
+// that find no room for a jump. A trap takes microseconds, a jump about a nanosecond, and
+// every lock and allocation reads the thread pointer.
 #define CACHE_BRK_SVC 0x80u
 #define CACHE_BRK_TSD 0x1000u         // | destination register

@@ -233,7 +233,7 @@ static BOOL running; // one guest run at a time; main thread only
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *trace = [docs stringByAppendingPathComponent:@"trace.txt"];
     ik_set_trace_path(trace.fileSystemRepresentation);
-    NSString *last = [NSString stringWithContentsOfFile:trace encoding:NSUTF8StringEncoding error:nil];
+    NSString *last = [self endOf:trace];
     self.output.text = [NSString stringWithFormat:@"Brew build %s, version %@\n%@\n%@\n\nLast run:\n%@", IK_BUILD,
         [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"], ik_jit_ready() ? @"JIT: ready" : @"JIT: off (enable with StikDebug)",
         ik_large_addresses() ? @"Address space: large" : @"Address space: small (one program at a time)", last ?: @"(none)"];
@@ -452,6 +452,17 @@ static BOOL running; // one guest run at a time; main thread only
 }
 
 // `name` is a file in Brew's folder; `path` is where it lives in iOS.
+// The log can be 80 MB, and Brew needs its memory for other things.
+- (NSString *)endOf:(NSString *)path {
+    NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!file) return nil;
+    const unsigned long long size = [file seekToEndOfFile], most = 20000;
+    [file seekToFileOffset:size > most ? size - most : 0];
+    NSString *text = [[NSString alloc] initWithData:[file readDataOfLength:most] encoding:NSISOLatin1StringEncoding];
+    [file closeFile];
+    return text;
+}
+
 - (void)runService:(NSString *)name at:(const char *)path client:(NSString *)client {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *program = [docs stringByAppendingPathComponent:name];
@@ -568,6 +579,22 @@ static BOOL running; // one guest run at a time; main thread only
 @end
 
 @implementation AppDelegate
+// A log that just ends says nothing about why, so what iOS does with Brew is in it too.
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
+    NSDictionary<NSNotificationName, NSString *> *news = @{
+        UIApplicationDidReceiveMemoryWarningNotification: @"warns Brew: memory is short",
+        UIApplicationWillResignActiveNotification: @"covers Brew's window (a call, the control center or the lock button)",
+        UIApplicationDidEnterBackgroundNotification: @"puts Brew in the background, where it is soon paused",
+        UIApplicationWillEnterForegroundNotification: @"brings Brew back to the front",
+        UIApplicationWillTerminateNotification: @"closes Brew",
+    };
+    for (NSNotificationName name in news)
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+            ik_log("#### iOS %s\n", news[name].UTF8String);
+        }];
+    return YES;
+}
+
 // Brew is about to be closed: its iOS hears that the phone is going to be switched off.
 - (void)applicationWillTerminate:(UIApplication *)application {
     if (ik_power_news(IK_POWER_OFF)) usleep(1500000); // iOS gives us about five seconds

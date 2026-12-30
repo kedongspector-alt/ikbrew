@@ -32,6 +32,37 @@ extern _Noreturn void ik_enter(const void *entry, void *sp, const uint64_t regs[
 #define STACK_SIZE (1u << 20)
 
 _Thread_local uint64_t ik_guest_tsd;
+static pthread_key_t g_tsd_key;
+static int g_tsd_slot = -1;
+
+static void find_tsd_slot(void) {
+    static const uint64_t mark = 0x1D5E7A11C0FFEE5ull;
+    uint64_t base = 0;
+    if (getenv("IK_TRAPS") || pthread_key_create(&g_tsd_key, NULL) != 0) return; // for comparing on a Mac
+    __asm__("mrs %0, TPIDRRO_EL0" : "=r"(base));
+    // Where Apple's pthread_getspecific looks. Tried out, not taken for granted.
+    if (g_tsd_key < 768 && !(base & 7) && pthread_setspecific(g_tsd_key, (const void *)mark) == 0 &&
+        ((const volatile uint64_t *)base)[g_tsd_key] == mark)
+        g_tsd_slot = (int)g_tsd_key;
+    pthread_setspecific(g_tsd_key, NULL);
+}
+
+int ik_tsd_slot(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, find_tsd_slot);
+    return g_tsd_slot;
+}
+
+void ik_set_guest_tsd(uint64_t value) {
+    ik_guest_tsd = value;
+    if (ik_tsd_slot() >= 0) pthread_setspecific(g_tsd_key, (const void *)value);
+}
+
+void ik_write_tsd_jump(uint32_t *to, uint32_t reg, int64_t back) {
+    to[0] = 0xD53BD060u | reg;                                              // mrs x, TPIDRRO_EL0
+    to[1] = 0xF9400000u | (uint32_t)ik_tsd_slot() << 10 | reg << 5 | reg;   // ldr x, [x, #slot * 8]
+    to[2] = 0x14000000u | ((uint32_t)((back - 8) >> 2) & 0x03FFFFFFu);      // b
+}
 bool (*ik_fault_hook)(int sig, void *address, void *context);
 static void (*g_handler)(ik_frame *);
 static struct { const char *name; const uint8_t *base; size_t size; } g_images[96];

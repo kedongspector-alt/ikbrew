@@ -82,6 +82,8 @@ static void fail(ik_frame *f, int err)       { f->x[0] = (uint64_t)err; f->nzcv 
 #define MAX_FDS    256
 #define MAX_PROCS CACHE_COPIES
 #define MAX_ARGS  8
+#define UNIX_CALLS 560
+#define CALL_KINDS (UNIX_CALLS + 128)
 
 // Everything one guest process owns. The macros let the code below read as if
 // there were one process: each thread works on its own, `P`.
@@ -128,6 +130,10 @@ typedef struct process {
     bool boot_task;       // runs beside launchd's start; launchd takes it as already done
     bool shell;           // SpringBoard: launchd starts it itself, with an environment
     char more_env[12][160];
+    // What its calls cost since that was last told: Unix calls by number, Mach traps after them.
+    _Atomic uint32_t times[CALL_KINDS];
+    _Atomic uint64_t spent[CALL_KINDS];
+    int refused_advice;   // how many failed madvise calls are in the log
 } process;
 
 // SpringBoard is only run when asked for: it takes the last place in Brew.
@@ -719,8 +725,25 @@ static bool routine(ik_frame *f) {
         if (!f->x[3]) guest_protect(f->x[1], f->x[2], (int)f->x[4]);
         f->x[0] = KERN_SUCCESS;
     } else if (num == 75) { // madvise: malloc returning memory, every frame
-        if (madvise((void *)f->x[0], (size_t)f->x[1], (int)f->x[2])) fail(f, errno);
-        else done(f, 0);
+        if (madvise((void *)f->x[0], (size_t)f->x[1], (int)f->x[2]) == 0) {
+            done(f, 0);
+        } else {
+            const int error = errno;
+            if (P->managed && P->refused_advice < 3) { // memory that is not given back adds up
+                P->refused_advice++;
+                vm_address_t at = (vm_address_t)f->x[0];
+                vm_size_t size = 0;
+                vm_region_extended_info_data_t info = { 0 };
+                mach_msg_type_number_t words = VM_REGION_EXTENDED_INFO_COUNT;
+                mach_port_t object = MACH_PORT_NULL;
+                vm_region_64(mach_task_self(), &at, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info, &words, &object);
+                ik_log("[%d] madvise(0x%llx, 0x%llx, %d): %s; region 0x%llx size 0x%llx prot %d kind %d share %d references %d depth %d\n",
+                       P->number, (unsigned long long)f->x[0], (unsigned long long)f->x[1], (int)f->x[2], strerror(error),
+                       (unsigned long long)at, (unsigned long long)size, info.protection, info.user_tag, info.share_mode,
+                       info.ref_count, info.shadow_depth);
+            }
+            fail(f, error);
+        }
     } else if (num == 338) {
         const char *path = guest_string(f->x[0]);
         if ((strncmp(path, "/System/", 8) != 0 && strncmp(path, "/usr/", 5) != 0) ||
@@ -1020,6 +1043,59 @@ static void log_whereabouts(void) {
         }
 }
 
+// Calls that take as long as somebody else does.
+static bool may_wait(int64_t num) {
+    switch (num) {
+    case -31: case -32: case -47: case -36: case -37: case -38: case -39: case -59: case -60: case -61: case -62: case -90:
+    case 93: case 230: case 271: case 334: case 363: case 368: case 369: case 374: case 375: case 394: case 407:
+    case 417: case 420: case 423: case 515: case 544:
+        return true;
+    default:
+        return num >= 301 && num <= 312; // locks
+    }
+}
+
+// Every ten seconds: the memory Brew uses, and what keeps each program busy.
+static void log_work(void) {
+    task_vm_info_data_t memory = { 0 };
+    mach_msg_type_number_t words = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&memory, &words) == KERN_SUCCESS)
+        ik_log("memory: uses %llu MB (at most %lld so far), may use %llu MB more\n", (unsigned long long)memory.phys_footprint >> 20,
+               (long long)memory.ledger_phys_footprint_peak >> 20, (unsigned long long)memory.limit_bytes_remaining >> 20);
+    int busy[64] = { 0 }; // tenths of a percent of one core
+    for (int i = 0; i < 512; i++) {
+        const whereabouts *w = &g_whereabouts[i];
+        thread_basic_info_data_t info;
+        words = THREAD_BASIC_INFO_COUNT;
+        if (w->taken && w->number > 0 && w->number < 64 &&
+            thread_info(w->thread, THREAD_BASIC_INFO, (thread_info_t)&info, &words) == KERN_SUCCESS)
+            busy[w->number] += info.cpu_usage;
+    }
+    for (int n = 0; n < g_process_count; n++) {
+        process *p = g_processes[n];
+        if (p->finished) continue;
+        uint32_t times[CALL_KINDS], all = 0;
+        uint64_t spent[CALL_KINDS];
+        for (int i = 0; i < CALL_KINDS; i++) {
+            all += times[i] = atomic_exchange(&p->times[i], 0);
+            spent[i] = atomic_exchange(&p->spent[i], 0);
+        }
+        char most[400] = "";
+        for (int rank = 0; rank < 5; rank++) {
+            int top = 0;
+            for (int i = 1; i < CALL_KINDS; i++) if (spent[i] > spent[top]) top = i;
+            if (spent[top] < 5000000) break; // 5 ms
+            const int num = top < UNIX_CALLS ? top : UNIX_CALLS - top;
+            const size_t used = strlen(most);
+            snprintf(most + used, sizeof most - used, ", %d %s %u times %.0f ms", num, name_of(num), times[top], (double)spent[top] / 1e6);
+            spent[top] = 0;
+        }
+        const char *name = strrchr(p->exec_path, '/');
+        ik_log("work of %d %s: %.0f%% of a core, %u calls%s\n", p->number, name ? name + 1 : p->exec_path,
+               busy[p->number & 63] / 10.0, all, most);
+    }
+}
+
 // How far SpringBoard and the window server have come, by their first threads.
 static void log_progress(void) {
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1098,7 +1174,7 @@ static void *thread_main(void *context) {
     new_thread t = *(new_thread *)context;
     free(context);
     P = t.owner;
-    ik_guest_tsd = t.self + g_tsd_offset;
+    ik_set_guest_tsd(t.self + g_tsd_offset);
     mach_port_t port = pthread_mach_thread_np(pthread_self());
     const uint64_t regs[6] = { t.self, port, t.func, t.arg, t.stack, t.flags | BSDTHREAD_TSD_BASE_SET };
     ik_log("thread %x started\n", port);
@@ -1618,7 +1694,7 @@ static void *worker_main(void *context) {
         given->id = t_loop ? t_loop->id : 0;
         pthread_mutex_unlock(&p->wq_lock);
 
-        ik_guest_tsd = self + p->tsd_offset;
+        ik_set_guest_tsd(self + p->tsd_offset);
         const uint64_t regs[6] = { self, port, (uint64_t)memory, t_loop ? (uint64_t)given->events : 0, flags,
                                    (uint64_t)count };
         int code = run_guest((const void *)p->wq_start, (void *)(self & ~15ull), regs);
@@ -2518,6 +2594,11 @@ static void dyld_syscall(ik_frame *f) {
     guest_syscall(f);
     if (me) {
         const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const int64_t kind = me->call >= 0 ? me->call : UNIX_CALLS - me->call;
+        if (kind < CALL_KINDS && (me->call < 0 || me->call < UNIX_CALLS) && !may_wait(me->call)) {
+            P->times[kind]++;
+            P->spent[kind] += now - me->since;
+        }
         me->draws = me->draws || ik_draws_here();
         if (me->draws) note_drawing(me, f->x[0], me->since, now);
         me->inside = false;
@@ -2546,7 +2627,7 @@ static void guest_syscall(ik_frame *f) {
         ik_log("  failed: %s\n", strerror((int)f->x[0]));
     const int error = (f->nzcv & IK_CARRY) && num > 0 && P->managed && !P->first_process ? (int)f->x[0] : 0;
     if ((error == ENOSPC || error == EIO || error == EBADF || error == EPERM || error == EACCES || error == EMFILE ||
-         error == EINVAL || error == ENOSYS) && num != 202 && num != 381 && num != 169 && num != 170 && P->troubles < 200) {
+         error == EINVAL || error == ENOSYS) && num != 75 && num != 202 && num != 381 && num != 169 && num != 170 && P->troubles < 200) {
         const bool hushed = ik_hush(false);
         const char *path = fd_path(first); // an open file, or a name in one of the first two places
         if (!path && first > 4096 && *(path = guest_string(first)) != '/') path = NULL;
@@ -3079,7 +3160,7 @@ static void handle_syscall(ik_frame *f) {
     // The platform trap is a 32-bit value; everything else is a signed number.
     if ((uint32_t)f->x[16] == PLATFORM) {
         ik_log("platform call %llu (0x%llx)\n", (unsigned long long)f->x[3], (unsigned long long)f->x[0]);
-        if (f->x[3] == 2) ik_guest_tsd = f->x[0]; // set thread pointer
+        if (f->x[3] == 2) ik_set_guest_tsd(f->x[0]); // set thread pointer
         f->x[0] = 0;
         return;
     }
@@ -4093,7 +4174,7 @@ static void process_ended(process *p, int code) {
 static void process_run(process *p) {
     P = p;
     p->main_thread = pthread_self();
-    ik_guest_tsd = (uint64_t)p->tsd; // until dyld installs its own
+    ik_set_guest_tsd((uint64_t)p->tsd); // until dyld installs its own
     const uint64_t regs[6] = { 0 };
     int code = run_guest(p->dyld.entry, dyld_stack(p->stack), regs);
     if (p->main_left) {
@@ -4107,8 +4188,11 @@ static char g_dyld_path[1024];
 
 static void *helper_whereabouts(void *unused) {
     (void)unused;
-    sleep(50);
-    log_whereabouts();
+    for (int i = 1; i <= 30; i++) {
+        sleep(10);
+        log_work();
+        if (i == 5) log_whereabouts();
+    }
     return NULL;
 }
 
@@ -4955,6 +5039,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
     pthread_attr_destroy(&attr);
     if (!client_path || draws) for (int i = 0; i < seconds * 10 && !service.finished; i++) {
         if (i && i % 100 == 0) ik_log("---- %d s of %d ----\n", i / 10, seconds); // tells a cut off run from a quiet one
+        if (i && i % 100 == 0 && service.managed) log_work();
         if (g_with_shell && i && i % 100 == 0) log_progress();
         if ((draws || g_with_shell) && i && i % 50 == 0) {
             static int before;

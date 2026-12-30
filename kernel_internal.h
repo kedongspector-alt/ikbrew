@@ -15,8 +15,15 @@ typedef struct {
 } ik_frame;
 
 // The guest's thread pointer. `mrs x, TPIDRRO_EL0` in loaded code is patched to
-// read this, because a process cannot write that register itself.
+// read this, because that register belongs to the host's own thread.
 extern _Thread_local uint64_t ik_guest_tsd;
+void ik_set_guest_tsd(uint64_t value); // always through this: patched code reads a second copy
+
+// That copy is in one of the host thread's own slots, so three instructions find it and
+// change nothing but the register asked for. Its number, or -1: then a trap has to do.
+int ik_tsd_slot(void);
+#define IK_TSD_JUMP 12 // bytes
+void ik_write_tsd_jump(uint32_t *to, uint32_t reg, int64_t back); // `back`: bytes from `to` to where it goes on
 
 // Given first refusal of every fault. `context` is the ucontext_t. Returns true
 // if it dealt with it and the guest should resume.
