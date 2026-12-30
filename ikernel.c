@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <setjmp.h>
+#include <stdlib.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
