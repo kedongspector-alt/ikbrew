@@ -1095,7 +1095,7 @@ typedef struct {
     _Atomic uint64_t since;      // when that began
     int number;
     int64_t call;
-    uint64_t x[5], lr, fp;
+    uint64_t x[6], lr, fp;
     mach_port_t thread;
     bool draws;                  // it gives the display its pictures
     bool main;                   // the program's first thread
@@ -2578,6 +2578,15 @@ static const offered *find_offered(const char *name) {
     return NULL;
 }
 
+// SpringBoard waits with its first thread for what fills the status bar, and does so in a turn
+// on the queue on which the connection would learn that there is no such service. Refused, it
+// waits forever. If the service quits instead, the kernel itself wakes the thread. (Its own
+// description names these too, but it is systemstatusd that launchd starts for them.)
+static bool quits_at_once(const char *name) {
+    static const char stem[] = "com.apple.systemstatus";
+    return strncmp(name, stem, sizeof stem - 1) == 0 && (!name[sizeof stem - 1] || name[sizeof stem - 1] == '.');
+}
+
 // Whether a program that looks for `name` would wait forever for an answer: the
 // service is one of iOS's, and Brew has only a stand-in for it.
 static bool is_unserved(const char *name) {
@@ -2593,15 +2602,12 @@ static bool is_unserved(const char *name) {
         "com.apple.logd", "com.apple.logd.events", "com.apple.diagnosticd",
     };
     for (size_t i = 0; i < sizeof quiet / sizeof quiet[0]; i++) if (strcmp(name, quiet[i]) == 0) return false;
-    // SpringBoard waits with its first thread for what fills the status bar. Its own description
-    // names these services as well, but it is systemstatusd that launchd starts for them.
-    static const char *const status[] = {
-        "com.apple.systemstatus", "com.apple.systemstatus.publisher", "com.apple.systemstatus.activityattribution",
-        // and should launchd's list not be readable:
+    if (P->shell && quits_at_once(name)) return false; // hang_up() sees to it
+    // Should launchd's list not be readable:
+    static const char *const known[] = {
         "com.apple.posterboardservices.services", "com.apple.coremedia.cameraviewfinder", "com.apple.assistant.domain.system.service",
     };
-    for (size_t i = 0; P->shell && i < sizeof status / sizeof status[0]; i++) if (strcmp(name, status[i]) == 0) return true;
-    if (P->shell && is_listed(&g_hung_up, name)) return true;
+    for (size_t i = 0; P->shell && i < sizeof known / sizeof known[0]; i++) if (strcmp(name, known[i]) == 0) return true;
     // What only launchd's list has is refused to SpringBoard. The others have always asked for
     // it and got on.
     const offered *found = find_offered(name);
@@ -2611,8 +2617,9 @@ static bool is_unserved(const char *name) {
 // Ends the waits of SpringBoard's threads that nobody is ever going to end: for a service that
 // no program in here offers. launchd keeps what is sent to it for a program that is only a
 // stand-in. Thrown away, the connection's port goes with it, and libxpc takes that for a
-// service that has quit, which Apple's programs are used to. Refused from then on.
+// service that has quit, which Apple's programs are used to. The next time it goes faster.
 #define PATIENCE 8000000000ull // ns
+#define NO_PATIENCE 150000000ull
 static void drop_message(mach_msg_header_t *message) {
     if (message->msgh_bits & MACH_MSGH_BITS_COMPLEX) {
         const mach_msg_body_t *body = (const mach_msg_body_t *)(message + 1);
@@ -2634,16 +2641,36 @@ static void drop_message(mach_msg_header_t *message) {
     mach_msg_destroy(message);
 }
 
+// The other way, for a thread whose question is not to be found: how libdispatch waits for an
+// answer shows in the options. A right to answer that is given back unused ends the wait.
+static void wake(int place, uint64_t since, uint64_t now) {
+    static uint64_t woken[512]; // the wait that was ended last, by when it began
+    const whereabouts *w = &g_whereabouts[place];
+    if (now - since < PATIENCE || woken[place] == since || (w->x[1] & 0xFFFF & ~0x4000u) != 0x20e) return;
+    const mach_port_t answers = (mach_port_t)(w->x[5] >> 32);
+    mach_port_t right = MACH_PORT_NULL;
+    mach_msg_type_name_t kind = 0;
+    mach_port_type_t type = 0;
+    if (!answers || mach_port_type(mach_task_self(), answers, &type) != KERN_SUCCESS || !(type & MACH_PORT_TYPE_RECEIVE) ||
+        !w->inside || w->since != since) return;
+    woken[place] = since;
+    const kern_return_t kr = mach_port_extract_right(mach_task_self(), answers, MACH_MSG_TYPE_MAKE_SEND_ONCE, &right, &kind);
+    if (kr == KERN_SUCCESS) mach_port_deallocate(mach_task_self(), right);
+    ik_log("#### SpringBoard waited %.0f s for an answer that cannot come: Brew woke it (%d)\n", (double)(now - since) / 1e9, kr);
+}
+
 static void hang_up(void) {
     static union { mach_msg_header_t head; uint8_t bytes[1u << 16]; } message; // one thread only
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     for (int i = 0; i < 512; i++) {
         const whereabouts *w = &g_whereabouts[i];
         const uint64_t since = w->since;
-        if (!w->taken || !w->inside || w->call != -47 || !since || now < since || now - since < PATIENCE ||
+        if (!w->taken || !w->inside || w->call != -47 || !since || now < since || now - since < NO_PATIENCE ||
             w->number < 2 || w->number > g_process_count || !g_processes[w->number - 1]->shell) continue;
         const handed_out *to = find_given((uint32_t)w->x[3]);
+        if (!to && !(uint32_t)w->x[3]) wake(i, since, now); // the question was never sent, as its connection failed before
         if (!to || is_listed(&g_offering, to->name)) continue;
+        if (now - since < PATIENCE && !quits_at_once(to->name) && !is_listed(&g_hung_up, to->name)) continue;
         const offered *described = find_offered(to->name);
         if (described && described->runs && !described->own) continue; // it takes its time to start
         const mach_port_t service = to->service;
@@ -2655,7 +2682,8 @@ static void hang_up(void) {
             if (kr == MACH_MSG_SUCCESS) drop_message(&message.head);
             else if (kr != MACH_RCV_TOO_LARGE) break; // those are gone already
         }
-        ik_log("#### SpringBoard waited %.0f s for %s, which no program in Brew offers: Brew hung up (%d messages)\n",
+        if (!thrown) { wake(i, since, now); continue; }
+        ik_log("#### SpringBoard waited %.1f s for %s, which no program in Brew offers: Brew hung up (%d messages)\n",
                (double)(now - since) / 1e9, to->name, thrown);
         add_name(&g_hung_up, to->name);
     }
@@ -5437,7 +5465,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
         if (i && i % 100 == 0) ik_log("---- %d s of %d ----\n", i / 10, seconds); // tells a cut off run from a quiet one
         if (i && i % 100 == 0 && service.managed) log_work();
         if (g_with_shell && i && i % 100 == 0) log_progress();
-        if (g_with_shell && i % 20 == 10) hang_up(); // every two seconds
+        if (g_with_shell) hang_up();
         if ((draws || g_with_shell) && i && i % 50 == 0) {
             static int before;
             static uint64_t then;
