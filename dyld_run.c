@@ -626,6 +626,23 @@ static void guest_sysctl(ik_frame *f, int *mib, size_t count, const char *name,
         if (oldlenp) give_sysctl(f, value, 0, 0, oldlenp); else done(f, 0);
         return;
     }
+    // Not a change: the question which kind of program is meant comes as the "new value".
+    // lsd asks it for every app and marks those as unfit for this device that it gets no
+    // answer for.
+    if (newp && (name ? strcmp(name, "kern.grade_cputype") == 0 : mib_is("kern.grade_cputype", mib, count))) {
+        struct { uint32_t type, subtype; } program;
+        int grade = 0;
+        size_t room = sizeof grade;
+        if (!copy_in(&program, newp, sizeof program)) { fail(f, EFAULT); return; }
+        const bool told = sysctlbyname("kern.grade_cputype", &grade, &room, &program, sizeof program) == 0;
+        if (!told) { // xnu's grade_binary for 64 bit devices: arm64e before v8 before any arm64
+            const uint32_t kind = program.subtype & 0xffffff;
+            grade = program.type == CPU_TYPE_ARM64 && kind <= 2 ? 10 + (int)kind : 0;
+        }
+        ik_log("  programs of kind 0x%x 0x%x: grade %d%s\n", program.type, program.subtype, grade, told ? "" : ", Brew's answer");
+        give_sysctl(f, &grade, sizeof grade, oldp, oldlenp);
+        return;
+    }
     if (newp) { fail(f, EPERM); return; }
     // Apps may not ask which boot this is. containermanagerd crashes without an
     // answer; its boot is the one of the launchd in here, so it gets one of ours.
@@ -3979,6 +3996,16 @@ static void handle_syscall(ik_frame *f) {
         guest_sysctl(f, NULL, 0, name, c, f->x[3], f->x[4]);
         return;
     }
+    case 242: { // fsctl(path, command, data, options): one question about iOS's own files, whether they came later
+        uint8_t data[16];
+        const char *path = guest_string(a), *real = P->sees_system && (uint32_t)b == 0xc0104a66 ? host_path(path) : NULL;
+        ik_log("  path: %s, command 0x%x\n", path, (uint32_t)b);
+        if (!real) { fail(f, ENOTSUP); return; }
+        if (!copy_in(data, c, sizeof data)) { fail(f, EFAULT); return; }
+        if (fsctl(real, (unsigned long)(uint32_t)b, data, (unsigned)f->x[3]) != 0) { fail(f, errno); return; }
+        if (copy_out(c, data, sizeof data)) done(f, 0); else fail(f, EFAULT);
+        return;
+    }
     case 10: case 136: case 137: { // unlink, mkdir, rmdir: inside /data only
         const char *path = guest_string(a);
         ik_log("  path: %s\n", path);
@@ -4462,6 +4489,8 @@ static void ready_for_home_screen(void) {
 // (every run ends that way), it leaves a note, and at its next start fills an empty list on
 // the side without making anybody wait: SpringBoard then misses itself in it, which ends it.
 // With Apple's own "recreate" file lsd starts over, and who asks waits until the list is done.
+// It has to as well when Brew answers lsd's questions about the apps in another way than before.
+#define APP_LIST_VERSION "2" // 2: programs for this device are known to fit it
 static void renew_app_list(void) {
     static const char daemons[] = "/private/var/mobile/Containers/Data/InternalDaemon";
     static const char *const notes[] = { "com.apple.LaunchServices.dirty", "com.apple.LaunchServices.syncInterrupted", "com.apple.LaunchServices.error" };
@@ -4475,10 +4504,24 @@ static void renew_app_list(void) {
             snprintf(path, sizeof path, "%s/%s/Library/Caches/%s", daemons, entry->d_name, notes[i]);
             left += unlink(host_path(path)) == 0;
         }
-        if (!left) continue;
+        // Which of the services' folders is lsd's? The one with the list.
+        bool has_list = false, current = false;
+        snprintf(path, sizeof path, "%s/%s/Library/Caches", daemons, entry->d_name);
+        DIR *caches = opendir(host_path(path));
+        for (struct dirent *file; caches && (file = readdir(caches));)
+            has_list |= strncmp(file->d_name, "com.apple.LaunchServices-", 25) == 0 && strstr(file->d_name, ".csstore");
+        if (caches) closedir(caches);
+        snprintf(path, sizeof path, "%s/%s/Library/Caches/brew.list-version", daemons, entry->d_name);
+        char version[8] = "";
+        int note = open(host_path(path), O_RDONLY);
+        if (note >= 0) { current = read(note, version, sizeof version - 1) > 0 && strcmp(version, APP_LIST_VERSION) == 0; close(note); }
+        if (!left && (!has_list || current)) continue;
+        note = open(host_path(path), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (note >= 0) { write(note, APP_LIST_VERSION, strlen(APP_LIST_VERSION)); close(note); }
         snprintf(path, sizeof path, "%s/%s/Library/Caches/com.apple.launchservices.recreate", daemons, entry->d_name);
         const int fd = open(host_path(path), O_WRONLY | O_CREAT, 0644);
-        ik_log("the list of apps was left unfinished, lsd makes a new one: %s\n", fd < 0 ? strerror(errno) : "ok");
+        ik_log("the list of apps %s, lsd makes a new one: %s\n", left ? "was left unfinished" : "is of an older Brew",
+               fd < 0 ? strerror(errno) : "ok");
         if (fd >= 0) close(fd);
     }
     if (folder) closedir(folder);

@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -178,6 +179,16 @@ int main(void) {
         NSString *back = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&error];
         if (![back isEqualToString:line]) { say("app: read back failed\n"); return 2; }
         say("app: file round trip ok\n");
+
+        // lsd asks this about every app, and SpringBoard does not find those that do not fit.
+        struct { int type, subtype; } kind = { 0x0100000C, 2 }; // arm64e
+        int grade = 0;
+        size_t room = sizeof grade;
+        if (sysctlbyname("kern.grade_cputype", &grade, &room, &kind, sizeof kind) || grade < 1) {
+            say("app: nobody knows whether a program fits this device\n");
+            return 40;
+        }
+        say("app: programs for this device fit\n");
 
         int value = 21;
         pthread_t thread;
