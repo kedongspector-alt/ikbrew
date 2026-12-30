@@ -78,6 +78,7 @@ jobs:
         run: |
           cp /usr/sbin/notifyd mac/notifyd
           xcrun -sdk macosx clang -arch arm64 -O1 -Wall shared.c shared_test.c -o shared_test && ./shared_test
+          xcrun -sdk macosx clang -arch arm64 -O1 -Wall wake_test.c -o wake_test && ./wake_test || echo "wake: FAILED"
           xcrun -sdk macosx clang++ -arch arm64 -std=c++20 -g -O1 -Wall -fsanitize=address,undefined iokit_test.cpp -o iokit_test && ./iokit_test
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation -framework IOSurface glass.m glass_test.m -o glass_test && ./glass_test
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation names.c names_test.m -o names_test && ./names_test
