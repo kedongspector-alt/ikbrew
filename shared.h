@@ -6,7 +6,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define SH_NOTES    4096
+#define SH_NOTES    16384
+#define SH_QUEUE    1024 // iOS lets no more messages than this wait at a port
 #define SH_SETS     2048 // names of ports, in sets of eight
 #define SH_WAYS     8
 #define SH_PORTS    8    // ports one message is followed with
@@ -47,7 +48,7 @@ typedef struct {
     uint32_t lock, turn, age; // turn: how often the lock was taken
     int32_t family[SH_FAMILY]; // iOS's numbers of Brew's own processes
     uint32_t token[SH_FAMILY][8]; // and how iOS stamps their messages; all 0 until known
-    uint32_t next_note, sent;
+    uint32_t first_free, top, sent; // notes from `top` on are free, and none is before first_free
     uint64_t waiting[SH_NOTES]; // the port of each note in use, 0 if free: quick to search
     sh_note notes[SH_NOTES];
     sh_name names[SH_SETS][SH_WAYS];

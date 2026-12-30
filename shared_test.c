@@ -120,6 +120,25 @@ int main(void) {
     sh_send(s, 10, 1022, &(sh_message){ .to = 0x503, .id = 79, .size = 24 });
     CHECK("when full", sh_receive(s, 10, &(sh_message){ .to = 0x503, .id = 79, .size = 24 }), 1022);
 
+    // Programs that write to iOS's log fill every place again and again. A message that waits
+    // for a busy program meanwhile keeps its sender, and so do as many as fit in its queue.
+    for (uint32_t i = 0; i < 1000; i++) sh_send(s, 10, i % 2 ? 1022 : 1033, &(sh_message){ .to = 0x703, .id = 80, .size = 24 });
+    for (uint32_t i = 0; i < 200000; i++)
+        sh_send(s, 10, 1068, &(sh_message){ .to = 0xa0003 + 0x100 * (i % 7 ? 0 : i % 12), .id = 0x10000000, .size = 500 });
+    for (uint32_t i = 0; i < 1000; i++) {
+        const int from = sh_receive(s, 20, &(sh_message){ .to = 0xb03, .id = 80, .size = 24, .real = 10 });
+        if (from == (i % 2 ? 1022 : 1033)) continue;
+        CHECK("behind a flood", from, i % 2 ? 1022 : 1033);
+        break;
+    }
+    int used = 0;
+    for (int i = 0; i < SH_NOTES; i++) {
+        used += s->waiting[i] != 0;
+        if (s->waiting[i] && i >= (int)s->top) { CHECK("a note above the top", i, 0); break; }
+        if (!s->waiting[i] && i < (int)s->first_free) { CHECK("a free place before the first", i, 0); break; }
+    }
+    CHECK("places in use", used > SH_QUEUE && used <= SH_NOTES, true);
+
     // More names than there is room for: the newest survive, and the one in use.
     uint64_t service = sh_identity(s, 20, 0xb03);
     for (uint32_t i = 1; i <= 100000; i++) {

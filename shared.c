@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "shared.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -144,7 +145,7 @@ static void may_be_swapped(sh_state *s, uint64_t one, uint64_t other) {
 // The note of a message that was received on `port`: the one sent first.
 static int note_for(const sh_state *s, uint64_t port, const sh_message *m) {
     int at = -1, near = -1; // near: all but the size, which iOS may change on the way
-    for (int k = 0; k < SH_NOTES; k++) {
+    for (int k = 0; k < (int)s->top; k++) {
         if (s->waiting[k] != port || s->notes[k].id != m->id || (m->real && s->notes[k].real != m->real)) continue;
         int *best = s->notes[k].size == m->size ? &at : &near;
         if (*best < 0 || (int32_t)(s->notes[k].order - s->notes[*best].order) < 0) *best = k;
@@ -152,18 +153,55 @@ static int note_for(const sh_state *s, uint64_t port, const sh_message *m) {
     return at < 0 ? near : at;
 }
 
+static void drop(sh_state *s, uint32_t at) {
+    s->waiting[at] = 0;
+    if (at < s->first_free) s->first_free = at;
+    while (s->top && !s->waiting[s->top - 1]) s->top--;
+}
+
+static int by_age(const void *a, const void *b) {
+    const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+// All places are taken. Messages for iOS's own services are never seen to arrive and keep
+// theirs: a program that writes to iOS's log does so thousands of times. Of the port most
+// notes are for, those go that are too old to be waiting still. The others stay: one of
+// them may be a message to a program that has not come to look for a while.
+static void make_room(sh_state *s) {
+    static uint32_t ages[SH_NOTES]; // too much for a guest's stack; only used with the lock held
+    static uint16_t crowd[1024];
+    memset(crowd, 0, sizeof crowd);
+    uint32_t most = 0, lead = 0, count = 0;
+    uint64_t port = 0;
+#define CROWD(p) (uint32_t)(((p) * 0x9E3779B97F4A7C15ull) >> 54)
+    for (uint32_t k = 0; k < s->top; k++)
+        if (s->waiting[k] && ++crowd[CROWD(s->waiting[k])] > crowd[most]) most = CROWD(s->waiting[k]);
+    for (uint32_t k = 0; k < s->top; k++) { // ports that share a place in `crowd`: the one with the majority
+        if (!s->waiting[k] || CROWD(s->waiting[k]) != most) continue;
+        if (!lead) port = s->waiting[k];
+        if (s->waiting[k] == port) lead++; else lead--;
+    }
+#undef CROWD
+    for (uint32_t k = 0; k < s->top; k++)
+        if (s->waiting[k] == port) ages[count++] = s->sent - s->notes[k].order;
+    if (!count) return;
+    qsort(ages, count, sizeof ages[0], by_age);
+    const uint32_t limit = count > SH_QUEUE ? ages[SH_QUEUE] : ages[count - 1]; // from this age on
+    for (uint32_t k = s->top; k-- > 0;)
+        if (s->waiting[k] == port && s->sent - s->notes[k].order >= limit) drop(s, k);
+}
+
 int sh_send(sh_state *s, int me, int pid, const sh_message *m) {
     take(s);
-    // A free place first: messages for iOS's own services are never seen to arrive
-    // and keep theirs, while one on its way to a guest must not lose its place.
-    int at = -1, oldest = 0;
-    for (uint32_t i = 0; i < SH_NOTES && at < 0; i++) {
-        uint32_t k = (s->next_note + i) % SH_NOTES;
-        if (!s->waiting[k]) at = (int)k;
-        else if ((int32_t)(s->notes[k].order - s->notes[oldest].order) < 0) oldest = (int)k;
+    uint32_t at = s->first_free;
+    while (at < SH_NOTES && s->waiting[at]) at++;
+    if (at == SH_NOTES) {
+        make_room(s);
+        for (at = s->first_free; at < SH_NOTES - 1 && s->waiting[at];) at++;
     }
-    if (at < 0) at = oldest;
-    s->next_note = (uint32_t)at + 1;
+    s->first_free = at + 1;
+    if (at >= s->top) s->top = at + 1;
     sh_note *n = &s->notes[at];
     uint64_t port = identity(s, key_of(me, m->to), true);
     n->reply = m->reply ? identity(s, key_of(me, m->reply), m->reply_once) : 0;
@@ -176,13 +214,13 @@ int sh_send(sh_state *s, int me, int pid, const sh_message *m) {
     n->order = s->sent++;
     s->waiting[at] = port;
     release(s);
-    return at;
+    return (int)at;
 }
 
 void sh_forget(sh_state *s, int note) {
     if (note < 0) return;
     take(s);
-    s->waiting[note] = 0;
+    drop(s, (uint32_t)note);
     release(s);
 }
 
@@ -198,8 +236,8 @@ int sh_receive(sh_state *s, int me, const sh_message *m) {
     if (at >= 0) {
         sh_note *found = &s->notes[at];
         pid = found->pid;
-        s->waiting[at] = 0;
-        for (int k = 0; found->reply && k < SH_NOTES; k++)
+        drop(s, (uint32_t)at);
+        for (int k = 0; found->reply && k < (int)s->top; k++)
             if (s->waiting[k] == port && s->notes[k].id == m->id) may_be_swapped(s, found->reply, s->notes[k].reply);
         if (m->reply && found->reply) put(s, key_of(me, m->reply), found->reply, m->reply_once);
         for (uint32_t i = 0; i < m->count && i < found->count; i++)
