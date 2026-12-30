@@ -81,11 +81,12 @@ jobs:
           xcrun -sdk macosx clang++ -arch arm64 -std=c++20 -g -O1 -Wall -fsanitize=address,undefined iokit_test.cpp -o iokit_test && ./iokit_test
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation -framework IOSurface glass.m glass_test.m -o glass_test && ./glass_test
           xcrun -sdk macosx clang -arch arm64 -fobjc-arc -O1 -Wall -framework Foundation names.c names_test.m -o names_test && ./names_test
-          ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho || { echo "--- dyld"; tail -700 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
-          grep -aE 'app: speed|cache copy|gaps between' trace.txt | sed 's/^/jumps: /'
-          ./app_mac.macho 2>&1 | grep 'app: speed' | sed 's/^/without Brew: /' || true
-          IK_TRAPS=1 ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho > /dev/null 2>&1 || echo "traps: FAILED"
-          grep -aE 'app: speed|cache copy' trace.txt | sed 's/^/traps: /'
+          set -o pipefail
+          ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho 2>&1 | tee jumps.log || { echo "--- dyld"; tail -700 trace.txt; sleep 8; python3 tools/crash_report.py; echo "--- probe"; exit 1; }
+          # The same with a trap for every thread pointer read, and without Brew, to compare.
+          IK_TRAPS=1 ./test_host guest.macho hello.macho app_mac.macho gfx_mac.macho mac/parent.macho > traps.log 2>&1 || echo "traps: FAILED"
+          ./app_mac.macho > alone.log 2>&1 || true
+          for how in jumps traps alone; do grep -aE 'app: speed|cache copy|gaps between' $how.log | sort -u | sed "s/^/$how: /" || true; done
       - name: Show pictures on the display
         timeout-minutes: 2
         run: |
