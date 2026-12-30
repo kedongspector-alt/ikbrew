@@ -1064,11 +1064,31 @@ static whereabouts *my_whereabouts(void) {
     return t_whereabouts;
 }
 
+// What launchd gave out for which service, so that the log can say whose answer is waited for.
+static struct { _Atomic uint32_t port; char name[64]; } g_given[1024];
+static _Atomic uint32_t g_given_count;
+
+static void note_given(uint32_t port, const char *name) {
+    const uint32_t at = atomic_fetch_add(&g_given_count, 1) % 1024;
+    g_given[at].port = 0; // not to be read while it changes
+    strlcpy(g_given[at].name, name, sizeof g_given[at].name);
+    g_given[at].port = port;
+}
+
+static const char *given_name(uint32_t port) {
+    const uint32_t count = g_given_count;
+    for (uint32_t i = 1; port && i <= count && i <= 1024; i++) // the newest first: names of ports are used again
+        if (g_given[(count - i) % 1024].port == port) return g_given[(count - i) % 1024].name;
+    return NULL;
+}
+
 static void log_whereabout(const whereabouts *w, double seconds) {
     if (w->inside) {
         if (w->call == 368) return; // a worker without work
-        ik_log("[%d] waits for %.1f s in call %lld(0x%llx, 0x%llx, 0x%llx, 0x%llx)\n", w->number, seconds, (long long)w->call,
-               (unsigned long long)w->x[0], (unsigned long long)w->x[1], (unsigned long long)w->x[2], (unsigned long long)w->x[3]);
+        const char *service = w->call == -47 || w->call == -31 ? given_name((uint32_t)w->x[3]) : NULL;
+        ik_log("[%d] waits for %.1f s in call %lld(0x%llx, 0x%llx, 0x%llx, 0x%llx)%s%s\n", w->number, seconds, (long long)w->call,
+               (unsigned long long)w->x[0], (unsigned long long)w->x[1], (unsigned long long)w->x[2], (unsigned long long)w->x[3],
+               service ? " for " : "", service ? service : "");
         ik_log_stack(w->lr, w->fp);
         return;
     }
@@ -2274,20 +2294,66 @@ static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
 // The names that programs find services by, from iOS's own descriptions, and whether
 // the program behind each is in Brew's folder. Filled in before launchd starts.
 static void copy_text(CFTypeRef value, char *to, size_t room);
-typedef struct { char *name; bool runs; } offered;
+typedef struct { char *name; bool runs, job; } offered; // job: it is in the folder of LaunchDaemons, too
 static offered *g_offered;
 static size_t g_offered_count;
 
 static int by_name(const void *a, const void *b) {
     const offered *one = a, *other = b;
     int order = strcmp(one->name, other->name);
-    return order ? order : other->runs - one->runs; // one that runs comes first
+    return order ? order : 2 * (other->runs - one->runs) + other->job - one->job; // one that runs comes first
+}
+
+static size_t g_offered_room;
+static void offer(const char *name, bool runs, bool job) {
+    if (g_offered_count == g_offered_room) {
+        offered *larger = realloc(g_offered, (g_offered_room + 4096) * sizeof *larger);
+        if (!larger) return;
+        g_offered = larger;
+        g_offered_room += 4096;
+    }
+    char *copy = strdup(name);
+    if (copy) g_offered[g_offered_count++] = (offered){ copy, runs, job };
+}
+
+// launchd's own list describes more services than that folder: those of frameworks and apps
+// as well, such as the one behind the status bar. Descriptions lie a few levels deep in it.
+static void offer_described(CFTypeRef value, int depth);
+static void offer_each(const void *key, const void *value, void *context) {
+    (void)key;
+    offer_described(value, *(int *)context);
+}
+static void offer_described(CFTypeRef value, int depth) {
+    if (!value || CFGetTypeID(value) != CFDictionaryGetTypeID()) return;
+    CFDictionaryRef names = CFDictionaryGetValue(value, CFSTR("MachServices"));
+    if (!names || CFGetTypeID(names) != CFDictionaryGetTypeID()) {
+        if (depth) CFDictionaryApplyFunction(value, offer_each, &(int){ depth - 1 });
+        return;
+    }
+    char program[256] = "", path[1100];
+    CFArrayRef list = CFDictionaryGetValue(value, CFSTR("ProgramArguments"));
+    copy_text(CFDictionaryGetValue(value, CFSTR("Program")), program, sizeof program);
+    if (!program[0] && list && CFGetTypeID(list) == CFArrayGetTypeID() && CFArrayGetCount(list))
+        copy_text(CFArrayGetValueAtIndex(list, 0), program, sizeof program);
+    const char *slash = strrchr(g_main_path, '/');
+    snprintf(path, sizeof path, "%.*s%s", (int)(slash ? slash + 1 - g_main_path : 0), g_main_path, program[0] == '/' ? strrchr(program, '/') + 1 : "");
+    const bool runs = program[0] == '/' && access(path, R_OK) == 0 && (g_with_shell || strcmp(strrchr(program, '/'), "/SpringBoard") != 0);
+    const CFIndex count = CFDictionaryGetCount(names);
+    const void **keys = count ? calloc((size_t)count, sizeof *keys) : NULL;
+    if (keys) CFDictionaryGetKeysAndValues(names, keys, NULL);
+    for (CFIndex i = 0; keys && i < count; i++) {
+        char name[256];
+        copy_text(keys[i], name, sizeof name);
+        if (name[0]) offer(name, runs, false);
+    }
+    free(keys);
 }
 
 static void list_offered(void) {
     DIR *folder = opendir("/System/Library/LaunchDaemons");
     const char *slash = strrchr(g_main_path, '/');
-    size_t stem = slash ? (size_t)(slash + 1 - g_main_path) : 0, room = 0, count = 0;
+    size_t stem = slash ? (size_t)(slash + 1 - g_main_path) : 0;
+    while (g_offered_count) free(g_offered[--g_offered_count].name);
     static uint8_t bytes[1u << 16];
     for (struct dirent *entry; folder && (entry = readdir(folder));) {
         char path[1100], program[256] = "";
@@ -2313,24 +2379,16 @@ static void list_offered(void) {
             copy_text(CFDictionaryGetValue(plist, CFSTR("Label")), label, sizeof label);
         CFIndex more = names ? CFDictionaryGetCount(names) : 0;
         const void **keys = more ? calloc((size_t)more, sizeof *keys) : NULL;
-        if (count + (size_t)more + 1 > room) {
-            offered *larger = realloc(g_offered, (room = 2 * (count + (size_t)more + 1)) * sizeof *larger);
-            if (!larger) { free(keys); keys = NULL; room = count; } else g_offered = larger;
-        }
         snprintf(path, sizeof path, "%.*s%s", (int)stem, g_main_path, program[0] == '/' ? strrchr(program, '/') + 1 : "");
         const bool runs = program[0] == '/' && access(path, R_OK) == 0 &&
                           (g_with_shell || strcmp(strrchr(program, '/'), "/SpringBoard") != 0);
-        if (label[0] && program[0] == '/' && count < room) {
-            char *copy = strdup(label);
-            if (copy) g_offered[count++] = (offered){ copy, runs };
-        }
+        if (label[0] && program[0] == '/') offer(label, runs, true);
         if (keys && program[0] == '/') {
             CFDictionaryGetKeysAndValues(names, keys, NULL);
             for (CFIndex i = 0; i < more; i++) {
                 char name[256];
                 copy_text(keys[i], name, sizeof name);
-                char *copy = name[0] ? strdup(name) : NULL;
-                if (copy) g_offered[count++] = (offered){ copy, runs };
+                if (name[0]) offer(name, runs, true);
             }
         }
         free(keys);
@@ -2338,6 +2396,21 @@ static void list_offered(void) {
         if (data) CFRelease(data);
     }
     if (folder) closedir(folder);
+    const size_t jobs = g_offered_count;
+    struct stat st;
+    int whole = open(SERVICE_LIST, O_RDONLY);
+    uint8_t *all = whole >= 0 && fstat(whole, &st) == 0 && st.st_size > 0 && st.st_size < 1 << 26 ? malloc((size_t)st.st_size) : NULL;
+    if (all && pread(whole, all, (size_t)st.st_size, 0) == st.st_size) {
+        CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, all, st.st_size, kCFAllocatorNull);
+        CFPropertyListRef plist = data ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
+        offer_described(plist, 3);
+        if (plist) CFRelease(plist);
+        if (data) CFRelease(data);
+    }
+    free(all);
+    if (whole >= 0) close(whole);
+    ik_log("services: %zu names are described in the folder, %zu in launchd's list\n", jobs, g_offered_count - jobs);
+    const size_t count = g_offered_count;
     if (count) qsort(g_offered, count, sizeof *g_offered, by_name);
     size_t kept = 0, run = 0;
     for (size_t i = 0; i < count; i++) {
@@ -2411,9 +2484,17 @@ static bool is_unserved(const char *name) {
     for (size_t low = 0, high = g_offered_count; low < high;) {
         size_t middle = (low + high) / 2;
         int order = strcmp(key.name, g_offered[middle].name);
-        if (!order) return !g_offered[middle].runs;
+        // What only launchd's list has is refused to SpringBoard, which waits for some of it with
+        // its first thread. The others have always asked for it and got on.
+        if (!order) return !g_offered[middle].runs && (g_offered[middle].job || P->shell);
         if (order < 0) high = middle; else low = middle + 1;
     }
+    // Should launchd's list not be readable: those SpringBoard is known to wait for.
+    static const char *const status[] = {
+        "com.apple.systemstatus", "com.apple.systemstatus.publisher", "com.apple.systemstatus.activityattribution",
+        "com.apple.posterboardservices.services", "com.apple.coremedia.cameraviewfinder", "com.apple.assistant.domain.system.service",
+    };
+    for (size_t i = 0; P->shell && i < sizeof status / sizeof status[0]; i++) if (strcmp(name, status[i]) == 0) return true;
     return false;
 }
 
@@ -3327,6 +3408,7 @@ static void handle_syscall(ik_frame *f) {
             uint32_t which = 0; // of task_get_special_port, after its header and NDR record
             struct { uint64_t from; uint32_t size; bool wanted; } noted = { 0 };
             uint64_t receives_at = 0, renamed = 0;
+            char wanted_name[64] = ""; // the service this asks launchd for
             char last = 0; // the letter that was changed
             uint64_t lent = 0, guest_pid = 0, own_port = f->x[3];
             bool aside = false; // sent to iOS's launchd as it is
@@ -3338,6 +3420,11 @@ static void handle_syscall(ik_frame *f) {
                 // its own, {send from, receive into, send size, receive room}.
                 struct { uint64_t from, into; uint32_t size, room; } vector = { message, 0, (uint32_t)(f->x[2] >> 32), 0 };
                 bool vectored = (f->x[1] & 0x100000000ull) && copy_in(&vector, message, sizeof vector);
+                if ((f->x[1] & 1) && !P->first_process && (request_id == XPC_FIND || request_id == XPC_LOOK_UP)) {
+                    uint8_t request[512];
+                    if (vector.size > sizeof request || !copy_in(request, vector.from, vector.size) ||
+                        !service_name(request, vector.size, wanted_name, sizeof wanted_name)) wanted_name[0] = 0;
+                }
                 if ((f->x[1] & 1) && !P->first_process && request_id == XPC_FIND &&
                     (lent = lend_compiler(vector.from, vector.size, &guest_pid))) {
                     f->x[3] = (own_port & ~0xFFFFFFFFull) | bootstrap_port;
@@ -3394,6 +3481,11 @@ static void handle_syscall(ik_frame *f) {
             if (renamed && copy_in(&now, renamed, 1) && now == '?') copy_out(renamed, &last, 1); // unless the answer is there
             if (note >= 0 && f->x[0] >= 0x10000001 && f->x[0] < 0x10004000) forget_send(note); // not sent
             if (receives_at && !f->x[0]) correct_received(receives_at);
+            if (wanted_name[0] && receives_at && !f->x[0]) {
+                struct { mach_msg_header_t head; mach_msg_body_t body; mach_msg_port_descriptor_t port; } answer;
+                if (copy_in(&answer, receives_at, sizeof answer) && (answer.head.msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
+                    answer.body.msgh_descriptor_count && answer.port.type == MACH_MSG_PORT_DESCRIPTOR) note_given(answer.port.name, wanted_name);
+            }
             if (renamed && t_bright && !f->x[0]) keep_refusal(receives_at);
             if (request_id == 2862 && !f->x[0] && !(f->x[1] & 0x100000000ull)) iokit_opened(f, own_port, message);
             if (request_id == XPC_CHECK_IN && P->managed && !P->first_process && !f->x[0]) {
