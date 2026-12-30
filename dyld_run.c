@@ -1118,21 +1118,49 @@ static whereabouts *my_whereabouts(void) {
 }
 
 // What launchd gave out for which service, so that the log can say whose answer is waited for.
-static struct { _Atomic uint32_t port; char name[64]; } g_given[1024];
+// A connection to a service has a port of its own, sent there with the first message.
+typedef struct { _Atomic uint32_t port; uint32_t service; char name[64]; } handed_out;
+static handed_out g_given[1024];
 static _Atomic uint32_t g_given_count;
 
-static void note_given(uint32_t port, const char *name) {
+static void note_given(uint32_t port, uint32_t service, const char *name) {
     const uint32_t at = atomic_fetch_add(&g_given_count, 1) % 1024;
     g_given[at].port = 0; // not to be read while it changes
+    g_given[at].service = service;
     strlcpy(g_given[at].name, name, sizeof g_given[at].name);
     g_given[at].port = port;
 }
 
-static const char *given_name(uint32_t port) {
+static const handed_out *find_given(uint32_t port) {
     const uint32_t count = g_given_count;
     for (uint32_t i = 1; port && i <= count && i <= 1024; i++) // the newest first: names of ports are used again
-        if (g_given[(count - i) % 1024].port == port) return g_given[(count - i) % 1024].name;
+        if (g_given[(count - i) % 1024].port == port) return &g_given[(count - i) % 1024];
     return NULL;
+}
+
+static const char *given_name(uint32_t port) {
+    const handed_out *found = find_given(port);
+    return found ? found->name : NULL;
+}
+
+// Names of services, in the order they came up.
+typedef struct { _Atomic int count; char names[256][64]; } name_list;
+static name_list g_offering, g_hung_up; // offered by a program in here; given up on by Brew
+
+static bool is_listed(const name_list *list, const char *name) {
+    const int count = list->count;
+    for (int i = 0; i < count && i < 256; i++) if (strncmp(list->names[i], name, 63) == 0) return true;
+    return false;
+}
+
+static void add_name(name_list *list, const char *name) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if (list->count < 256 && !is_listed(list, name)) {
+        strlcpy(list->names[list->count], name, sizeof list->names[0]);
+        list->count++; // only now may it be read
+    }
+    pthread_mutex_unlock(&lock);
 }
 
 static void log_whereabout(const whereabouts *w, double seconds) {
@@ -2171,6 +2199,8 @@ static bool service_syscall(ik_frame *f, int64_t num) {
 // answers with id 0x20000000 and a dictionary {"port": <receive right>}. The
 // layouts below were captured from a successful check-in on macOS 2026.
 #define XPC_CHECK_IN 0x400000ceu
+#define XPC_OFFER    0x40000325u // the same for connections between programs
+#define XPC_HELLO    0x77303074u // the first message to a service: it brings the connection's port
 #define XPC_LOOK_UP  0x400000cfu
 #define XPC_FIND     0x40000324u // the same for connections between programs
 // The options launchd creates the port of a domain with, seen on 23C55.
@@ -2367,7 +2397,7 @@ static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
 // The names that programs find services by, from iOS's own descriptions, and whether
 // the program behind each is in Brew's folder. Filled in before launchd starts.
 static void copy_text(CFTypeRef value, char *to, size_t room);
-typedef struct { char *name; bool runs, job; } offered; // job: it is in the folder of LaunchDaemons, too
+typedef struct { char *name; bool runs, job, own; } offered; // job: it is in the folder of LaunchDaemons, too; own: SpringBoard's
 static offered *g_offered;
 static size_t g_offered_count;
 
@@ -2378,7 +2408,7 @@ static int by_name(const void *a, const void *b) {
 }
 
 static size_t g_offered_room;
-static void offer(const char *name, bool runs, bool job) {
+static void offer(const char *name, const char *program, bool runs, bool job) {
     if (g_offered_count == g_offered_room) {
         offered *larger = realloc(g_offered, (g_offered_room + 4096) * sizeof *larger);
         if (!larger) return;
@@ -2386,7 +2416,7 @@ static void offer(const char *name, bool runs, bool job) {
         g_offered_room += 4096;
     }
     char *copy = strdup(name);
-    if (copy) g_offered[g_offered_count++] = (offered){ copy, runs, job };
+    if (copy) g_offered[g_offered_count++] = (offered){ copy, runs, job, strcmp(strrchr(program, '/'), "/SpringBoard") == 0 };
 }
 
 // launchd's own list describes more services than that folder: those of frameworks and apps
@@ -2417,7 +2447,7 @@ static void offer_described(CFTypeRef value, int depth) {
     for (CFIndex i = 0; keys && i < count; i++) {
         char name[256];
         copy_text(keys[i], name, sizeof name);
-        if (name[0]) offer(name, runs, false);
+        if (name[0] && program[0] == '/') offer(name, program, runs, false);
     }
     free(keys);
 }
@@ -2455,13 +2485,13 @@ static void list_offered(void) {
         snprintf(path, sizeof path, "%.*s%s", (int)stem, g_main_path, program[0] == '/' ? strrchr(program, '/') + 1 : "");
         const bool runs = program[0] == '/' && access(path, R_OK) == 0 &&
                           (g_with_shell || strcmp(strrchr(program, '/'), "/SpringBoard") != 0);
-        if (label[0] && program[0] == '/') offer(label, runs, true);
+        if (label[0] && program[0] == '/') offer(label, program, runs, true);
         if (keys && program[0] == '/') {
             CFDictionaryGetKeysAndValues(names, keys, NULL);
             for (CFIndex i = 0; i < more; i++) {
                 char name[256];
                 copy_text(keys[i], name, sizeof name);
-                if (name[0]) offer(name, runs, true);
+                if (name[0]) offer(name, program, runs, true);
             }
         }
         free(keys);
@@ -2538,6 +2568,16 @@ static bool refused_before(ik_frame *f) {
     return true;
 }
 
+static const offered *find_offered(const char *name) {
+    for (size_t low = 0, high = g_offered_count; low < high;) {
+        const size_t middle = (low + high) / 2;
+        const int order = strcmp(name, g_offered[middle].name);
+        if (!order) return &g_offered[middle];
+        if (order < 0) high = middle; else low = middle + 1;
+    }
+    return NULL;
+}
+
 // Whether a program that looks for `name` would wait forever for an answer: the
 // service is one of iOS's, and Brew has only a stand-in for it.
 static bool is_unserved(const char *name) {
@@ -2553,22 +2593,72 @@ static bool is_unserved(const char *name) {
         "com.apple.logd", "com.apple.logd.events", "com.apple.diagnosticd",
     };
     for (size_t i = 0; i < sizeof quiet / sizeof quiet[0]; i++) if (strcmp(name, quiet[i]) == 0) return false;
-    const offered key = { (char *)name, true };
-    for (size_t low = 0, high = g_offered_count; low < high;) {
-        size_t middle = (low + high) / 2;
-        int order = strcmp(key.name, g_offered[middle].name);
-        // What only launchd's list has is refused to SpringBoard, which waits for some of it with
-        // its first thread. The others have always asked for it and got on.
-        if (!order) return !g_offered[middle].runs && (g_offered[middle].job || P->shell);
-        if (order < 0) high = middle; else low = middle + 1;
-    }
-    // Should launchd's list not be readable: those SpringBoard is known to wait for.
+    // SpringBoard waits with its first thread for what fills the status bar. Its own description
+    // names these services as well, but it is systemstatusd that launchd starts for them.
     static const char *const status[] = {
         "com.apple.systemstatus", "com.apple.systemstatus.publisher", "com.apple.systemstatus.activityattribution",
+        // and should launchd's list not be readable:
         "com.apple.posterboardservices.services", "com.apple.coremedia.cameraviewfinder", "com.apple.assistant.domain.system.service",
     };
     for (size_t i = 0; P->shell && i < sizeof status / sizeof status[0]; i++) if (strcmp(name, status[i]) == 0) return true;
-    return false;
+    if (P->shell && is_listed(&g_hung_up, name)) return true;
+    // What only launchd's list has is refused to SpringBoard. The others have always asked for
+    // it and got on.
+    const offered *found = find_offered(name);
+    return found && !found->runs && (found->job || P->shell);
+}
+
+// Ends the waits of SpringBoard's threads that nobody is ever going to end: for a service that
+// no program in here offers. launchd keeps what is sent to it for a program that is only a
+// stand-in. Thrown away, the connection's port goes with it, and libxpc takes that for a
+// service that has quit, which Apple's programs are used to. Refused from then on.
+#define PATIENCE 8000000000ull // ns
+static void drop_message(mach_msg_header_t *message) {
+    if (message->msgh_bits & MACH_MSGH_BITS_COMPLEX) {
+        const mach_msg_body_t *body = (const mach_msg_body_t *)(message + 1);
+        uint8_t *at = (uint8_t *)(body + 1);
+        for (mach_msg_size_t i = 0; i < body->msgh_descriptor_count; i++) {
+            mach_msg_port_descriptor_t *one = (mach_msg_port_descriptor_t *)at;
+            if (one->type == MACH_MSG_PORT_DESCRIPTOR && one->disposition == MACH_MSG_TYPE_PORT_RECEIVE && one->name) {
+                // A guarded one ends the program that gives it back without its guard.
+                mach_port_guard_info_t guard = { 0 };
+                mach_msg_type_number_t words = MACH_PORT_GUARD_INFO_COUNT;
+                if (mach_port_get_attributes(mach_task_self(), one->name, MACH_PORT_GUARD_INFO, (mach_port_info_t)&guard, &words) == KERN_SUCCESS &&
+                    guard.mpgi_guard) mach_port_destruct(mach_task_self(), one->name, 0, guard.mpgi_guard);
+                else mach_port_mod_refs(mach_task_self(), one->name, MACH_PORT_RIGHT_RECEIVE, -1);
+                one->name = MACH_PORT_NULL;
+            }
+            at += one->type == MACH_MSG_PORT_DESCRIPTOR ? sizeof(mach_msg_port_descriptor_t) : sizeof(mach_msg_ool_descriptor_t);
+        }
+    }
+    mach_msg_destroy(message);
+}
+
+static void hang_up(void) {
+    static union { mach_msg_header_t head; uint8_t bytes[1u << 16]; } message; // one thread only
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < 512; i++) {
+        const whereabouts *w = &g_whereabouts[i];
+        const uint64_t since = w->since;
+        if (!w->taken || !w->inside || w->call != -47 || !since || now < since || now - since < PATIENCE ||
+            w->number < 2 || w->number > g_process_count || !g_processes[w->number - 1]->shell) continue;
+        const handed_out *to = find_given((uint32_t)w->x[3]);
+        if (!to || is_listed(&g_offering, to->name)) continue;
+        const offered *described = find_offered(to->name);
+        if (described && described->runs && !described->own) continue; // it takes its time to start
+        const mach_port_t service = to->service;
+        mach_port_type_t type = 0;
+        if (mach_port_type(mach_task_self(), service, &type) != KERN_SUCCESS || !(type & MACH_PORT_TYPE_RECEIVE)) continue;
+        int thrown = 0;
+        for (kern_return_t kr = KERN_SUCCESS; thrown < 500; thrown++) {
+            kr = mach_msg(&message.head, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof message, service, 0, MACH_PORT_NULL);
+            if (kr == MACH_MSG_SUCCESS) drop_message(&message.head);
+            else if (kr != MACH_RCV_TOO_LARGE) break; // those are gone already
+        }
+        ik_log("#### SpringBoard waited %.0f s for %s, which no program in Brew offers: Brew hung up (%d messages)\n",
+               (double)(now - since) / 1e9, to->name, thrown);
+        add_name(&g_hung_up, to->name);
+    }
 }
 
 // A stand-in never answers. So for a service that Brew does not run, launchd is asked
@@ -3493,6 +3583,18 @@ static void handle_syscall(ik_frame *f) {
                 // its own, {send from, receive into, send size, receive room}.
                 struct { uint64_t from, into; uint32_t size, room; } vector = { message, 0, (uint32_t)(f->x[2] >> 32), 0 };
                 bool vectored = (f->x[1] & 0x100000000ull) && copy_in(&vector, message, sizeof vector);
+                if ((f->x[1] & 1) && !P->first_process && request_id == XPC_HELLO && given_name((uint32_t)f->x[3])) {
+                    uint32_t ports[SH_PORTS];
+                    const uint32_t count = carried_ports(vector.from, vector.size, ports);
+                    for (uint32_t i = 0; i < count; i++)
+                        if (ports[i]) note_given(ports[i], (uint32_t)f->x[3], given_name((uint32_t)f->x[3]));
+                }
+                if ((f->x[1] & 1) && !P->first_process && (request_id == XPC_CHECK_IN || request_id == XPC_OFFER)) {
+                    uint8_t request[512];
+                    char offers[64];
+                    if (vector.size <= sizeof request && copy_in(request, vector.from, vector.size) &&
+                        service_name(request, vector.size, offers, sizeof offers)) add_name(&g_offering, offers);
+                }
                 if ((f->x[1] & 1) && !P->first_process && (request_id == XPC_FIND || request_id == XPC_LOOK_UP)) {
                     uint8_t request[512];
                     if (vector.size > sizeof request || !copy_in(request, vector.from, vector.size) ||
@@ -3557,7 +3659,7 @@ static void handle_syscall(ik_frame *f) {
             if (wanted_name[0] && receives_at && !f->x[0]) {
                 struct { mach_msg_header_t head; mach_msg_body_t body; mach_msg_port_descriptor_t port; } answer;
                 if (copy_in(&answer, receives_at, sizeof answer) && (answer.head.msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
-                    answer.body.msgh_descriptor_count && answer.port.type == MACH_MSG_PORT_DESCRIPTOR) note_given(answer.port.name, wanted_name);
+                    answer.body.msgh_descriptor_count && answer.port.type == MACH_MSG_PORT_DESCRIPTOR) note_given(answer.port.name, answer.port.name, wanted_name);
             }
             if (renamed && t_bright && !f->x[0]) keep_refusal(receives_at);
             if (request_id == 2862 && !f->x[0] && !(f->x[1] & 0x100000000ull)) iokit_opened(f, own_port, message);
@@ -5335,6 +5437,7 @@ bool ik_run_service(const char *dyld_path, const char *main_path, const char *ex
         if (i && i % 100 == 0) ik_log("---- %d s of %d ----\n", i / 10, seconds); // tells a cut off run from a quiet one
         if (i && i % 100 == 0 && service.managed) log_work();
         if (g_with_shell && i && i % 100 == 0) log_progress();
+        if (g_with_shell && i % 20 == 10) hang_up(); // every two seconds
         if ((draws || g_with_shell) && i && i % 50 == 0) {
             static int before;
             static uint64_t then;
