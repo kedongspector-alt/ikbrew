@@ -240,7 +240,8 @@ static bool is_time_zone(const char *guest) {
 static bool is_var(const char *guest) { // the /var of launchd and its programs, kept in /data/private
     return P->managed && !strstr(guest, "..") && !(P->sees_system && is_time_zone(guest)) &&
            (strncmp(guest, "/var/", 5) == 0 || strncmp(guest, "/private/var/", 13) == 0 ||
-            strncmp(guest, "/private//var/", 14) == 0); // as launchd writes one of them
+            strncmp(guest, "/private//var/", 14) == 0 || // as launchd writes one of them
+            (P->sees_system && !P->first_process && strcmp(guest, "/private/var") == 0)); // the disk with the data
 }
 
 static bool is_data(const char *guest) {
@@ -336,6 +337,58 @@ static const char *host_path(const char *guest) {
     size_t stem = strlen(cache_path());
     if (stem && strncmp(guest, cache_path(), stem) == 0 && !strstr(guest, "..")) return guest;
     return NULL;
+}
+
+// The other way round: what programs in here call the file that iOS calls `host`. `asked` is
+// the name they used, `real` what that stood for; both NULL if they had no name for it.
+// Without this, lsd notes down Brew's own folder as the disk that all apps are on. iOS gives
+// that folder another name with every install, and inside Brew it means nothing at all, so
+// from its saved list lsd did not find one app.
+static void guest_name_of(const char *host, const char *asked, const char *real, char *out, size_t room) {
+    const char *at = strncmp(host, "/private/var/", 13) == 0 ? host + 8 : host; // iOS writes both
+    static char folder[1024]; // guests have small stacks, and g_syscall_lock is held
+    if (asked && real && strcmp(strncmp(real, "/private/var/", 13) == 0 ? real + 8 : real, at) == 0) {
+        snprintf(out, room, "%s%s", strncmp(asked, "/var/", 5) == 0 ? "/private" : "", asked);
+        for (size_t n = strlen(out); n > 1 && out[n - 1] == '/'; n--) out[n - 1] = 0;
+        return;
+    }
+    strlcpy(folder, strncmp(g_main_path, "/private/var/", 13) == 0 ? g_main_path + 8 : g_main_path, sizeof folder);
+    char *slash = strrchr(folder, '/');
+    if (slash) *slash = 0;
+    const size_t n = strlen(folder);
+    if (!slash || !n || strncmp(at, folder, n) != 0 || (at[n] && at[n] != '/')) { strlcpy(out, host, room); return; }
+    at += n;
+    if (P->managed && strncmp(at, "/data/private/var", 17) == 0 && (!at[17] || at[17] == '/')) at += 5;
+    strlcpy(out, *at ? at : "/", room);
+}
+
+// Such names in the answer of getattrlist: each is at some distance from a pair of numbers
+// that tell the distance and the length.
+#define WANTS_FULL_PATH 0x08000000u // ATTR_CMN_FULLPATH
+static void rename_details(uint8_t *details, size_t size, const char *asked, const char *real) {
+    uint32_t total;
+    if (size < sizeof total) return;
+    memcpy(&total, details, sizeof total);
+    for (uint32_t at = 4; total <= size && at + 8 <= total; at += 4) {
+        int32_t away;
+        uint32_t length;
+        memcpy(&away, details + at, sizeof away);
+        memcpy(&length, details + at + 4, sizeof length);
+        if (away < 8 || (uint32_t)away >= total - at || length < 2 || length > total - at - (uint32_t)away) continue;
+        char *name = (char *)details + at + away;
+        static char ours[1024];
+        if (name[0] != '/' || strnlen(name, length) != length - 1) continue;
+        guest_name_of(name, asked, real, ours, sizeof ours);
+        const uint32_t now = (uint32_t)strlen(ours) + 1;
+        if (now > length) { // rare: ours are the shorter ones. Only the last can grow
+            const uint32_t end = (uint32_t)(at + (uint32_t)away + now + 3) & ~3u;
+            if (at + (uint32_t)away + ((length + 3) & ~3u) != total || end > size) continue;
+            memcpy(details, &end, sizeof end);
+            total = end;
+        }
+        memcpy(name, ours, now);
+        memcpy(details + at + 4, &now, sizeof now);
+    }
 }
 
 static const char *fd_path(uint64_t fd) {
@@ -3974,14 +4027,28 @@ static void handle_syscall(ik_frame *f) {
         ik_log("  path: %s\n", path ? path : "?");
         if (num == 220 && !(real = host_path(path))) { fail(f, ENOENT); return; }
         if (num != 220 && !owns_fd(a)) { fail(f, EBADF); return; }
+        static char asked[1024], stood_for[1024]; // the two above may be overwritten by the next question
+        strlcpy(asked, path ? path : "", sizeof asked);
+        const char *of = real ? real : path ? host_path(path) : NULL;
+        strlcpy(stood_for, of ? of : "", sizeof stood_for);
         const int lent = num == 220 ? lent_file(path) : LENT_NONE;
         if (lent < 0 && lent != LENT_NONE) { fail(f, -lent); return; }
+        const bool top = num == 220 && strcmp(asked, "/") == 0; // which disk iOS is on: not the one of Brew's folder
+        if (top) real = "/";
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         int result = lent >= 0 ? (int)syscall(228, lent, list, details, size, f->x[4])
                      : num == 220 ? (int)syscall(220, real, list, details, size, f->x[4])
                                   : (int)syscall((int)num, (int)a, list, details, size, f->x[4]);
+        if (top && result < 0 && (errno == EPERM || errno == EACCES)) result = (int)syscall(220, stood_for, list, details, size, f->x[4]);
 #pragma clang diagnostic pop
+        uint32_t common;
+        memcpy(&common, list + 4, sizeof common);
+        if (result >= 0 && num != 461 && (common & WANTS_FULL_PATH)) {
+            static char lent_from[1024]; // iOS names the file that was lent, which is somewhere else
+            if (lent >= 0 && fcntl(lent, F_GETPATH, lent_from) == 0) strlcpy(stood_for, lent_from, sizeof stood_for);
+            rename_details(details, size, asked, stood_for);
+        }
         if (lent >= 0) { int error = errno; close(lent); errno = error; }
         if (result < 0) fail(f, errno);
         else if (size && !copy_out(c, details, size)) fail(f, EFAULT);
@@ -4583,7 +4650,7 @@ static void ready_for_home_screen(void) {
 // the side without making anybody wait: SpringBoard then misses itself in it, which ends it.
 // With Apple's own "recreate" file lsd starts over, and who asks waits until the list is done.
 // It has to as well when Brew answers lsd's questions about the apps in another way than before.
-#define APP_LIST_VERSION "2" // 2: programs for this device are known to fit it
+#define APP_LIST_VERSION "3" // 2: programs for this device are known to fit it, 3: the disk they are on is found again
 static void renew_app_list(void) {
     static const char daemons[] = "/private/var/mobile/Containers/Data/InternalDaemon";
     static const char *const notes[] = { "com.apple.LaunchServices.dirty", "com.apple.LaunchServices.syncInterrupted", "com.apple.LaunchServices.error" };
