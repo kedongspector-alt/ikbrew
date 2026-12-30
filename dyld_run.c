@@ -2306,6 +2306,23 @@ static void *lookup_main(void *context) {
 // What an XPC message says, as far as it is text: shows who a program waits for.
 static _Thread_local bool t_asked_often; // the request at hand is for a name asked for again and again
 
+// Lines for iOS's log come in thousands, most of them again and again: backboardd's alone
+// made half a gigabyte in one run. Each is worth a few places in ours, whatever numbers are in it.
+static bool said_often(const char *text) {
+    static _Atomic uint32_t seen[8192]; // the upper half says which line, the lower how often
+    if (!strstr(text, " entryData")) return false;
+    const char *from = strchr(text, '/');
+    uint32_t mixed = 2166136261u;
+    for (const char *c = from ? from : text; *c; c++)
+        if (*c < '0' || *c > '9') mixed = (mixed ^ (uint8_t)*c) * 16777619u;
+    _Atomic uint32_t *place = &seen[mixed % 8192];
+    const uint32_t mark = mixed & 0xFFFF0000u, was = *place;
+    if ((was & 0xFFFF0000u) != mark) { *place = mark | 1; return false; }
+    if ((was & 0xFFFF) >= 40) return true;
+    *place = was + 1;
+    return false;
+}
+
 static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
     if (t_asked_often) { t_asked_often = false; return; }
     uint8_t bytes[1024];
@@ -2339,6 +2356,7 @@ static void log_request(uint64_t at, size_t size, uint32_t to, uint32_t id) {
         i += run + 1;
     }
     text[n] = 0;
+    if (said_often(text)) return;
     const bool hushed = ik_hush(false); // this much is always worth knowing
     ik_log("  process %d says to 0x%x, id 0x%x:%s\n", P->number, to, id, text);
     ik_hush(hushed);

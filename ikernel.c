@@ -89,6 +89,7 @@ static _Thread_local jmp_buf g_exit;
 static _Thread_local int g_exit_code;
 static pthread_mutex_t g_log_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static int g_trace_fd = -1;
+static uint64_t g_trace_used; // bytes written by this process
 static char g_trace_path[1024];
 static _Thread_local sigjmp_buf g_fault;
 static _Thread_local volatile sig_atomic_t g_in_guest;
@@ -114,7 +115,13 @@ void ik_log(const char *fmt, ...) {
     if (n <= 0) return;
     size_t len = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
     pthread_mutex_lock(&g_log_lock);
-    if (g_trace_fd >= 0) write(g_trace_fd, line, len);
+    // The phone has little room, and programs go on after a run has ended.
+    static const uint64_t most = 400ull << 20;
+    if (g_trace_fd >= 0 && g_trace_used < most) {
+        write(g_trace_fd, line, len);
+        g_trace_used += len;
+        if (g_trace_used >= most) write(g_trace_fd, "\n#### the log is full, nothing more is written\n", 47);
+    }
     // When full, drop the middle: the start and the end say the most.
     if (g_log_used + len >= g_log_size && g_log_size >= 65536 && len < g_log_size / 4) {
         static const char gap[] = "\n... part of the log left out ...\n";
@@ -407,6 +414,7 @@ void ik_begin_log(char *log, size_t log_size) {
 
     if (g_trace_fd >= 0) close(g_trace_fd);
     g_trace_fd = g_trace_path[0] ? open(g_trace_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644) : -1;
+    g_trace_used = 0;
     ik_log("Brew build %s\n", IK_BUILD);
 }
 
