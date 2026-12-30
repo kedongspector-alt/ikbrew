@@ -57,19 +57,15 @@ _Static_assert(IK_CALL_INPUT < IK_CALL_REGISTER && IK_CALL_LOOKUP < IK_CALL_SHOW
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
-// Guest pointers are untrusted: copy through the VM layer so a bad one is an
-// error here instead of a crash.
+// Guest pointers are untrusted: a bad one is an error here instead of a crash.
 static bool copy_in(void *to, uint64_t from, size_t len) {
-    vm_size_t got = 0;
     cache_ensure(from, len);
-    return vm_read_overwrite(mach_task_self(), (vm_address_t)from, len, (vm_address_t)to, &got)
-               == KERN_SUCCESS && got == len;
+    return ik_try_copy(to, (const void *)from, len);
 }
 
 static bool copy_out(uint64_t to, const void *from, size_t len) {
     cache_ensure(to, len);
-    return vm_write(mach_task_self(), (vm_address_t)to, (vm_offset_t)from,
-                    (mach_msg_type_number_t)len) == KERN_SUCCESS;
+    return ik_try_copy((void *)to, from, len);
 }
 
 bool ik_copy_in(void *to, uint64_t from, size_t size) { return copy_in(to, from, size); }
@@ -529,7 +525,13 @@ static const char *without_our_folder(const char *path) {
 static const char *guest_string(uint64_t at) {
     static char s[512];
     size_t n = 0;
-    while (n < sizeof s - 1 && copy_in(&s[n], at + n, 1) && s[n]) n++;
+    while (n < sizeof s - 1) { // as much as is surely there: up to the end of the page
+        const size_t page = 4096 - (size_t)((at + n) & 4095), room = sizeof s - 1 - n, part = page < room ? page : room;
+        if (!copy_in(&s[n], at + n, part)) break;
+        const char *end = memchr(&s[n], 0, part);
+        if (end) { n = (size_t)(end - s); break; }
+        n += part;
+    }
     s[n] = 0;
     if (s[0] != '/') return s;
     // Two slashes are as good as one. (CoreEmoji asks for its folder as "//System/...".)
@@ -756,7 +758,7 @@ static bool routine(ik_frame *f) {
         return false;
     }
 #ifdef IK_HOST_TEST
-    ik_log("routine %d(0x%llx, 0x%llx) done\n", num, (unsigned long long)f->x[0], (unsigned long long)f->x[1]);
+    if (num != 75 && num != 338) ik_log("routine %d(0x%llx, 0x%llx) done\n", num, (unsigned long long)f->x[0], (unsigned long long)f->x[1]);
 #endif
     g_quiet++;
     return true;

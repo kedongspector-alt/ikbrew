@@ -25,6 +25,10 @@ int ik_tsd_slot(void);
 #define IK_TSD_JUMP 12 // bytes
 void ik_write_tsd_jump(uint32_t *to, uint32_t reg, int64_t back); // `back`: bytes from `to` to where it goes on
 
+// memcpy, but false if there is no such memory. Asking the kernel to copy is a message to
+// it and back, 2 us each time, and every call of a guest hands over something.
+bool ik_try_copy(void *to, const void *from, size_t size);
+
 // Given first refusal of every fault. `context` is the ucontext_t. Returns true
 // if it dealt with it and the guest should resume.
 extern bool (*ik_fault_hook)(int sig, void *address, void *context);

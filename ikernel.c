@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -239,6 +240,25 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     signal(sig, SIG_DFL);
 }
 
+static _Atomic bool g_handles_faults;
+
+bool ik_try_copy(void *to, const void *from, size_t size) {
+    if (!g_handles_faults || ik_may_fault) { // somebody else waits for this thread's next fault
+        vm_size_t got = 0;
+        return vm_read_overwrite(mach_task_self(), (vm_address_t)from, size, (vm_address_t)to, &got) == KERN_SUCCESS && got == size;
+    }
+    bool ok = false;
+    if (sigsetjmp(ik_way_out, 0) == 0) {
+        ik_may_fault = 1;
+        atomic_signal_fence(memory_order_seq_cst); // the copy stays between these two
+        memcpy(to, from, size);
+        atomic_signal_fence(memory_order_seq_cst);
+        ok = true;
+    }
+    ik_may_fault = 0;
+    return ok;
+}
+
 static void install_fault_handler(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -249,6 +269,7 @@ static void install_fault_handler(void) {
     sigemptyset(&sa.sa_mask);
     const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, NULL);
+    g_handles_faults = true;
 }
 
 bool ik_large_addresses(void) {

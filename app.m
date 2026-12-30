@@ -18,6 +18,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -134,7 +135,8 @@ static void tell_speed(void) {
     static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
     void *page = mmap(NULL, (size_t)getpagesize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     enum { ROUNDS = 20000, CALLS = 2000 };
-    uint64_t at[6];
+    uint64_t at[7];
+    struct stat about;
     at[0] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     for (int i = 0; i < ROUNDS; i++) { os_unfair_lock_lock(&lock); os_unfair_lock_unlock(&lock); }
     at[1] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -146,10 +148,13 @@ static void tell_speed(void) {
     at[4] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     for (int i = 0; i < CALLS; i++) madvise(page, (size_t)getpagesize(), MADV_NORMAL);
     at[5] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < CALLS; i++)
+        stat("/System/Library/PrivateFrameworks/BrewTest.framework/PlugIns/BrewTestExtension.appex/en.lproj/InfoPlist.strings", &about);
+    at[6] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     munmap(page, (size_t)getpagesize());
-    char line[200];
-    snprintf(line, sizeof line, "app: speed: lock %llu ns, mutex %llu ns, malloc %llu ns, autoreleased array %llu ns, system call %llu ns\n",
-             (at[1] - at[0]) / ROUNDS, (at[2] - at[1]) / ROUNDS, (at[3] - at[2]) / ROUNDS, (at[4] - at[3]) / ROUNDS, (at[5] - at[4]) / CALLS);
+    char line[256];
+    snprintf(line, sizeof line, "app: speed: lock %llu ns, mutex %llu ns, malloc %llu ns, autoreleased array %llu ns, system call %llu ns, file check %llu ns\n",
+             (at[1] - at[0]) / ROUNDS, (at[2] - at[1]) / ROUNDS, (at[3] - at[2]) / ROUNDS, (at[4] - at[3]) / ROUNDS, (at[5] - at[4]) / CALLS, (at[6] - at[5]) / CALLS);
     say(line);
 }
 
