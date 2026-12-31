@@ -20,9 +20,11 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mig_errors.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -488,6 +490,13 @@ Value boolean(bool b) {
   return v;
 }
 
+Value data(std::string bytes) {
+  Value v;
+  v.t = Value::kData;
+  v.s = std::move(bytes);
+  return v;
+}
+
 Value dictionary(std::vector<DictEntry> entries) {
   Value v;
   v.t = Value::kDict;
@@ -934,6 +943,60 @@ int32_t display_call(uint32_t selector, const std::vector<uint64_t>& scalars, co
   }
 }
 
+// The display's backlight. backboardd's CoreBrightness finds the phone's own, but iOS does not
+// let an app read how bright it goes, and without that CoreBrightness has no display to set the
+// brightness of. So it gets this one instead. The range is the iPhone 12 Pro Max's; what is set
+// is accepted and changes nothing, least of all the phone's own brightness.
+// (That a service with `backlight-control` is all it takes was found out by iDroid,
+// tools/fwprep/registry.go, backlightService.)
+Node make_backlight() {
+  constexpr uint32_t kLeast = 4, kMiddle = 155, kMost = 1200, kUserMost = 850, kDimmed = 2;  // nits
+  const auto fixed = [](double nits) { return static_cast<uint32_t>(nits * 65536); };        // 16.16
+  const auto bytes = [](uint32_t v) { return std::string(reinterpret_cast<const char*>(&v), 4); };
+  const auto level = [](uint32_t least, uint32_t most, uint32_t now) {
+    return dictionary({{"min", number(least, 32)}, {"max", number(most, 32)}, {"value", number(now, 32)}});
+  };
+  // How bright each hundredth of the slider is: each step brighter than the last by the same part.
+  std::string steps;
+  for (int i = 0; i <= 100; ++i) steps += bytes(fixed(kLeast * std::pow(double{kMost} / kLeast, i / 100.0)));
+
+  Node light;
+  light.name = "backlight";
+  light.cls = "AppleARMBacklight";
+  light.chain = {"AppleARMBacklight", "IOService", "IORegistryEntry", "OSObject"};
+  light.own = 1;
+  light.id = 0x1FFFF0002;
+  light.props = dictionary(
+      {{"IOClass", text("AppleARMBacklight")},
+       {"IOProviderClass", text("IOPlatformDevice")},
+       {"backlight-control", boolean(true)},
+       {"new-backlight-architecture", boolean(true)},
+       {"IODisplayParameters", dictionary({{"brightness", level(0, 65536, 32768)},
+                                           {"rawBrightness", level(0, 2047, 1023)},
+                                           {"BrightnessMilliNits", level(kLeast * 1000, kMost * 1000, kMiddle * 1000)},
+                                           {"BrightnessMicroAmps", level(0, 0, 0)}})},
+       {"backlight-calibration-parameters", dictionary({{"lMinProduct", number(fixed(kLeast), 32)},
+                                                        {"lMidProduct", number(fixed(kMiddle), 32)},
+                                                        {"lMaxProduct", number(fixed(kMost), 32)},
+                                                        {"lMinPanel", number(fixed(kLeast), 32)},
+                                                        {"lMidPanel", number(fixed(kMiddle), 32)},
+                                                        {"lMaxPanel", number(fixed(kMost), 32)},
+                                                        {"current-for-mid-backlight", number(0, 32)},
+                                                        {"current-for-max-backlight", number(0, 32)},
+                                                        {"hardware-max-current-limit", number(25 << 16, 32)},
+                                                        {"milliAmps2NitsScaleFactor", number(0, 32)}})},
+       {"backlight-marketing-table", data(steps)},
+       {"user-accessible-max-nits", data(bytes(fixed(kUserMost)))},
+       {"digital-dimming-min-nits", data(bytes(fixed(kDimmed)))}});
+  return light;
+}
+
+// A file of this name in Brew's folder leaves the backlight to iOS, to compare.
+bool backlight_wanted() {
+  const char* home = getenv("HOME");
+  return !home || access((std::string(home) + "/Documents/no-backlight").c_str(), F_OK) != 0;
+}
+
 std::vector<Node> make_nodes() {
   Node display;
   display.name = "disp0";
@@ -948,7 +1011,11 @@ std::vector<Node> make_nodes() {
                               {"IOMFBDisplayExternal", boolean(false)},
                               {"IOMFBNumLayers", dictionary({{"MaxNumLayers", number(1, 32)},
                                                              {"FullFrameRequired", boolean(true)}})}});
-  return {std::move(display)};
+  std::vector<Node> nodes = {std::move(display)};
+  const bool light = backlight_wanted();
+  if (light) nodes.push_back(make_backlight());
+  ik_log("the display's backlight is %s\n", light ? "Brew's" : "left to iOS");
+  return nodes;
 }
 
 // ---- answering ----
@@ -1215,6 +1282,7 @@ void serve(uint32_t port, Object& object, const Request& rq, Reply& out) {
     case 2811: case 2878: case 2888:  // io_registry_entry_get_properties (XML), _bin, _bin_buf
       return give_property(n.props, rq.id == 2811, rd, rq.id == 2888, out);
     case 2862: {  // io_service_open_extended(task, type)
+      if (!conforms(n, "IOMobileFramebuffer")) return refuse(kIOReturnUnsupported);  // there is nothing to call
       Object o{Kind::kConnection};
       o.node = object.node;
       ik_log("  IOKit: %s is opened, type %u\n", n.name.c_str(), rd.u32());

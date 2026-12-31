@@ -274,6 +274,44 @@ int main() {
     CHECK(mach_port_deallocate(mach_task_self(), notifier) == KERN_SUCCESS && ik_power_news(IK_POWER_AWAKE) == 0);
   }
 
+  // The backlight, asked for as CoreBrightness does: by a property, without a class.
+  {
+    const std::string wanted = "<dict><key>IOPropertyMatch</key><dict><key>backlight-control</key><true/></dict></dict>";
+    a = ask(main_port, 2804, Data().cstr(wanted));
+    CHECK(a.ours && a.ports.size() == 1 && a.ports[0]);
+    a = ask(a.ports.empty() ? 0 : a.ports[0], 2802);
+    CHECK(a.ours && a.ports.size() == 1 && a.ports[0] && a.ports[0] != display);
+    const uint32_t light = a.ports.empty() ? 0 : a.ports[0];
+    CHECK(ask(light, 2801, Data().cstr("AppleARMBacklight")).u32(0) == 1);
+    CHECK(ask(light, 2801, Data().cstr("IOMobileFramebuffer")).u32(0) == 0);
+    CHECK(ask(light, 2871).u64(0) == 0x1FFFF0002);
+    const auto property = [&](const char* name) {
+      Value got;
+      const Answer found = ask(light, 2879, Data().cstr("IOService").cstr(name).u32(0));
+      if (!found.ret) BinParser(reinterpret_cast<const uint8_t*>(found.memory.data()), found.memory.size()).parse(&got);
+      return got;
+    };
+    const Value parameters = property("IODisplayParameters");
+    const Value* brightness = parameters.get("brightness");
+    CHECK(brightness && brightness->get("min") && brightness->get("max") && brightness->get("max")->num == 65536 &&
+          brightness->get("value") && brightness->get("value")->num == 32768);
+    const Value* nits = parameters.get("BrightnessMilliNits");
+    CHECK(nits && nits->get("min")->num == 4000 && nits->get("max")->num == 1200000);
+    CHECK(property("new-backlight-architecture").b);
+    const Value range = property("backlight-calibration-parameters");
+    CHECK(range.get("lMinPanel") && range.get("lMinPanel")->num == 4 << 16 && range.get("lMaxPanel")->num == 1200 << 16);
+    const Value table = property("backlight-marketing-table");
+    CHECK(table.t == Value::kData && table.s.size() == 404);
+    uint32_t steps[101] = {};
+    memcpy(steps, table.s.data(), std::min(table.s.size(), sizeof steps));
+    CHECK(steps[0] == 4 << 16 && steps[100] >= (1200u << 16) - 1 && steps[100] <= 1200u << 16);
+    for (int i = 1; i <= 100; ++i) CHECK(steps[i] > steps[i - 1]);
+    CHECK(property("kUSBContainerID").t == Value::kNone);
+    CHECK(ask(light, 2828).ours && !ask(light, 2828).ret);                    // to set something is fine
+    CHECK(ask(light, 2862, Data().u32(0)).ret == kIOReturnUnsupported);       // it has no calls of its own
+    CHECK(!ask(main_port, 2873, Data().cstr("<dict><key>IOPropertyMatch</key><dict><key>keyboard</key><true/></dict></dict>")).ours);
+  }
+
   // Objects nobody holds any more are cleared away; the ones in use are not.
   g_loud = false;
   for (int i = 0; i < 2000; ++i) {

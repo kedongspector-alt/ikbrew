@@ -2527,8 +2527,10 @@ static void list_offered(void) {
 
 // The brightness service that the window server tells about its bright pictures (HDR), and
 // asks around each frame. It is on the list of backboardd itself, but the part of it that
-// would answer never comes up here. So launchd hands out a port that nobody reads: each
-// question waits for its five seconds to pass, and the picture waits with it.
+// would answer did not come up here: it needs a display whose brightness can be set, which
+// there was none of before iokit.cpp had a backlight. So launchd hands out a port that nobody
+// reads: each question waits for its five seconds to pass, and the picture waits with it.
+// Once the phone's log shows that part running, this can go.
 //
 // Without the service, it is looked for again with every picture. So what launchd said the
 // first time is kept, and the program that asked gets the same from Brew from then on.
