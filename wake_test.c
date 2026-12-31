@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Do the two ways in which Brew ends a wait for an answer that cannot come do so? A thread
 // waits as libdispatch does, on its own reply port. See hang_up() in dyld_run.c.
+#include "wake.h"
+
 #include <mach/mach.h>
 #include <mach/notify.h>
 #include <pthread.h>
@@ -45,11 +47,8 @@ int main(void) {
             struct { mach_msg_header_t head; uint8_t room[256]; } message;
             kr = mach_msg(&message.head, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof message, w.service, 0, MACH_PORT_NULL);
             if (!kr) mach_msg_destroy(&message.head);
-        } else { // never sent: a right to answer is given back unused
-            mach_port_t right = MACH_PORT_NULL;
-            mach_msg_type_name_t kind = 0;
-            kr = mach_port_extract_right(mach_task_self(), w.answers, MACH_MSG_TYPE_MAKE_SEND_ONCE, &right, &kind);
-            if (!kr) mach_port_deallocate(mach_task_self(), right);
+        } else {
+            kr = ik_end_wait(w.answers); // never sent
         }
         pthread_join(thread, NULL);
         const int ok = !kr && w.result == MACH_NOTIFY_SEND_ONCE;

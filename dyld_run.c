@@ -11,6 +11,7 @@
 #include "remote.h"
 #include "service.h"
 #include "shared.h"
+#include "wake.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
@@ -2650,15 +2651,13 @@ static void wake(int place, uint64_t since, uint64_t now) {
     const whereabouts *w = &g_whereabouts[place];
     if (now - since < PATIENCE || woken[place] == since || (w->x[1] & 0xFFFF & ~0x4000u) != 0x20e) return;
     const mach_port_t answers = (mach_port_t)(w->x[5] >> 32);
-    mach_port_t right = MACH_PORT_NULL;
-    mach_msg_type_name_t kind = 0;
     mach_port_type_t type = 0;
     if (!answers || mach_port_type(mach_task_self(), answers, &type) != KERN_SUCCESS || !(type & MACH_PORT_TYPE_RECEIVE) ||
         !w->inside || w->since != since) return;
     woken[place] = since;
-    const kern_return_t kr = mach_port_extract_right(mach_task_self(), answers, MACH_MSG_TYPE_MAKE_SEND_ONCE, &right, &kind);
-    if (kr == KERN_SUCCESS) mach_port_deallocate(mach_task_self(), right);
-    ik_log("#### SpringBoard waited %.0f s for an answer that cannot come: Brew woke it (%d)\n", (double)(now - since) / 1e9, kr);
+    const kern_return_t kr = ik_end_wait(answers);
+    ik_log("#### SpringBoard waited %.0f s for an answer that cannot come: Brew %s it (0x%x)\n", (double)(now - since) / 1e9,
+           kr == KERN_SUCCESS ? "woke" : "could not wake", kr);
 }
 
 static void hang_up(void) {
